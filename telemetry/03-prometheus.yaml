@@ -1,0 +1,256 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: placement-prometheus
+  namespace: placement
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: placement-prometheus
+rules:
+  - apiGroups: [""]
+    resources:
+      - nodes
+      - nodes/proxy
+      - nodes/metrics
+      - services
+      - endpoints
+      - pods
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/metrics"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: placement-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: placement-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: placement-prometheus
+    namespace: placement
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: placement-prometheus-config
+  namespace: placement
+data:
+  rules.yml: |
+    groups:
+      - name: placement_node_metrics
+        interval: 1s
+        rules:
+          # =======================================================
+          # 1. CPU Metrics (Instant 1s + 15s Sliding Window Average)
+          # =======================================================
+          - record: node:cpu_cores:total
+            expr: count without(cpu, mode) (node_cpu_seconds_total{mode="idle"})
+
+          # Instant CPU Utilization (Change per 1s scrape via irate)
+          - record: node:cpu_utilization:ratio
+            expr: clamp_min(clamp_max(1 - avg without(cpu, mode) (irate(node_cpu_seconds_total{mode="idle"}[30s])), 1), 0)
+
+          - record: node:cpu_utilization:percent
+            expr: clamp_min(clamp_max((1 - avg without(cpu, mode) (irate(node_cpu_seconds_total{mode="idle"}[30s]))) * 100, 100), 0)
+
+          - record: node:cpu_cores:used
+            expr: clamp_min((1 - avg without(cpu, mode) (irate(node_cpu_seconds_total{mode="idle"}[30s]))) * count without(cpu, mode) (node_cpu_seconds_total{mode="idle"}), 0)
+
+          # 15s Sliding Window Normalized Average
+          - record: node:cpu_utilization:percent:avg15s
+            expr: avg_over_time(node:cpu_utilization:percent[15s])
+
+          - record: node:cpu_cores:used:avg15s
+            expr: avg_over_time(node:cpu_cores:used[15s])
+
+          # =======================================================
+          # 2. Memory (RAM) (Instant 1s + 15s Sliding Window Average)
+          # =======================================================
+          - record: node:memory_bytes:total
+            expr: node_memory_MemTotal_bytes
+
+          - record: node:memory_gb:total
+            expr: node_memory_MemTotal_bytes / (1024 * 1024 * 1024)
+
+          # Instant RAM (Scraped every 1s)
+          - record: node:memory_bytes:used
+            expr: node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes
+
+          - record: node:memory_gb:used
+            expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / (1024 * 1024 * 1024)
+
+          - record: node:memory_utilization:percent
+            expr: ((node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes) * 100
+
+          # 15s Sliding Window Normalized Average
+          - record: node:memory_gb:used:avg15s
+            expr: avg_over_time(node:memory_gb:used[15s])
+
+          - record: node:memory_utilization:percent:avg15s
+            expr: avg_over_time(node:memory_utilization:percent[15s])
+
+          # =======================================================
+          # 3. GPU & CUDA Cores (Instant 1s + 15s Sliding Window Average)
+          # =======================================================
+          # Instant GPU Utilization (Sampled every 1s)
+          - record: node:gpu_utilization:percent
+            expr: DCGM_FI_DEV_GPU_UTIL
+
+          # 15s Sliding Window Normalized GPU Utilization
+          - record: node:gpu_utilization:percent:avg15s
+            expr: avg_over_time(DCGM_FI_DEV_GPU_UTIL[15s])
+
+          # CUDA Cores (RTX 5060 Ti: 4608 cores)
+          - record: node:cuda_cores:total
+            expr: count by (node, gpu, modelName) (DCGM_FI_DEV_GPU_UTIL) * 4608
+
+          # Instant Active CUDA Cores
+          - record: node:cuda_cores:used
+            expr: (DCGM_FI_DEV_GPU_UTIL / 100) * 4608
+
+          # 15s Sliding Window Normalized Active CUDA Cores
+          - record: node:cuda_cores:used:avg15s
+            expr: avg_over_time(node:cuda_cores:used[15s])
+
+          # =======================================================
+          # 4. VRAM (Instant 1s + 15s Sliding Window Average)
+          # =======================================================
+          - record: node:vram_bytes:total
+            expr: (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) * 1024 * 1024
+
+          - record: node:vram_gb:total
+            expr: (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) / 1024
+
+          # Instant VRAM (Sampled every 1s)
+          - record: node:vram_bytes:used
+            expr: DCGM_FI_DEV_FB_USED * 1024 * 1024
+
+          - record: node:vram_gb:used
+            expr: DCGM_FI_DEV_FB_USED / 1024
+
+          - record: node:vram_utilization:percent
+            expr: (DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)) * 100
+
+          # 15s Sliding Window Normalized VRAM
+          - record: node:vram_gb:used:avg15s
+            expr: avg_over_time(node:vram_gb:used[15s])
+
+          - record: node:vram_utilization:percent:avg15s
+            expr: avg_over_time(node:vram_utilization:percent[15s])
+
+  prometheus.yml: |
+    global:
+      scrape_interval: 1s
+      evaluation_interval: 1s
+      scrape_timeout: 1s
+
+    rule_files:
+      - /etc/prometheus/rules.yml
+
+    scrape_configs:
+      # Scrape Node Exporter across all nodes directly via Pod discovery
+      - job_name: 'node-exporter'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - placement
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: node-exporter
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: (.+)
+            target_label: __address__
+            replacement: ${1}:9100
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+
+      # Scrape DCGM Exporter on GPU-enabled nodes directly via Pod discovery
+      - job_name: 'dcgm-exporter'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - placement
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: dcgm-exporter
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: (.+)
+            target_label: __address__
+            replacement: ${1}:9400
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: placement-prometheus
+  namespace: placement
+  labels:
+    app.kubernetes.io/name: placement-prometheus
+    app.kubernetes.io/part-of: 5g-ai-edge-placement
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: placement-prometheus
+  template:
+    metadata:
+      labels:
+        app: placement-prometheus
+    spec:
+      serviceAccountName: placement-prometheus
+      containers:
+        - name: prometheus
+          image: docker.io/prom/prometheus:v2.53.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.retention.time=24h
+            - --web.enable-lifecycle
+          ports:
+            - name: http
+              containerPort: 9090
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 2Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: placement-prometheus-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: placement-prometheus
+  namespace: placement
+  labels:
+    app.kubernetes.io/name: placement-prometheus
+spec:
+  type: NodePort
+  selector:
+    app: placement-prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: 9090
+      nodePort: 30990
