@@ -1,0 +1,173 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-edge-inference
+  namespace: services
+  labels:
+    app: vllm-edge-inference
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1       # Allows the new pod to start BEFORE terminating the old pod
+      maxUnavailable: 0 # Ensures zero downtime ("make-before-break")
+  selector:
+    matchLabels:
+      app: vllm-edge-inference
+  template:
+    metadata:
+      labels:
+        app: vllm-edge-inference
+    spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        hardware-type: gpu
+
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 4Gi
+      - name: model-cache
+        hostPath:
+          path: /root/.cache/huggingface
+          type: DirectoryOrCreate
+
+      containers:
+      # ==========================================
+      # Container 1: LMCache Peer Server
+      # ==========================================
+      - name: lmcache-peer
+        image: vllm-lmcache:v0.1
+        imagePullPolicy: IfNotPresent
+        securityContext:            # <--- ADD THIS
+          privileged: true
+        env:
+        - name: NVIDIA_VISIBLE_DEVICES  # <--- ADD THIS
+          value: "all"
+        - name: NVIDIA_DRIVER_CAPABILITIES # <--- ADD THIS
+          value: "all"
+        - name: LMCACHE_LOG_LEVEL
+          value: "DEBUG"
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            exec lmcache server \
+              --host 0.0.0.0 \
+              --port 6555 \
+              --http-host 0.0.0.0 \
+              --http-port 8080 \
+              --l1-size-gb 2 \
+              --eviction-policy LRU \
+              --l1-align-bytes 65536 \
+              --instance-id "${POD_NAME}" \
+              --coordinator-url "http://lmcache-coordinator.services.svc.cluster.local:9300" \
+              --coordinator-advertise-ip "${POD_IP}" \
+              --p2p-listen-url "${POD_IP}:8500" \
+              --p2p-advertise-url "${POD_IP}:8500" \
+              --p2p-transfer-engine mooncake_te
+        ports:
+        - containerPort: 6555
+          name: ipc
+        - containerPort: 8080
+          name: http
+        - containerPort: 8500
+          name: p2p-mooncake
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+        resources:
+          requests:
+            cpu: "2"
+            memory: "4Gi"
+          limits:
+            cpu: "4"
+            memory: "8Gi"
+
+      # ==========================================
+      # Container 2: vLLM Engine
+      # ==========================================
+      - name: vllm-serve
+        image: vllm-lmcache:v0.1
+        imagePullPolicy: IfNotPresent
+        securityContext:            # <--- ADD THIS
+          privileged: true
+        env:
+        - name: NVIDIA_VISIBLE_DEVICES  # <--- ADD THIS
+          value: "all"
+        - name: NVIDIA_DRIVER_CAPABILITIES # <--- ADD THIS
+          value: "all"
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: VLLM_USE_FLASHINFER_SAMPLER
+          value: "0"
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            until curl -s http://127.0.0.1:8080/ >/dev/null 2>&1; do
+              echo "Waiting for local lmcache server on 127.0.0.1:8080...";
+              sleep 1;
+            done;
+            echo "LMCache server is ready. Launching vLLM...";
+
+            exec vllm serve Qwen/Qwen3-4B-AWQ \
+              --host 0.0.0.0 \
+              --port 8000 \
+              --gpu-memory-utilization 0.80 \
+              --max-model-len 4096 \
+              --enable-per-request-metrics \
+              --no-enable-prefix-caching \
+              --kv-transfer-config \
+            '{
+              "kv_connector":"LMCacheMPConnector",
+              "kv_role":"kv_both",
+              "kv_load_failure_policy":"recompute",
+              "kv_connector_extra_config":{
+                "lmcache.mp.host":"tcp://127.0.0.1",
+                "lmcache.mp.port":6555
+              }
+            }'
+        ports:
+        - containerPort: 8000
+          name: vllm-api
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 5
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+        - name: model-cache
+          mountPath: /root/.cache/huggingface
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-service
+  namespace: services
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: vllm-edge-inference
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30090
+    name: http-api
+

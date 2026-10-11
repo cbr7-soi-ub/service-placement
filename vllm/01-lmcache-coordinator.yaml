@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lmcache-coordinator
+  namespace: services
+  labels:
+    app: lmcache-coordinator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lmcache-coordinator
+  template:
+    metadata:
+      labels:
+        app: lmcache-coordinator
+    spec:
+      nodeSelector:
+        site: core
+      containers:
+      - name: coordinator
+        image: lmcache-coordinator:v0.1
+        imagePullPolicy: Never
+        command: ["python3", "-m", "lmcache.v1.mp_coordinator"]
+        args:
+          - "--host"
+          - "0.0.0.0"
+          - "--port"
+          - "9300"
+        ports:
+        - containerPort: 9300
+          name: coord
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lmcache-coordinator
+  namespace: services
+spec:
+  selector:
+    app: lmcache-coordinator
+  ports:
+  - port: 9300
+    targetPort: 9300
+    name: coord
+  type: ClusterIP
+

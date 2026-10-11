@@ -1,0 +1,12 @@
+FROM python:3.12-slim
+
+# Install curl for health checks and CPU-only torch + lmcache
+RUN apt-get update && apt-get install -y --no-install-recommends curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install --no-cache-dir lmcache
+
+EXPOSE 9300
+
+ENTRYPOINT ["lmcache", "coordinator"]
+CMD ["--host", "0.0.0.0", "--port", "9300"]
