@@ -1,0 +1,355 @@
+"""Unit tests for Stage 1 Filtering, Stage 2 Scoring, Pipeline, and K8s Actuation."""
+
+from __future__ import annotations
+
+import math
+from unittest.mock import MagicMock
+import unittest
+
+import pytest
+
+from config.settings import (
+    ControllerSettings,
+    KubernetesSettings,
+    ResourceWeights,
+    SaturationThresholds,
+)
+from engine.filters.capacity_filter import CapacityFilter
+from engine.filters.latency_filter import LatencyFilter
+from engine.models import (
+    ClusterState,
+    Node,
+    PlacementError,
+    ResourceVector,
+    Workload,
+)
+from engine.pipeline import DecisionPipeline, TargetSelector
+from engine.scorers.resource_headroom_scorer import ResourceHeadroomScorer
+from engine.scorers.traffic_locality_scorer import TrafficLocalityScorer
+from main import build_default_controller
+from orchestrator.k8s_client import KubernetesPlacementClient
+
+
+def make_test_cluster_nodes() -> list[Node]:
+    """Construct a realistic 4-node two-tier MEC cluster (RAN-MEC + CN-MEC):
+
+    - `ran-mec-edge-1`: GPU node with plenty of free headroom (Expected Winner n*)
+    - `ran-mec-gnb-2`:  GPU node with moderate load (Feasible, lower score)
+    - `ran-mec-sat-3`:  GPU node with enough raw free capacity, but GPU utilization
+                        is 85% >= theta_crit (0.80) -> Filtered out by saturation guardrail
+    - `cn-mec-core-0`:  High-CPU/RAM core node, but no GPU (0 GPU, 0 VRAM)
+                        -> Filtered out by resource feasibility when R_gpu > 0
+    """
+    return [
+        Node(
+            name="ran-mec-edge-1",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=921.6, vram=2.0),  # 25% CPU, 20% GPU
+            propagation_latency_ms=4.0,
+            ue_arrival_rate_lambda=30.0,
+        ),
+        Node(
+            name="ran-mec-gnb-2",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=8.0, ram=16.0, gpu=2304.0, vram=8.0),  # 50% CPU, 50% GPU
+            propagation_latency_ms=2.5,
+            ue_arrival_rate_lambda=70.0,
+        ),
+        Node(
+            name="ran-mec-sat-3",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=10000.0, vram=24.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=8500.0, vram=6.0),  # 85% GPU >= 0.80!
+            propagation_latency_ms=3.0,
+            ue_arrival_rate_lambda=10.0,
+        ),
+        Node(
+            name="cn-mec-core-0",
+            tier="CN-MEC",
+            capacity=ResourceVector(cpu=32.0, ram=64.0, gpu=0.0, vram=0.0),
+            used=ResourceVector(cpu=8.0, ram=16.0, gpu=0.0, vram=0.0),  # No GPU
+            propagation_latency_ms=15.0,
+            ue_arrival_rate_lambda=0.0,
+        ),
+    ]
+
+
+class TestResourceAwarePlacement(unittest.TestCase):
+    """Verifies Filtering, Resource Headroom Scoring S_res(n, p), and Pipeline modularity."""
+
+    def setUp(self) -> None:
+        self.nodes = make_test_cluster_nodes()
+        self.workload = Workload(
+            name="vllm-edge-inference",
+            namespace="services",
+            requests=ResourceVector(
+                cpu=2.0,
+                ram=4.0,
+                gpu=1000.0,
+                vram=6.0,
+            ),
+        )
+
+    def test_stage1_filtering_feasibility_and_saturation_guardrails(self) -> None:
+        """CapacityFilter must admit only nodes with C_avail >= R and U_CPU, U_GPU < 0.80."""
+        cap_filter = CapacityFilter(thresholds=SaturationThresholds(cpu_crit=0.80, gpu_crit=0.80))
+        feasible, rejected = cap_filter.filter_with_reasons(self.nodes, self.workload)
+
+        feasible_names = [n.name for n in feasible]
+        self.assertEqual(feasible_names, ["ran-mec-edge-1", "ran-mec-gnb-2"])
+
+        # Verify exact rejection causes for the two filtered-out nodes
+        self.assertIn("ran-mec-sat-3", rejected)
+        self.assertIn("GPU saturation guardrail exceeded", rejected["ran-mec-sat-3"])
+
+        self.assertIn("cn-mec-core-0", rejected)
+        self.assertIn("Insufficient available capacity", rejected["cn-mec-core-0"])
+        self.assertIn("GPU", rejected["cn-mec-core-0"])
+        self.assertIn("VRAM", rejected["cn-mec-core-0"])
+
+    def test_stage2_exact_resource_headroom_formula(self) -> None:
+        """Verify S_res(n, p) matches the exact specification formula to 1e-9 precision."""
+        cluster_state = ClusterState.from_nodes(self.nodes)
+
+        # Cluster-wide max capacities across ALL 4 nodes:
+        # C_cpu_max = 32.0 (from cn-mec-core-0)
+        # C_ram_max = 64.0 (from cn-mec-core-0)
+        # C_gpu_max = 10000.0 (from ran-mec-sat-3)
+        # C_vram_max = 24.0 (from ran-mec-sat-3)
+        self.assertEqual(cluster_state.max_capacity.cpu, 32.0)
+        self.assertEqual(cluster_state.max_capacity.ram, 64.0)
+        self.assertEqual(cluster_state.max_capacity.gpu, 10000.0)
+        self.assertEqual(cluster_state.max_capacity.vram, 24.0)
+
+        scorer = ResourceHeadroomScorer(
+            weights=ResourceWeights(vram=0.40, gpu=0.30, cpu=0.15, ram=0.15)
+        )
+
+        # Manual calculation for node `ran-mec-edge-1`:
+        # C = (16, 32, 4608, 16), U = (4, 8, 921.6, 2), R = (2, 4, 1000, 6)
+        # Residual (C - U - R):
+        #   CPU : (16 - 4 - 2) / 32.0         = 10.0 / 32.0    = 0.3125
+        #   RAM : (32 - 8 - 4) / 64.0         = 20.0 / 64.0    = 0.3125
+        #   GPU : (4608 - 921.6 - 1000) / 10000 = 2686.4 / 10000 = 0.26864
+        #   VRAM: (16 - 2 - 6) / 24.0         = 8.0 / 24.0     = 0.3333333333333333
+        expected_edge_1 = (
+            0.15 * (10.0 / 32.0)
+            + 0.15 * (20.0 / 64.0)
+            + 0.30 * (2686.4 / 10000.0)
+            + 0.40 * (8.0 / 24.0)
+        )
+        actual_edge_1 = scorer.score(self.nodes[0], self.workload, cluster_state)
+        self.assertTrue(
+            math.isclose(actual_edge_1, expected_edge_1, rel_tol=1e-9),
+            f"Expected {expected_edge_1}, got {actual_edge_1}",
+        )
+
+        # Manual calculation for node `ran-mec-gnb-2`:
+        # C = (16, 32, 4608, 16), U = (8, 16, 2304, 8), R = (2, 4, 1000, 6)
+        # Residual (C - U - R):
+        #   CPU : (16 - 8 - 2) / 32.0         = 6.0 / 32.0     = 0.1875
+        #   RAM : (32 - 16 - 4) / 64.0        = 12.0 / 64.0    = 0.1875
+        #   GPU : (4608 - 2304 - 1000) / 10000 = 1304.0 / 10000 = 0.1304
+        #   VRAM: (16 - 8 - 6) / 24.0         = 2.0 / 24.0     = 0.08333333333333333
+        expected_gnb_2 = (
+            0.15 * (6.0 / 32.0)
+            + 0.15 * (12.0 / 64.0)
+            + 0.30 * (1304.0 / 10000.0)
+            + 0.40 * (2.0 / 24.0)
+        )
+        actual_gnb_2 = scorer.score(self.nodes[1], self.workload, cluster_state)
+        self.assertTrue(
+            math.isclose(actual_gnb_2, expected_gnb_2, rel_tol=1e-9),
+            f"Expected {expected_gnb_2}, got {actual_gnb_2}",
+        )
+        self.assertGreater(actual_edge_1, actual_gnb_2)
+
+    def test_pipeline_selects_optimal_node(self) -> None:
+        """DecisionPipeline must filter out invalid nodes and pick n* = argmax F(n, p)."""
+        pipeline = (
+            DecisionPipeline()
+            .register_filter(CapacityFilter())
+            .register_scorer(ResourceHeadroomScorer(), weight=1.0)
+        )
+
+        result = pipeline.evaluate(self.nodes, self.workload)
+        self.assertTrue(result.feasible)
+        self.assertIsNotNone(result.selected_node)
+        assert result.selected_node is not None
+        self.assertEqual(result.selected_node.name, "ran-mec-edge-1")
+        self.assertEqual(len(result.feasible_evaluations), 2)
+        self.assertEqual(set(result.rejected_nodes.keys()), {"ran-mec-sat-3", "cn-mec-core-0"})
+
+    def test_pipeline_graceful_failure_when_no_feasible_nodes(self) -> None:
+        """When N_f is empty, pipeline returns feasible=False or raises PlacementError."""
+        oversized_workload = Workload(
+            name="giant-llm-70b",
+            namespace="services",
+            requests=ResourceVector(cpu=8.0, ram=16.0, gpu=4000.0, vram=80.0),
+        )
+        pipeline = (
+            DecisionPipeline()
+            .register_filter(CapacityFilter())
+            .register_scorer(ResourceHeadroomScorer(), weight=1.0)
+        )
+
+        result = pipeline.evaluate(self.nodes, oversized_workload, raise_on_unfeasible=False)
+        self.assertFalse(result.feasible)
+        self.assertIsNone(result.selected_node)
+        self.assertEqual(len(result.rejected_nodes), 4)
+
+        with pytest.raises(PlacementError):
+            pipeline.evaluate(self.nodes, oversized_workload, raise_on_unfeasible=True)
+
+    def test_pipeline_modularity_with_future_latency_and_locality_plugins(self) -> None:
+        """Enabling LatencyFilter and TrafficLocalityScorer works without modifying DecisionPipeline."""
+        strict_latency_workload = Workload(
+            name="vllm-edge-inference",
+            namespace="services",
+            requests=ResourceVector(cpu=2.0, ram=4.0, gpu=1000.0, vram=6.0),
+            max_latency_ms=3.0,  # Rejects ran-mec-edge-1 (4.0ms), admits ran-mec-gnb-2 (2.5ms)
+        )
+        pipeline = (
+            DecisionPipeline()
+            .register_filter(CapacityFilter())
+            .register_filter(LatencyFilter(enabled=True))
+            .register_scorer(ResourceHeadroomScorer(), weight=0.6)
+            .register_scorer(TrafficLocalityScorer(), weight=0.4)
+        )
+
+        result = pipeline.evaluate(self.nodes, strict_latency_workload)
+        self.assertTrue(result.feasible)
+        assert result.selected_node is not None
+        self.assertEqual(result.selected_node.name, "ran-mec-gnb-2")
+        self.assertIn("ran-mec-edge-1", result.rejected_nodes)
+
+    def test_hysteresis_prevents_unnecessary_rescheduling(self) -> None:
+        """TargetSelector keeps current_node unless new node exceeds score by improvement factor."""
+        # Make ran-mec-edge-1 only slightly better than ran-mec-gnb-2
+        close_nodes = [
+            Node(
+                name="ran-mec-edge-1",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=3.0),
+            ),
+            Node(
+                name="ran-mec-gnb-2",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=5.0, ram=10.0, gpu=1200.0, vram=4.0),
+            ),
+        ]
+        placed_workload = Workload(
+            name="vllm-edge-inference",
+            namespace="services",
+            requests=ResourceVector(cpu=2.0, ram=4.0, gpu=1000.0, vram=6.0),
+            current_node="ran-mec-gnb-2",
+        )
+        pipeline = (
+            DecisionPipeline(
+                target_selector=TargetSelector(reschedule_improvement_factor=1.5)
+            )
+            .register_filter(CapacityFilter())
+            .register_scorer(ResourceHeadroomScorer(), weight=1.0)
+        )
+
+        result = pipeline.evaluate(close_nodes, placed_workload)
+        self.assertTrue(result.feasible)
+        self.assertFalse(result.rescheduled)
+        assert result.selected_node is not None
+        self.assertEqual(result.selected_node.name, "ran-mec-gnb-2")
+
+    def test_end_to_end_controller_and_k8s_client_actuation(self) -> None:
+        """Verify MECPlacementController invokes KubernetesPlacementClient on placement."""
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+
+        settings = ControllerSettings(
+            kubernetes=KubernetesSettings(
+                default_namespace="services",
+                dry_run=False,
+            )
+        )
+        controller = build_default_controller(
+            settings=settings,
+            mock_nodes=self.nodes,
+        )
+        # Inject mocked official Kubernetes API clients
+        controller._k8s_client = KubernetesPlacementClient(
+            settings=settings.kubernetes,
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+        )
+
+        decision, actuation = controller.reconcile_once(self.workload)
+        self.assertTrue(decision.feasible)
+        self.assertIsNotNone(actuation)
+        assert actuation is not None
+        self.assertTrue(actuation.success)
+        self.assertEqual(actuation.target_node, "ran-mec-edge-1")
+
+        mock_apps_v1.patch_namespaced_deployment.assert_called_once_with(
+            name="vllm-edge-inference",
+            namespace="services",
+            body={
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "nodeSelector": {
+                                "kubernetes.io/hostname": "ran-mec-edge-1",
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+    def test_cold_start_bootstraps_deployment_from_manifest_on_404(self) -> None:
+        """When no Deployment exists in K3s (404), cold start creates it from manifest onto n*."""
+        from kubernetes.client.rest import ApiException
+
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+        mock_apps_v1.patch_namespaced_deployment.side_effect = ApiException(
+            status=404, reason="Not Found"
+        )
+
+        settings = ControllerSettings(
+            kubernetes=KubernetesSettings(
+                default_namespace="services",
+                default_replicas=1,
+                dry_run=False,
+            )
+        )
+        controller = build_default_controller(
+            settings=settings,
+            mock_nodes=self.nodes,
+        )
+        controller._k8s_client = KubernetesPlacementClient(
+            settings=settings.kubernetes,
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+        )
+
+        decision, actuation = controller.reconcile_once(self.workload)
+        self.assertTrue(decision.feasible)
+        assert actuation is not None
+        self.assertTrue(actuation.success)
+        self.assertEqual(actuation.mechanism, "cold-start-manifest-create")
+        self.assertEqual(actuation.target_node, "ran-mec-edge-1")
+
+        mock_apps_v1.create_namespaced_deployment.assert_called_once()
+        created_body = mock_apps_v1.create_namespaced_deployment.call_args.kwargs["body"]
+        self.assertEqual(created_body["spec"]["replicas"], 1)
+        self.assertEqual(
+            created_body["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"],
+            "ran-mec-edge-1",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+

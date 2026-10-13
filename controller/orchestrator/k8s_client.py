@@ -1,0 +1,382 @@
+"""Kubernetes API Orchestrator for workload placement via nodeSelector or spec.nodeName."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+from typing import Any
+
+from kubernetes import client, config
+from kubernetes.client.rest import ApiException
+import yaml
+
+from config.settings import KubernetesSettings
+from engine.models import Workload
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ActuationResult:
+    """Outcome of a Kubernetes API placement mutation."""
+
+    success: bool
+    workload_name: str
+    namespace: str
+    target_node: str
+    mechanism: str
+    dry_run: bool
+    message: str
+
+
+class KubernetesPlacementClient:
+    """Interacts with kube-apiserver using the official `kubernetes` Python client.
+
+    Supports:
+      1. Cold-start bootstrap: if the target Deployment does not exist yet (404),
+         loads its YAML manifest, injects `nodeSelector: {kubernetes.io/hostname: n*}`
+         and `replicas`, and creates it in the cluster. If it exists with `replicas: 0`,
+         scales it up and assigns `nodeSelector`.
+      2. Warm rescheduling: patches `spec.template.spec.nodeSelector` to trigger
+         Kubernetes RollingUpdate (`maxSurge: 1, maxUnavailable: 0` make-before-break).
+      3. Direct Pod scheduling via `spec.nodeName` / `V1Binding` API for Pending pods.
+    """
+
+    def __init__(
+        self,
+        settings: KubernetesSettings | None = None,
+        apps_v1: client.AppsV1Api | None = None,
+        core_v1: client.CoreV1Api | None = None,
+    ) -> None:
+        self._settings = settings or KubernetesSettings()
+        self._apps_v1 = apps_v1
+        self._core_v1 = core_v1
+        self._connected = False
+
+        if self._apps_v1 is not None and self._core_v1 is not None:
+            self._connected = True
+        elif not self._settings.dry_run:
+            self._init_k8s_clients()
+
+    def _init_k8s_clients(self) -> None:
+        """Load Kubernetes credentials (in-cluster or kubeconfig) and initialize APIs."""
+        try:
+            if self._settings.in_cluster:
+                config.load_incluster_config()
+            else:
+                config.load_kube_config(config_file=self._settings.kubeconfig_path)
+            self._apps_v1 = client.AppsV1Api()
+            self._core_v1 = client.CoreV1Api()
+            self._connected = True
+            logger.info("Initialized Kubernetes API client successfully.")
+        except Exception as exc:
+            self._connected = False
+            logger.warning(
+                "Could not load Kubernetes config (%s). Operating in dry-run simulation mode.",
+                exc,
+            )
+
+    def get_current_deployment_node(
+        self, deployment_name: str, namespace: str | None = None
+    ) -> str | None:
+        """Inspect K3s to determine which node currently hosts the Deployment, or None on cold start."""
+        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            return None
+
+        ns = namespace or self._settings.default_namespace
+        try:
+            dep = self._apps_v1.read_namespaced_deployment(
+                name=deployment_name, namespace=ns
+            )
+            replicas = getattr(dep.spec, "replicas", 0) or 0
+            if replicas <= 0:
+                return None
+            node_selector = (
+                getattr(dep.spec.template.spec, "node_selector", None) or {}
+            )
+            return node_selector.get(self._settings.node_selector_key)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            logger.warning(
+                "Error reading Deployment '%s/%s': %s", ns, deployment_name, exc
+            )
+            return None
+
+    def _create_deployment_from_manifest(
+        self,
+        deployment_name: str,
+        namespace: str,
+        target_node: str,
+        node_selector: dict[str, str],
+    ) -> ActuationResult:
+        """Bootstrap a non-existent Deployment from its YAML manifest onto `target_node`."""
+        manifest_path = self._settings.manifest_path
+        if not manifest_path or not Path(manifest_path).is_file():
+            msg = (
+                f"Cold-start failed: Deployment '{namespace}/{deployment_name}' not found (404) "
+                f"and manifest file '{manifest_path}' does not exist."
+            )
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=namespace,
+                target_node=target_node,
+                mechanism="cold-start-manifest-create",
+                dry_run=False,
+                message=msg,
+            )
+
+        with open(manifest_path, encoding="utf-8") as f:
+            docs = list(yaml.safe_load_all(f))
+
+        deployment_doc: dict[str, Any] | None = None
+        service_docs: list[dict[str, Any]] = []
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            kind = doc.get("kind")
+            meta_name = doc.get("metadata", {}).get("name")
+            if kind == "Deployment" and (
+                meta_name == deployment_name or deployment_doc is None
+            ):
+                deployment_doc = doc
+            elif kind == "Service":
+                service_docs.append(doc)
+
+        if deployment_doc is None:
+            msg = f"No Deployment resource found inside manifest '{manifest_path}'."
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=namespace,
+                target_node=target_node,
+                mechanism="cold-start-manifest-create",
+                dry_run=False,
+                message=msg,
+            )
+
+        deployment_doc.setdefault("metadata", {})["name"] = deployment_name
+        deployment_doc["metadata"]["namespace"] = namespace
+        spec = deployment_doc.setdefault("spec", {})
+        spec["replicas"] = self._settings.default_replicas
+        pod_spec = spec.setdefault("template", {}).setdefault("spec", {})
+        existing_selector = pod_spec.get("nodeSelector") or {}
+        existing_selector.update(node_selector)
+        pod_spec["nodeSelector"] = existing_selector
+
+        try:
+            assert self._apps_v1 is not None
+            self._apps_v1.create_namespaced_deployment(
+                namespace=namespace,
+                body=deployment_doc,
+            )
+            if self._core_v1 is not None:
+                for svc_doc in service_docs:
+                    try:
+                        self._core_v1.create_namespaced_service(
+                            namespace=namespace, body=svc_doc
+                        )
+                    except ApiException as svc_exc:
+                        if svc_exc.status != 409:  # Ignore AlreadyExists
+                            logger.debug("Service creation skipped: %s", svc_exc)
+
+            msg = (
+                f"[COLD-START] Created Deployment '{namespace}/{deployment_name}' "
+                f"(replicas={spec['replicas']}) on node '{target_node}' "
+                f"with nodeSelector={existing_selector}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=namespace,
+                target_node=target_node,
+                mechanism="cold-start-manifest-create",
+                dry_run=False,
+                message=msg,
+            )
+        except ApiException as exc:
+            msg = (
+                f"Kubernetes API error creating Deployment '{namespace}/{deployment_name}' "
+                f"from manifest: status={exc.status}, reason={exc.reason}"
+            )
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=namespace,
+                target_node=target_node,
+                mechanism="cold-start-manifest-create",
+                dry_run=False,
+                message=msg,
+            )
+
+    def patch_deployment_node_selector(
+        self,
+        deployment_name: str,
+        target_node: str,
+        namespace: str | None = None,
+        extra_selectors: dict[str, str] | None = None,
+    ) -> ActuationResult:
+        """Patch a Deployment's `spec.template.spec.nodeSelector` (or create it on cold-start 404)."""
+        ns = namespace or self._settings.default_namespace
+        node_selector = {self._settings.node_selector_key: target_node}
+        if extra_selectors:
+            node_selector.update(extra_selectors)
+
+        patch_body: dict[str, Any] = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "nodeSelector": node_selector,
+                    }
+                }
+            }
+        }
+
+        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            msg = (
+                f"[DRY-RUN] Placed Deployment '{ns}/{deployment_name}' "
+                f"nodeSelector -> {node_selector}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="deployment-nodeSelector",
+                dry_run=True,
+                message=msg,
+            )
+
+        try:
+            self._apps_v1.patch_namespaced_deployment(
+                name=deployment_name,
+                namespace=ns,
+                body=patch_body,
+            )
+            msg = (
+                f"Patched Deployment '{ns}/{deployment_name}' "
+                f"nodeSelector -> {node_selector}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="deployment-nodeSelector",
+                dry_run=False,
+                message=msg,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                logger.info(
+                    "Deployment '%s/%s' not found (cold start). Bootstrapping from manifest...",
+                    ns,
+                    deployment_name,
+                )
+                return self._create_deployment_from_manifest(
+                    deployment_name=deployment_name,
+                    namespace=ns,
+                    target_node=target_node,
+                    node_selector=node_selector,
+                )
+            msg = (
+                f"Kubernetes API error patching Deployment '{ns}/{deployment_name}': "
+                f"status={exc.status}, reason={exc.reason}"
+            )
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="deployment-nodeSelector",
+                dry_run=False,
+                message=msg,
+            )
+
+    def bind_pod_to_node(
+        self,
+        pod_name: str,
+        target_node: str,
+        namespace: str | None = None,
+    ) -> ActuationResult:
+        """Assign a Pod to `target_node` via Kubernetes V1Binding / spec.nodeName mutation."""
+        ns = namespace or self._settings.default_namespace
+
+        if self._settings.dry_run or not self._connected or self._core_v1 is None:
+            msg = (
+                f"[DRY-RUN] Bound Pod '{ns}/{pod_name}' spec.nodeName -> '{target_node}'"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=pod_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="pod-nodeName-binding",
+                dry_run=True,
+                message=msg,
+            )
+
+        try:
+            target_ref = client.V1ObjectReference(
+                api_version="v1",
+                kind="Node",
+                name=target_node,
+            )
+            meta = client.V1ObjectMeta(name=pod_name, namespace=ns)
+            binding = client.V1Binding(metadata=meta, target=target_ref)
+            self._core_v1.create_namespaced_binding(
+                namespace=ns,
+                body=binding,
+                _preload_content=False,
+            )
+            msg = f"Bound Pod '{ns}/{pod_name}' spec.nodeName -> '{target_node}'"
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=pod_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="pod-nodeName-binding",
+                dry_run=False,
+                message=msg,
+            )
+        except ApiException as exc:
+            msg = (
+                f"Kubernetes API error binding Pod '{ns}/{pod_name}' to '{target_node}': "
+                f"status={exc.status}, reason={exc.reason}"
+            )
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=pod_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="pod-nodeName-binding",
+                dry_run=False,
+                message=msg,
+            )
+
+    def place_workload(self, workload: Workload, target_node: str) -> ActuationResult:
+        """Execute placement of `workload` onto `target_node` based on `workload.target_kind`."""
+        if workload.target_kind.lower() == "pod":
+            return self.bind_pod_to_node(
+                pod_name=workload.name,
+                target_node=target_node,
+                namespace=workload.namespace,
+            )
+        return self.patch_deployment_node_selector(
+            deployment_name=workload.name,
+            target_node=target_node,
+            namespace=workload.namespace,
+        )
+
