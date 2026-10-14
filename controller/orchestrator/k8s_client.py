@@ -113,6 +113,8 @@ class KubernetesPlacementClient:
     ) -> ActuationResult:
         """Bootstrap a non-existent Deployment from its YAML manifest onto `target_node`."""
         manifest_path = self._settings.manifest_path
+        if manifest_path:
+            manifest_path = os.path.expanduser(manifest_path)
         if not manifest_path or not Path(manifest_path).is_file():
             msg = (
                 f"Cold-start failed: Deployment '{namespace}/{deployment_name}' not found (404) "
@@ -255,14 +257,30 @@ class KubernetesPlacementClient:
             )
 
         try:
+            current_dep = self._apps_v1.read_namespaced_deployment(
+                name=deployment_name, namespace=ns
+            )
+            curr_replicas = getattr(current_dep.spec, "replicas", 0) or 0
+            if curr_replicas <= 0:
+                target_replicas = max(1, self._settings.default_replicas)
+                patch_body["spec"]["replicas"] = target_replicas
+                logger.info(
+                    "Deployment '%s/%s' currently has %d replicas; scaling up to %d.",
+                    ns,
+                    deployment_name,
+                    curr_replicas,
+                    target_replicas,
+                )
+
             self._apps_v1.patch_namespaced_deployment(
                 name=deployment_name,
                 namespace=ns,
                 body=patch_body,
             )
+            replicas_msg = f" and scaled to {patch_body['spec']['replicas']}" if "replicas" in patch_body["spec"] else ""
             msg = (
                 f"Patched Deployment '{ns}/{deployment_name}' "
-                f"nodeSelector -> {node_selector}"
+                f"nodeSelector -> {node_selector}{replicas_msg}"
             )
             logger.info(msg)
             return ActuationResult(

@@ -6,8 +6,6 @@ import math
 from unittest.mock import MagicMock
 import unittest
 
-import pytest
-
 from config.settings import (
     ControllerSettings,
     KubernetesSettings,
@@ -200,7 +198,7 @@ class TestResourceAwarePlacement(unittest.TestCase):
         self.assertIsNone(result.selected_node)
         self.assertEqual(len(result.rejected_nodes), 4)
 
-        with pytest.raises(PlacementError):
+        with self.assertRaises(PlacementError):
             pipeline.evaluate(self.nodes, oversized_workload, raise_on_unfeasible=True)
 
     def test_pipeline_modularity_with_future_latency_and_locality_plugins(self) -> None:
