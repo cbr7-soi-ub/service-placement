@@ -37,9 +37,19 @@ class CapacityFilter(BaseFilter):
             return False, "Node is not Ready in Kubernetes"
 
         # 1. Resource Feasibility: C_avail(n) >= R(p)
+        is_current_node = (
+            workload.current_node is not None and node.name == workload.current_node
+        )
         avail = node.available
         req = workload.requests
-        deficits = avail.deficits_against(req)
+        # On the node already hosting the workload, the current workload's consumption is already in used.
+        # Its effective available headroom to keep hosting this workload is avail + req (capped at capacity).
+        if is_current_node:
+            check_avail = node.capacity
+        else:
+            check_avail = avail
+
+        deficits = check_avail.deficits_against(req)
         if deficits:
             deficit_str = ", ".join(
                 f"{k.upper()}(avail={a:.2f} < req={r:.2f})"

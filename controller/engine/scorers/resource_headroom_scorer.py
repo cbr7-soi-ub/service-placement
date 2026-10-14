@@ -44,6 +44,9 @@ class ResourceHeadroomScorer(BaseScorer):
 
             h_k(n, p) = (C_k(n) - U_k_current(n) - R_k(p)) / C_k_max
         """
+        is_current_node = (
+            workload.current_node is not None and node.name == workload.current_node
+        )
         c_max = cluster_state.max_capacity
         dim_scores: dict[str, float] = {}
 
@@ -57,7 +60,11 @@ class ResourceHeadroomScorer(BaseScorer):
             u_k = node.used.get(k)
             r_k = workload.requests.get(k)
 
-            residual_k = c_k - u_k - r_k
+            # Projected utilization:
+            # - If workload is ALREADY hosted on this node, u_k already includes its usage (and any other instances).
+            # - If node is a candidate (not current), placing it there adds r_k to the existing usage (u_k + r_k).
+            projected_used = u_k if is_current_node else (u_k + r_k)
+            residual_k = max(0.0, c_k - projected_used)
             dim_scores[k] = residual_k / max_cap_k
 
         return dim_scores
