@@ -19,8 +19,8 @@ class ResourceWeights:
       Sum = 1.00
     """
 
-    vram: float = 0.40
-    gpu: float = 0.30
+    vram: float = 0.55
+    gpu: float = 0.15
     cpu: float = 0.15
     ram: float = 0.15
 
