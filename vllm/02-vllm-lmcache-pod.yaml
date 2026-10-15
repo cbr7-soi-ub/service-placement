@@ -6,7 +6,7 @@ metadata:
   labels:
     app: vllm-edge-inference
 spec:
-  replicas: 2
+  replicas: 0
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -41,12 +41,12 @@ spec:
       - name: lmcache-peer
         image: vllm-lmcache:v0.1
         imagePullPolicy: IfNotPresent
-        securityContext:            # <--- ADD THIS
+        securityContext:
           privileged: true
         env:
-        - name: NVIDIA_VISIBLE_DEVICES  # <--- ADD THIS
+        - name: NVIDIA_VISIBLE_DEVICES
           value: "all"
-        - name: NVIDIA_DRIVER_CAPABILITIES # <--- ADD THIS
+        - name: NVIDIA_DRIVER_CAPABILITIES
           value: "all"
         - name: LMCACHE_LOG_LEVEL
           value: "DEBUG"
@@ -103,17 +103,21 @@ spec:
       - name: vllm-serve
         image: vllm-lmcache:v0.1
         imagePullPolicy: IfNotPresent
-        securityContext:            # <--- ADD THIS
+        securityContext:
           privileged: true
         env:
-        - name: NVIDIA_VISIBLE_DEVICES  # <--- ADD THIS
+        - name: NVIDIA_VISIBLE_DEVICES
           value: "all"
-        - name: NVIDIA_DRIVER_CAPABILITIES # <--- ADD THIS
+        - name: NVIDIA_DRIVER_CAPABILITIES
           value: "all"
         - name: PYTHONHASHSEED
           value: "0"
         - name: VLLM_USE_FLASHINFER_SAMPLER
           value: "0"
+        - name: HF_HUB_OFFLINE
+          value: "1"
+        - name: TRANSFORMERS_OFFLINE
+          value: "1"
         command: ["/bin/bash", "-c"]
         args:
           - |
@@ -126,7 +130,7 @@ spec:
             exec vllm serve Qwen/Qwen3-4B-AWQ \
               --host 0.0.0.0 \
               --port 8000 \
-              --gpu-memory-utilization 0.80 \
+              --gpu-memory-utilization 0.40 \
               --max-model-len 4096 \
               --enable-per-request-metrics \
               --no-enable-prefix-caching \
@@ -170,4 +174,3 @@ spec:
     targetPort: 8000
     nodePort: 30090
     name: http-api
-
