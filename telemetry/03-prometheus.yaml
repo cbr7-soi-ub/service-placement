@@ -146,13 +146,13 @@ data:
           # =======================================================
           # 5. UPF Envoy Response Time & UE Mobility (N6 -> vLLM)
           # =======================================================
-          # Instant Mean Response Time in ms (active 15s window; drops to 0 when idle)
+          # Instant Mean Response Time in ms (active 30s window; drops to 0 when idle)
           - record: upf:response_time_ms:mean
             expr: |
               (
-                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"}[15s]))
+                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"}[30s]))
                 /
-                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[15s])) > 0)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
               )
               or
               (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
@@ -164,9 +164,13 @@ data:
           # P90 Response Time in ms (SLO Metric; drops to 0 when idle)
           - record: upf:response_time_ms:p90
             expr: |
-              histogram_quantile(
-                0.90,
-                sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[15s]) > 0)
+              (
+                histogram_quantile(
+                  0.90,
+                  sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[30s]))
+                )
+                and on(node, upf, pod)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
               )
               or
               (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
@@ -174,9 +178,13 @@ data:
           # P50 (Median) Response Time in ms (drops to 0 when idle)
           - record: upf:response_time_ms:p50
             expr: |
-              histogram_quantile(
-                0.50,
-                sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[15s]) > 0)
+              (
+                histogram_quantile(
+                  0.50,
+                  sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[30s]))
+                )
+                and on(node, upf, pod)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
               )
               or
               (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))

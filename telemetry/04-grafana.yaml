@@ -757,15 +757,18 @@ data:
           "targets": [
             {
               "expr": "upf:response_time_ms:mean",
-              "legendFormat": "{{upf}} ({{node}}) - Mean"
+              "legendFormat": "{{upf}} ({{node}}) - Mean",
+              "interval": "1s"
             },
             {
               "expr": "upf:response_time_ms:p50",
-              "legendFormat": "{{upf}} ({{node}}) - P50"
+              "legendFormat": "{{upf}} ({{node}}) - P50",
+              "interval": "1s"
             },
             {
               "expr": "upf:response_time_ms:p90",
-              "legendFormat": "{{upf}} ({{node}}) - P90"
+              "legendFormat": "{{upf}} ({{node}}) - P90",
+              "interval": "1s"
             }
           ]
         },
@@ -804,7 +807,7 @@ data:
       "timezone": "browser",
       "title": "Placement Node Resources (CPU, RAM, GPU, VRAM)",
       "uid": "placement-node-resources",
-      "version": 6
+      "version": 7
     }
 ---
 apiVersion: apps/v1
