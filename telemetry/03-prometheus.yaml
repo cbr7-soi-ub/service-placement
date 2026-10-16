@@ -188,17 +188,17 @@ data:
               /
               (sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}) > 0)
 
-          # UE Request Arrival Rate lambda_n (req/s) per UPF/Node (15s sliding window)
+          # UE Request Arrival Rate lambda_n (req/s) forwarded to vLLM (15s sliding window; drops to 0 when idle)
           - record: upf:request_rate:lambda
-            expr: sum by (node, upf, pod) (rate(envoy_http_downstream_rq_total[15s]))
+            expr: sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}[15s]))
 
-          # Total UE Requests Processed per UPF/Node
+          # Total UE Requests Processed to vLLM per UPF/Node
           - record: upf:requests:total
-            expr: sum by (node, upf, pod) (envoy_http_downstream_rq_total)
+            expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"})
 
-          # Active In-Flight UE Requests per UPF/Node
+          # Active In-Flight UE Requests to vLLM per UPF/Node (drops to 0 when idle)
           - record: upf:requests:active
-            expr: sum by (node, upf, pod) (envoy_http_downstream_rq_active)
+            expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_active{envoy_cluster_name="vllm_cluster"})
 
   prometheus.yml: |
     global:
