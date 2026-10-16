@@ -146,54 +146,51 @@ data:
           # =======================================================
           # 5. UPF Envoy Response Time & UE Mobility (N6 -> vLLM)
           # =======================================================
-          # Mean Response Time in ms (30s window during active traffic, fallback to cumulative mean)
+          # Instant Mean Response Time in ms (active 15s window; drops to 0 when idle)
           - record: upf:response_time_ms:mean
             expr: |
               (
-                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"}[30s]))
+                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"}[15s]))
                 /
-                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[15s])) > 0)
               )
               or
-              (
-                sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"})
-                /
-                (sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}) > 0)
-              )
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
 
           # 15s Sliding Window Normalized Response Time (ms)
           - record: upf:response_time_ms:avg15s
             expr: avg_over_time(upf:response_time_ms:mean[15s])
 
-          # P90 Response Time in ms (SLO Metric)
+          # P90 Response Time in ms (SLO Metric; drops to 0 when idle)
           - record: upf:response_time_ms:p90
             expr: |
               histogram_quantile(
                 0.90,
-                sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[1m]) > 0)
+                sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[15s]) > 0)
               )
               or
-              histogram_quantile(
-                0.90,
-                sum by (le, node, upf, pod) (envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"} > 0)
-              )
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
 
-          # P50 (Median) Response Time in ms
+          # P50 (Median) Response Time in ms (drops to 0 when idle)
           - record: upf:response_time_ms:p50
             expr: |
               histogram_quantile(
                 0.50,
-                sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[1m]) > 0)
+                sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[15s]) > 0)
               )
               or
-              histogram_quantile(
-                0.50,
-                sum by (le, node, upf, pod) (envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"} > 0)
-              )
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
 
-          # UE Request Arrival Rate lambda_n (req/s) per UPF/Node
+          # Last Recorded Response Time (Cumulative Historical Average in ms)
+          - record: upf:response_time_ms:last_recorded
+            expr: |
+              sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"})
+              /
+              (sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}) > 0)
+
+          # UE Request Arrival Rate lambda_n (req/s) per UPF/Node (15s sliding window)
           - record: upf:request_rate:lambda
-            expr: sum by (node, upf, pod) (rate(envoy_http_downstream_rq_total[30s]))
+            expr: sum by (node, upf, pod) (rate(envoy_http_downstream_rq_total[15s]))
 
           # Total UE Requests Processed per UPF/Node
           - record: upf:requests:total

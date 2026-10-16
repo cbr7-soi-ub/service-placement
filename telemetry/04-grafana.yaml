@@ -659,7 +659,7 @@ data:
         },
         {
           "id": 22,
-          "title": "Response Time (P90 SLO)",
+          "title": "Response Time (P90 SLO) - 15s Window",
           "type": "stat",
           "gridPos": { "h": 4, "w": 6, "x": 6, "y": 45 },
           "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
@@ -804,7 +804,7 @@ data:
       "timezone": "browser",
       "title": "Placement Node Resources (CPU, RAM, GPU, VRAM)",
       "uid": "placement-node-resources",
-      "version": 5
+      "version": 6
     }
 ---
 apiVersion: apps/v1
