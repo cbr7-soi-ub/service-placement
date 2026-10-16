@@ -1,0 +1,234 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: upf-gnb-2
+  namespace: open5gs
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  podManagementPolicy: OrderedReady
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: upf-gnb-2
+  serviceName: upf-gnb-2
+  template:
+    metadata:
+      annotations:
+        cni.projectcalico.org/ipAddrs: '["172.16.20.70"]'
+        dns.nafi/config-version: three-slice-dnn-20261016-133658
+      labels:
+        app: upf-gnb-2
+    spec:
+      containers:
+        - env:
+            - name: DB_URI
+              value: mongodb://mongodb.open5gs.svc.cluster.local:27017/open5gs
+          image: 10.34.100.93:30500/open5gs-upf:latest
+          imagePullPolicy: IfNotPresent
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    set -eu
+
+                    ip tuntap add name ogstun2s mode tun 2>/dev/null || true
+                    ip addr flush dev ogstun2s 2>/dev/null || true
+                    ip addr add 10.63.1.1/24 dev ogstun2s
+                    ip addr add 10.63.2.1/24 dev ogstun2s
+                    ip addr add 10.63.3.1/24 dev ogstun2s
+                    ip link set ogstun2s up
+                    ip route replace 10.63.1.0/24 dev ogstun2s src 10.63.1.1
+                    ip route replace 10.63.2.0/24 dev ogstun2s src 10.63.2.1
+                    ip route replace 10.63.3.0/24 dev ogstun2s src 10.63.3.1
+                    iptables -t nat -C POSTROUTING -s 10.63.1.0/24 ! -o ogstun2s -m comment --comment DNS-NAFI-GNB2-EMBB -j MASQUERADE 2>/dev/null || \
+                      iptables -t nat -A POSTROUTING -s 10.63.1.0/24 ! -o ogstun2s -m comment --comment DNS-NAFI-GNB2-EMBB -j MASQUERADE
+                    iptables -t nat -C POSTROUTING -s 10.63.2.0/24 ! -o ogstun2s -m comment --comment DNS-NAFI-GNB2-URLLC -j MASQUERADE 2>/dev/null || \
+                      iptables -t nat -A POSTROUTING -s 10.63.2.0/24 ! -o ogstun2s -m comment --comment DNS-NAFI-GNB2-URLLC -j MASQUERADE
+                    iptables -t nat -C POSTROUTING -s 10.63.3.0/24 ! -o ogstun2s -m comment --comment DNS-NAFI-GNB2-MMTC -j MASQUERADE 2>/dev/null || \
+                      iptables -t nat -A POSTROUTING -s 10.63.3.0/24 ! -o ogstun2s -m comment --comment DNS-NAFI-GNB2-MMTC -j MASQUERADE
+                    sh /opt/dns-shaper/setup-shaper.sh
+
+                    # Preserve the existing Envoy path for eMBB clients only.
+                    iptables -t nat -C PREROUTING -i ogstun2s -s 10.63.1.0/24 -p tcp --dport 8000 -m comment --comment DNS-EMBB-ENVOY -j REDIRECT --to-ports 8000 2>/dev/null || iptables -t nat -A PREROUTING -i ogstun2s -s 10.63.1.0/24 -p tcp --dport 8000 -m comment --comment DNS-EMBB-ENVOY -j REDIRECT --to-ports 8000
+                    iptables -t nat -C PREROUTING -i ogstun2s -s 10.63.1.0/24 -p tcp --dport 30090 -m comment --comment DNS-EMBB-ENVOY -j REDIRECT --to-ports 8000 2>/dev/null || iptables -t nat -A PREROUTING -i ogstun2s -s 10.63.1.0/24 -p tcp --dport 30090 -m comment --comment DNS-EMBB-ENVOY -j REDIRECT --to-ports 8000
+          livenessProbe:
+            exec:
+              command:
+                - pgrep
+                - open5gs-upfd
+            failureThreshold: 3
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: upf
+          ports:
+            - containerPort: 8805
+              name: pfcp
+              protocol: UDP
+            - containerPort: 2152
+              name: gtpu
+              protocol: UDP
+            - containerPort: 9090
+              name: metrics
+              protocol: TCP
+          readinessProbe:
+            exec:
+              command:
+                - pgrep
+                - open5gs-upfd
+            failureThreshold: 3
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: '2'
+              memory: 1Gi
+            requests:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            capabilities:
+              add:
+                - NET_ADMIN
+                - NET_RAW
+                - SYS_ADMIN
+            privileged: true
+          startupProbe:
+            exec:
+              command:
+                - pgrep
+                - open5gs-upfd
+            failureThreshold: 3
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+            - mountPath: /etc/open5gs/custom
+              name: config
+            - mountPath: /var/log/open5gs
+              name: logs
+              subPath: upf-gnb-2
+            - mountPath: /dev/net/tun
+              name: dev-net-tun
+            - name: dns-shaper
+              mountPath: /opt/dns-shaper
+              readOnly: true
+        - name: envoy
+          image: docker.io/envoyproxy/envoy:v1.31-latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              sed "s/HOST_IP_PLACEHOLDER/${HOST_IP}/g" /etc/envoy-config/envoy.yaml > /tmp/envoy.yaml
+              exec envoy -c /tmp/envoy.yaml --service-cluster upf-gnb-2-envoy --service-node upf-gnb-2
+          ports:
+            - containerPort: 8000
+              name: llm-proxy
+              protocol: TCP
+            - containerPort: 9901
+              name: envoy-admin
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /ready
+              port: 9901
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: 500m
+              memory: 256Mi
+            requests:
+              cpu: 100m
+              memory: 64Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+            - mountPath: /etc/envoy-config
+              name: envoy-config
+              readOnly: true
+        - name: dns-tc-exporter
+          image: 10.34.100.93:30500/dns-tc-exporter:v3
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: SITE
+              value: gnb-2
+            - name: TC_MAPPINGS
+              value: downlink|ogstun2s|1:11|embb,downlink|ogstun2s|1:12|urllc,downlink|ogstun2s|1:13|mmtc,uplink|ifbdns2|2:11|embb,uplink|ifbdns2|2:12|urllc,uplink|ifbdns2|2:13|mmtc
+          ports:
+            - name: dns-metrics
+              containerPort: 9200
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: dns-metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: dns-metrics
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      dnsPolicy: ClusterFirst
+      nodeSelector:
+        site: gnb-2
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - configMap:
+            defaultMode: 420
+            name: upf-gnb-2-config
+          name: config
+        - configMap:
+            defaultMode: 420
+            name: upf-gnb-2-envoy-config
+          name: envoy-config
+        - hostPath:
+            path: /mnt/data/open5gs-logs
+            type: DirectoryOrCreate
+          name: logs
+        - hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+          name: dev-net-tun
+        - name: dns-shaper
+          configMap:
+            name: dns-shaper-gnb2-v1
+            defaultMode: 365
+  updateStrategy:
+    rollingUpdate:
+      partition: 0
+    type: RollingUpdate
+
