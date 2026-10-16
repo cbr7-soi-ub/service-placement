@@ -1,0 +1,203 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: upf
+  namespace: open5gs
+spec:
+  selector:
+    app: upf
+  ports:
+  - name: pfcp
+    port: 8805
+    targetPort: 8805
+    protocol: UDP
+  - name: gtpu
+    port: 2152
+    targetPort: 2152
+    protocol: UDP
+  - name: metrics
+    port: 9090
+    targetPort: 9090
+    protocol: TCP
+  - name: dnn-traffic
+    port: 9100
+    targetPort: 9100
+    protocol: TCP
+  - name: llm-proxy
+    port: 8000
+    targetPort: 8000
+    protocol: TCP
+  - name: envoy-admin
+    port: 9901
+    targetPort: 9901
+    protocol: TCP
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: upf
+  namespace: open5gs
+spec:
+  serviceName: upf
+  replicas: 1
+  selector:
+    matchLabels:
+      app: upf
+  template:
+    metadata:
+      labels:
+        app: upf
+      annotations:
+        cni.projectcalico.org/ipAddrs: "[\"172.16.10.7\"]"
+    spec:
+      nodeSelector:
+        site: core
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      containers:
+      - name: upf
+        image: open5gs-upf:latest
+        imagePullPolicy: Never
+
+        securityContext:
+          capabilities:
+            add:
+            - NET_ADMIN  # Required for GTP-U and iptables
+            - NET_RAW
+            - SYS_ADMIN
+          privileged: true  # Required for TUN device and iptables
+
+        lifecycle:
+          postStart:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  # Redirect HTTP traffic to LLM ports (8000 / 30090) from UE tunnels (ogstun+) to local Envoy before masquerade
+                  iptables -t nat -C PREROUTING -i ogstun+ -p tcp --dport 8000 -j REDIRECT --to-ports 8000 2>/dev/null || \
+                    iptables -t nat -A PREROUTING -i ogstun+ -p tcp --dport 8000 -j REDIRECT --to-ports 8000
+                  iptables -t nat -C PREROUTING -i ogstun+ -p tcp --dport 30090 -j REDIRECT --to-ports 8000 2>/dev/null || \
+                    iptables -t nat -A PREROUTING -i ogstun+ -p tcp --dport 30090 -j REDIRECT --to-ports 8000
+
+        ports:
+        - name: pfcp
+          containerPort: 8805
+          protocol: UDP
+        - name: gtpu
+          containerPort: 2152
+          hostPort: 2152
+          protocol: UDP
+        - name: metrics
+          containerPort: 9090
+          protocol: TCP
+        
+        env:
+        - name: DB_URI
+          value: "mongodb://mongodb.open5gs.svc.cluster.local:27017/open5gs"
+        
+        volumeMounts:
+        - name: config
+          mountPath: /etc/open5gs/custom
+        - name: logs
+          mountPath: /var/log/open5gs
+          subPath: upf
+        - name: dev-net-tun 
+          mountPath: /dev/net/tun
+        
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "2000m"        
+        startupProbe:
+          exec:
+            command: ["pgrep", "open5gs-upfd"]
+          initialDelaySeconds: 15
+          periodSeconds: 10
+          failureThreshold: 3
+        livenessProbe:
+          exec:
+            command: ["pgrep", "open5gs-upfd"]
+          initialDelaySeconds: 20
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          exec:
+            command: ["pgrep", "open5gs-upfd"]
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          failureThreshold: 3
+
+      - name: dnn-traffic-exporter
+        image: dnn-traffic-exporter:latest
+        imagePullPolicy: Never
+        env:
+        - name: MAPPINGS
+          value: "ogstun:embb.testbed:imsi-001011000000001:core,ogstun2:urllc.v2x:imsi-001011000000001:core,ogstun3:mmtc.testbed:imsi-001011000000001:core"
+        ports:
+        - name: dnn-traffic
+          containerPort: 9100
+          protocol: TCP
+        resources:
+          requests:
+            memory: "32Mi"
+            cpu: "10m"
+          limits:
+            memory: "64Mi"
+            cpu: "100m"
+
+      - name: envoy
+        image: docker.io/envoyproxy/envoy:v1.31-latest
+        imagePullPolicy: IfNotPresent
+        args:
+          - -c
+          - /etc/envoy/envoy.yaml
+          - --service-cluster
+          - upf-core-envoy
+          - --service-node
+          - upf-core
+        ports:
+          - containerPort: 8000
+            name: llm-proxy
+            protocol: TCP
+          - containerPort: 9901
+            name: envoy-admin
+            protocol: TCP
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 9901
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+          - name: envoy-config
+            mountPath: /etc/envoy
+            readOnly: true
+
+      volumes:
+      - name: config
+        configMap:
+          name: upf-config
+      - name: envoy-config
+        configMap:
+          name: upf-envoy-config
+      - name: logs
+        hostPath:
+          path: /mnt/data/open5gs-logs
+          type: DirectoryOrCreate
+      - name: dev-net-tun
+        hostPath:
+          path: /dev/net/tun
+          type: CharDevice
+
