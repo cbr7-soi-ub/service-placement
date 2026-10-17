@@ -1,0 +1,20 @@
+{
+  "config": {
+    "url": "http://10.34.211.197:30090/v1/chat/completions",
+    "mode": "closed_loop",
+    "stages": "10 20 50 100 20",
+    "duration": 90,
+    "tail_ratio": 0.4,
+    "cooldown": 10,
+    "warmup": 5,
+    "slo_threshold_ms": 2000.0,
+    "model": "Qwen/Qwen3-4B-AWQ",
+    "max_tokens": 128,
+    "min_tokens": 120,
+    "prompt_type": "short",
+    "temperature": 0.7,
+    "output_dir": "/home/yogarn/projects/lab/5g-ai-edge/5g-placement-controller/test/results"
+  },
+  "timestamp": 1792226732.617914,
+  "stages": []
+}

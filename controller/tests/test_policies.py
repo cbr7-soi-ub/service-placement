@@ -217,7 +217,57 @@ class TestPolicies(unittest.TestCase):
         )
         self.assertEqual(dec.target_nodes[0], "gnb-2")
 
+    def test_adaptive_guarded_scale_down_deschedules_worst_node(self) -> None:
+        """When scaling down from 2 to 1, the lower-scoring node is marked for descheduling."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=0.0,
+            cooldown_down_sec=0.0,
+            min_replicas=1,
+            max_replicas=2,
+            initial_mu_rps=10.0,
+        )
+        # Higher traffic locality on gnb-3 makes gnb-3 score higher than gnb-2
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 2.0, "gnb-2": 0.0},
+            traffic_shares={"gnb-3": 1.0, "gnb-2": 0.0},
+            total_lambda=2.0,
+        )
+        slo_low = SLOMetricsSnapshot(p90_latency_ms=400.0, active_inflight_requests=1)
+
+        # Trigger candidate window
+        policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_low,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-3"],
+        )
+
+        # Force stabilization elapsed
+        policy._last_scale_down_candidate_time = time.time() - 10.0
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_low,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-3"],
+        )
+
+        self.assertEqual(dec.scale_direction, "DOWN")
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.target_nodes, ["gnb-3"])
+        self.assertEqual(dec.deschedule_nodes, ["gnb-2"])
+        self.assertIn("DESCHEDULER", dec.placement_reason)
+        self.assertIn("gnb-2", dec.placement_reason)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

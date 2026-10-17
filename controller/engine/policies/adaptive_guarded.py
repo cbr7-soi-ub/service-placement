@@ -256,6 +256,15 @@ class AdaptiveGuardedPolicy(BasePolicy):
         else:
             chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
 
+        node_scores_dict = {n.name: round(s, 3) for n, s, _, _ in node_scores}
+
+        # Descheduler candidate selection: pods on nodes not retained in chosen_nodes
+        # sorted ascending by score (worst node first)
+        deschedule_candidates = sorted(
+            [name for name in (current_nodes or []) if name not in chosen_nodes],
+            key=lambda name: node_scores_dict.get(name, 0.0),
+        )
+
         placement_breakdown = ", ".join(
             f"{n.name}(Score={s:.2f}, R={r:.2f}, M={m:.2f})"
             for n, s, r, m in node_scores
@@ -263,6 +272,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
         placement_reason = (
             f"Selected nodes {chosen_nodes} based on headroom feasibility & locality: {placement_breakdown}."
         )
+        if deschedule_candidates:
+            placement_reason += f" [DESCHEDULER] Marked worst-scoring node(s) {deschedule_candidates} for eviction."
 
         return PolicyDecision(
             policy_name=self.name,
@@ -275,6 +286,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
             placement_reason=placement_reason,
             latency_ratio=ratio,
             estimated_mu_rps=self._mu_hat_rps,
+            node_scores=node_scores_dict,
+            deschedule_nodes=deschedule_candidates,
             metrics={
                 "p90_ms": p90,
                 "ratio": ratio,

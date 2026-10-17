@@ -80,6 +80,11 @@ class PureRatioPolicy(BasePolicy):
             reverse=True,
         )
         chosen_nodes = [n.name for n in gpu_nodes[:target_replicas]]
+        node_scores_dict = {n.name: round(n.available.vram, 2) for n in gpu_nodes}
+        deschedule_candidates = sorted(
+            [name for name in (current_nodes or []) if name not in chosen_nodes],
+            key=lambda name: node_scores_dict.get(name, 0.0),
+        )
 
         scale_reason = (
             f"Pure ratio rule: P90={p90:.1f}ms / SLO={self._slo_target_ms:.1f}ms "
@@ -87,6 +92,8 @@ class PureRatioPolicy(BasePolicy):
             f"pending={pending_replicas}) -> target={target_replicas} replica(s)."
         )
         placement_reason = f"Allocated onto top GPU node(s): {chosen_nodes}."
+        if deschedule_candidates:
+            placement_reason += f" [DESCHEDULER] Marked worst node(s) {deschedule_candidates} for eviction."
 
         return PolicyDecision(
             policy_name=self.name,
@@ -99,6 +106,8 @@ class PureRatioPolicy(BasePolicy):
             placement_reason=placement_reason,
             latency_ratio=ratio,
             estimated_mu_rps=17.0,
+            node_scores=node_scores_dict,
+            deschedule_nodes=deschedule_candidates,
             metrics={
                 "p90_ms": p90,
                 "ratio": ratio,

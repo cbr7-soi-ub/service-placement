@@ -488,21 +488,186 @@ class KubernetesPlacementClient:
             namespace=workload.namespace,
         )
 
+    def scale_deployment_replicas(
+        self,
+        deployment_name: str,
+        replicas: int,
+        namespace: str | None = None,
+    ) -> ActuationResult:
+        """Directly adjust spec.replicas for a Deployment without mutating template."""
+        ns = namespace or self._settings.default_namespace
+        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            msg = f"[DRY-RUN] Scaled '{ns}/{deployment_name}' to replicas={replicas}"
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node="",
+                mechanism="scale-deployment-replicas",
+                dry_run=True,
+                message=msg,
+            )
+        try:
+            self._apps_v1.patch_namespaced_deployment(
+                name=deployment_name,
+                namespace=ns,
+                body={"spec": {"replicas": replicas}},
+            )
+            msg = f"Scaled '{ns}/{deployment_name}' -> replicas={replicas}"
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node="",
+                mechanism="scale-deployment-replicas",
+                dry_run=False,
+                message=msg,
+            )
+        except Exception as exc:
+            msg = f"Failed scaling '{ns}/{deployment_name}' to replicas={replicas}: {exc}"
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node="",
+                mechanism="scale-deployment-replicas",
+                dry_run=False,
+                message=msg,
+            )
+
+    def deschedule_worst_pod(
+        self,
+        deployment_name: str,
+        namespace: str | None = None,
+        node_scores: dict[str, float] | None = None,
+        target_nodes: list[str] | None = None,
+        deschedule_nodes: list[str] | None = None,
+    ) -> ActuationResult:
+        """Identify and destroy the pod running on the lowest-scoring (worst) node."""
+        ns = namespace or self._settings.default_namespace
+        worst_name = "unknown"
+        if deschedule_nodes:
+            worst_name = deschedule_nodes[0]
+        elif node_scores:
+            worst_name = min(node_scores.items(), key=lambda x: x[1])[0]
+        elif target_nodes:
+            worst_name = target_nodes[-1]
+
+        if self._settings.dry_run or not self._connected or self._core_v1 is None:
+            msg = f"[DRY-RUN] [DESCHEDULER] Evicted pod on worst-scoring node '{worst_name}'"
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=worst_name,
+                mechanism="descheduler-pod-eviction",
+                dry_run=True,
+                message=msg,
+            )
+
+        try:
+            pods = self._core_v1.list_namespaced_pod(
+                namespace=ns,
+                label_selector=f"app={deployment_name}",
+            )
+            active_pods = [
+                p for p in pods.items
+                if p.metadata and p.metadata.deletion_timestamp is None and p.spec and p.spec.node_name
+            ]
+            if len(active_pods) <= 1:
+                msg = f"[DESCHEDULER] Skipped: only {len(active_pods)} active pod(s) remaining for '{ns}/{deployment_name}'."
+                logger.debug(msg)
+                return ActuationResult(
+                    success=False,
+                    workload_name=deployment_name,
+                    namespace=ns,
+                    target_node="",
+                    mechanism="descheduler-pod-eviction",
+                    dry_run=False,
+                    message=msg,
+                )
+
+            target_set = set(target_nodes or [])
+
+            def pod_score_key(pod: Any) -> tuple[int, float]:
+                node_name = pod.spec.node_name
+                # Prefer evicting pods on nodes that are NOT in target_nodes
+                not_in_target = 0 if (target_set and node_name not in target_set) else 1
+                score = (node_scores or {}).get(node_name, 1.0)
+                return (not_in_target, score)
+
+            active_pods.sort(key=pod_score_key)
+            worst_pod = active_pods[0]
+            pod_name = worst_pod.metadata.name
+            node_name = worst_pod.spec.node_name
+            score_val = (node_scores or {}).get(node_name, 0.0)
+
+            logger.info(
+                "[DESCHEDULER] Selected pod '%s' on worst-scoring node '%s' (Score=%.2f) for termination.",
+                pod_name, node_name, score_val
+            )
+
+            # 1. Annotate with lowest deletion cost so Kubernetes replica manager prioritizes it
+            try:
+                self._core_v1.patch_namespaced_pod(
+                    name=pod_name,
+                    namespace=ns,
+                    body={"metadata": {"annotations": {"controller.kubernetes.io/pod-deletion-cost": "-1000"}}},
+                )
+            except Exception as ann_exc:
+                logger.debug("Failed annotating pod deletion cost: %s", ann_exc)
+
+            # 2. Directly delete the worst pod so it begins terminating immediately
+            self._core_v1.delete_namespaced_pod(name=pod_name, namespace=ns)
+            msg = (
+                f"[DESCHEDULER] Destroyed pod '{pod_name}' on worst-scoring node '{node_name}' "
+                f"(Score={score_val:.2f})."
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=node_name,
+                mechanism="descheduler-pod-eviction",
+                dry_run=False,
+                message=msg,
+            )
+        except Exception as exc:
+            msg = f"Failed descheduling pod for '{ns}/{deployment_name}': {exc}"
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node="",
+                mechanism="descheduler-pod-eviction",
+                dry_run=False,
+                message=msg,
+            )
+
     def actuate_policy_decision(
         self,
         workload: Workload,
         target_replicas: int,
         target_nodes: list[str],
         scale_direction: str,
+        deschedule_nodes: list[str] | None = None,
+        node_scores: dict[str, float] | None = None,
     ) -> ActuationResult:
         """Actuate policy decision: scale Deployment replicas and enforce node placement."""
         ns = workload.namespace
         dep_name = workload.name
 
         if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            desched_msg = f", descheduled={deschedule_nodes}" if deschedule_nodes else ""
             msg = (
                 f"[DRY-RUN] Actuated policy for '{ns}/{dep_name}': "
-                f"target_replicas={target_replicas}, nodes={target_nodes}, direction={scale_direction}"
+                f"target_replicas={target_replicas}, nodes={target_nodes}, direction={scale_direction}{desched_msg}"
             )
             logger.info(msg)
             return ActuationResult(
@@ -559,6 +724,17 @@ class KubernetesPlacementClient:
                 message=msg,
             )
 
+        # Descheduler: When scaling down, identify and destroy the pod on the worst node
+        desched_result = None
+        if scale_direction == "DOWN" and curr_replicas > target_replicas:
+            desched_result = self.deschedule_worst_pod(
+                deployment_name=dep_name,
+                namespace=ns,
+                node_scores=node_scores,
+                target_nodes=target_nodes,
+                deschedule_nodes=deschedule_nodes,
+            )
+
         # Scale only spec.replicas: template remains untouched, preventing rolling updates
         patch_body: dict[str, Any] = {
             "spec": {
@@ -572,9 +748,10 @@ class KubernetesPlacementClient:
                 namespace=ns,
                 body=patch_body,
             )
+            desched_suffix = f" | {desched_result.message}" if desched_result and desched_result.success else ""
             msg = (
                 f"Actuated '{ns}/{dep_name}' -> replicas={target_replicas} "
-                f"(direction={scale_direction}), nodes={target_nodes}"
+                f"(direction={scale_direction}), nodes={target_nodes}{desched_suffix}"
             )
             logger.info(msg)
             return ActuationResult(

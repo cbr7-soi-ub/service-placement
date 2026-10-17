@@ -109,6 +109,8 @@ class MECPlacementController:
                     target_replicas=policy_decision.target_replicas,
                     target_nodes=policy_decision.target_nodes,
                     scale_direction=policy_decision.scale_direction,
+                    deschedule_nodes=policy_decision.deschedule_nodes,
+                    node_scores=policy_decision.node_scores,
                 )
                 return policy_decision, actuation
 
@@ -145,6 +147,75 @@ class MECPlacementController:
             target_node=decision.selected_node.name,
         )
         return decision, actuation
+
+    def deschedule_worst(self, workload: Workload) -> ActuationResult:
+        """On-demand descheduler run: Identify and terminate the pod on the lowest-scoring node."""
+        nodes = self._node_collector.collect()
+        slo_snapshot = self._slo_collector.collect()
+        mobility_snapshot = self._mobility_collector.collect()
+
+        actual_pod_nodes = self._k8s_client.get_deployment_pod_nodes(
+            deployment_name=workload.name,
+            namespace=workload.namespace,
+        )
+        ready_reps, pending_reps, desired_reps = self._k8s_client.get_deployment_replica_status(
+            deployment_name=workload.name,
+            namespace=workload.namespace,
+        )
+
+        cluster_state = ClusterState.from_nodes(
+            nodes=nodes,
+            slo_metrics=slo_snapshot.raw,
+            mobility_metrics=mobility_snapshot.raw,
+        )
+
+        if self._policy is not None:
+            decision = self._policy.evaluate(
+                cluster_state=cluster_state,
+                workload=workload,
+                slo_snapshot=slo_snapshot,
+                mobility_snapshot=mobility_snapshot,
+                current_replicas=ready_reps,
+                pending_replicas=pending_reps,
+                current_nodes=actual_pod_nodes,
+            )
+            node_scores = decision.node_scores
+            deschedule_nodes = decision.deschedule_nodes
+            target_nodes = decision.target_nodes
+        else:
+            node_scores = {}
+            for node in cluster_state.nodes:
+                if node.capacity.gpu > 0 and node.is_ready:
+                    r_cpu = node.available.cpu / max(1.0, node.capacity.cpu)
+                    r_gpu = node.available.gpu / max(1.0, node.capacity.gpu)
+                    node_scores[node.name] = round(0.5 * r_cpu + 0.5 * r_gpu, 3)
+            sorted_nodes = sorted(node_scores.keys(), key=lambda n: node_scores.get(n, 0.0))
+            deschedule_nodes = sorted_nodes[:1]
+            target_nodes = sorted_nodes[1:]
+
+        logger.info(
+            "[DESCHEDULER] Active pods on: %s. Node scores: %s. Descheduling candidate: %s",
+            actual_pod_nodes,
+            node_scores,
+            deschedule_nodes,
+        )
+
+        actuation = self._k8s_client.deschedule_worst_pod(
+            deployment_name=workload.name,
+            namespace=workload.namespace,
+            node_scores=node_scores,
+            target_nodes=target_nodes,
+            deschedule_nodes=deschedule_nodes,
+        )
+
+        if actuation.success and desired_reps > 1:
+            self._k8s_client.scale_deployment_replicas(
+                deployment_name=workload.name,
+                replicas=desired_reps - 1,
+                namespace=workload.namespace,
+            )
+
+        return actuation
 
     def run_loop(
         self,
@@ -270,6 +341,8 @@ def print_policy_decision_summary(
     print(f"  • Replicas Ready   : {decision.current_replicas} (Pending/Starting: {decision.pending_replicas})")
     print(f"  • Target Replicas  : {decision.target_replicas} (Direction: {decision.scale_direction})")
     print(f"  • Target Node(s)   : {decision.target_nodes}")
+    if decision.deschedule_nodes:
+        print(f"  • Descheduled Node : {decision.deschedule_nodes} (Lowest fitness score)")
     print(f"  • Scaling Reason   : {decision.scale_reason}")
     print(f"  • Placement Reason : {decision.placement_reason}")
     if actuation is not None:
@@ -444,6 +517,11 @@ def parse_args() -> argparse.Namespace:
         default=10.0,
         help="Polling interval in seconds when --loop is enabled",
     )
+    parser.add_argument(
+        "--deschedule",
+        action="store_true",
+        help="On-demand descheduler: identify and terminate the pod on the worst-scoring node immediately",
+    )
     return parser.parse_args()
 
 
@@ -513,6 +591,18 @@ def main() -> None:
         policy = None
 
     controller = build_default_controller(settings=settings, policy=policy)
+
+    if args.deschedule:
+        logger.info("Executing on-demand descheduler run...")
+        actuation = controller.deschedule_worst(workload=workload)
+        status_sym = "✓" if actuation.success else "✗"
+        print("\n" + "=" * 92)
+        print(f"ON-DEMAND DESCHEDULER REPORT | Workload: {workload.namespace}/{workload.name}")
+        print("=" * 92)
+        print(f"  • Descheduler Result {status_sym}: {actuation.message}")
+        print("=" * 92 + "\n")
+        return
+
     max_iters = None if args.loop else 1
     controller.run_loop(workload=workload, max_iterations=max_iters)
 

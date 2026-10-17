@@ -122,6 +122,66 @@ def build_chat_payload(
     return payload
 
 
+class LinkHealthMonitor:
+    """Monitors 5G UE link / UERANSIM connectivity.
+
+    If UERANSIM drops, disconnects, or hangs, automatically pauses traffic,
+    waits until the link recovers, and then resumes traffic generation smoothly.
+    """
+
+    def __init__(self, check_url: str):
+        self.check_url = check_url
+        self.is_healthy = asyncio.Event()
+        self.is_healthy.set()
+        self._lock = asyncio.Lock()
+        self._recovering = False
+
+    async def report_failure(self, session: aiohttp.ClientSession, error_str: str) -> None:
+        """Handle connection errors. If network/interface dropped, pause workers and wait."""
+        network_keywords = [
+            "cannot assign", "unreachable", "connection refused",
+            "reset by peer", "connector", "errno 99", "timed out", "timeout"
+        ]
+        if not any(k in error_str.lower() for k in network_keywords):
+            return
+
+        async with self._lock:
+            if self._recovering:
+                return
+            self._recovering = True
+            self.is_healthy.clear()
+
+        logger.warning(
+            "[UERANSIM Link Lost] 5G interface / UERANSIM connection issue: %s. Pausing traffic...",
+            error_str[:90],
+        )
+
+        health_url = self.check_url.rsplit("/v1/", 1)[0] + "/health"
+        while True:
+            await asyncio.sleep(2.0)
+            try:
+                probe_timeout = aiohttp.ClientTimeout(total=4.0, connect=2.0)
+                async with session.get(health_url, timeout=probe_timeout) as resp:
+                    if resp.status == 200:
+                        break
+            except Exception:
+                try:
+                    async with session.post(
+                        self.check_url,
+                        json={"model": "probe", "max_tokens": 1},
+                        timeout=aiohttp.ClientTimeout(total=4.0, connect=2.0),
+                    ) as resp:
+                        if resp.status in (200, 400, 404, 422):
+                            break
+                except Exception:
+                    pass
+
+        logger.info("[UERANSIM Link Restored] 5G connection re-established! Resuming load test...")
+        async with self._lock:
+            self._recovering = False
+            self.is_healthy.set()
+
+
 async def send_streaming_request(
     session: aiohttp.ClientSession,
     url: str,
@@ -134,7 +194,7 @@ async def send_streaming_request(
     tail_start_wall: float,
     slo_threshold_ms: float,
     is_warmup: bool = False,
-    timeout_sec: float = 180.0,
+    timeout_sec: float = 45.0,
 ) -> RequestRecord:
     """Send a streaming request, accurately measuring TTFT, RTT, and SSE chunks."""
     t_start = time.perf_counter()
@@ -147,7 +207,7 @@ async def send_streaming_request(
     upf_site = "unknown"
     error_msg = ""
 
-    client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=15.0)
+    client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0)
 
     try:
         async with session.post(
@@ -320,9 +380,11 @@ async def run_closed_loop_worker(
     stage_duration: float,
     tail_start_wall: float,
     slo_threshold_ms: float,
+    link_monitor: LinkHealthMonitor,
 ) -> None:
     """Continuous worker issuing requests as soon as the prior one completes."""
     while not stop_event.is_set():
+        await link_monitor.is_healthy.wait()
         req_counter[0] += 1
         current_req_id = req_counter[0]
         rec = await send_streaming_request(
@@ -338,6 +400,8 @@ async def run_closed_loop_worker(
             slo_threshold_ms=slo_threshold_ms,
         )
         results_list.append(rec)
+        if rec.http_status == 0 and not stop_event.is_set():
+            await link_monitor.report_failure(session, rec.error_msg)
 
 
 async def run_poisson_stage(
@@ -349,6 +413,7 @@ async def run_poisson_stage(
     tail_start_wall: float,
     slo_threshold_ms: float,
     stop_event: asyncio.Event,
+    link_monitor: LinkHealthMonitor,
 ) -> list[RequestRecord]:
     """Generates an open-loop Poisson arrival process at rate lambda."""
     results: list[RequestRecord] = []
@@ -358,6 +423,7 @@ async def run_poisson_stage(
     deadline = stage_start_wall + duration_s
 
     while not stop_event.is_set() and time.time() < deadline:
+        await link_monitor.is_healthy.wait()
         req_id += 1
         task = asyncio.create_task(
             send_streaming_request(
@@ -394,10 +460,15 @@ async def run_poisson_stage(
         logger.info(
             "Stage duration elapsed. Draining %d in-flight requests...", len(active_tasks)
         )
-        done, _ = await asyncio.wait(active_tasks, timeout=30.0)
+        done, pending = await asyncio.wait(active_tasks, timeout=5.0)
+        for t in pending:
+            t.cancel()
         for t in done:
             if not t.cancelled() and t.exception() is None:
-                results.append(t.result())
+                rec = t.result()
+                results.append(rec)
+                if rec.http_status == 0 and not stop_event.is_set():
+                    await link_monitor.report_failure(session, rec.error_msg)
 
     return results
 
@@ -446,7 +517,12 @@ async def main_async(args: argparse.Namespace) -> None:
     loop = asyncio.get_running_loop()
 
     def handle_sig():
-        logger.warning("Interrupt signal received. Gracefully stopping...")
+        if stop_event.is_set():
+            logger.warning("Force abort requested (second Ctrl+C). Exiting immediately.")
+            sys.exit(130)
+        logger.warning(
+            "Interrupt signal received (Ctrl+C). Gracefully draining and saving report... (Press again to force exit)"
+        )
         stop_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -470,7 +546,7 @@ async def main_async(args: argparse.Namespace) -> None:
         limit=1000,
         limit_per_host=500,
         enable_cleanup_closed=True,
-        force_close=False,
+        force_close=args.force_close,
     )
 
     logger.info("=" * 78)
@@ -487,6 +563,7 @@ async def main_async(args: argparse.Namespace) -> None:
     logger.info("=" * 78)
 
     all_stage_summaries: list[dict[str, Any]] = []
+    link_monitor = LinkHealthMonitor(check_url=args.url)
 
     async with aiohttp.ClientSession(connector=connector) as session:
         # 1. Warm-up Phase
@@ -542,6 +619,7 @@ async def main_async(args: argparse.Namespace) -> None:
                                 stage_duration=args.duration,
                                 tail_start_wall=tail_start_wall,
                                 slo_threshold_ms=args.slo_threshold_ms,
+                                link_monitor=link_monitor,
                             )
                         )
                         for w_id in range(concurrency)
@@ -568,7 +646,12 @@ async def main_async(args: argparse.Namespace) -> None:
                             )
 
                     stage_stop.set()
-                    await asyncio.gather(*workers, return_exceptions=True)
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        for w in workers:
+                            w.cancel()
+                        await asyncio.gather(*workers, return_exceptions=True)
 
                 else:
                     # Open-loop Poisson
@@ -581,6 +664,7 @@ async def main_async(args: argparse.Namespace) -> None:
                         tail_start_wall=tail_start_wall,
                         slo_threshold_ms=args.slo_threshold_ms,
                         stop_event=stop_event,
+                        link_monitor=link_monitor,
                     )
 
                 # Persist records immediately
@@ -745,6 +829,12 @@ def parse_arguments() -> argparse.Namespace:
         "--output-dir",
         default="5g-placement-controller/test/results",
         help="Directory to store JSONL requests log and final JSON summary",
+    )
+    parser.add_argument(
+        "--force-close",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Close TCP connection after each request to ensure L4 load balancers distribute requests evenly across replicas (default: True)",
     )
     return parser.parse_args()
 

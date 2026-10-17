@@ -38,7 +38,7 @@ ulimit -n 65535 2>/dev/null || true
 
 ARG_PROFILE="${1:-ramp}"
 ARG_DURATION="${2:-90}"
-ARG_URL="${3:-http://10.34.211.196:30090/v1/chat/completions}"
+ARG_URL="${3:-http://10.34.211.197:30090/v1/chat/completions}"
 
 # Resolve profile to stages
 case "${ARG_PROFILE}" in
@@ -82,6 +82,28 @@ echo "==========================================================================
 echo ""
 echo "[*] Make sure the controller is running in another terminal:"
 echo "    PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py --policy adaptive --loop"
+echo ""
+
+# ------------------------------------------------------------------------------
+# Pre-Flight: Check if 5G UE link / UERANSIM PDU session is active
+# ------------------------------------------------------------------------------
+HEALTH_URL="${VLLM_URL%/v1/*}/health"
+echo "[*] Verifying 5G UE link to ${VLLM_URL}..."
+RETRY_COUNT=0
+MAX_RETRIES=60
+
+while ! curl -s --max-time 3 "${HEALTH_URL}" >/dev/null 2>&1 && \
+      ! curl -s --max-time 3 -X POST "${VLLM_URL}" -H "Content-Type: application/json" -d '{"model":"probe"}' >/dev/null 2>&1; do
+  RETRY_COUNT=$((RETRY_COUNT + 1))
+  if [ "${RETRY_COUNT}" -ge "${MAX_RETRIES}" ]; then
+    echo "[!] ERROR: 5G UE connection / target service not reachable after 3 minutes."
+    echo "    Please verify UERANSIM process and gNB/UPF connectivity."
+    exit 1
+  fi
+  echo "    [WAIT] 5G link / UERANSIM not responding. Waiting for PDU session to establish... (${RETRY_COUNT}/${MAX_RETRIES})"
+  sleep 3
+done
+echo "[+] 5G UE link is active and target service is reachable!"
 echo ""
 
 # Execute sustained load generator

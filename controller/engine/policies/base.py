@@ -25,6 +25,8 @@ class PolicyDecision:
     placement_reason: str
     latency_ratio: float
     estimated_mu_rps: float
+    node_scores: dict[str, float] = field(default_factory=dict)
+    deschedule_nodes: list[str] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
 
 

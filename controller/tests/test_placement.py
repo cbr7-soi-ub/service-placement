@@ -348,6 +348,105 @@ class TestResourceAwarePlacement(unittest.TestCase):
             "ran-mec-edge-1",
         )
 
+    def test_deschedule_worst_pod_annotates_and_deletes_pod(self) -> None:
+        """deschedule_worst_pod must annotate lowest-cost deletion annotation and delete pod on worst node."""
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+
+        pod_gnb2 = MagicMock()
+        pod_gnb2.metadata.name = "vllm-pod-gnb2"
+        pod_gnb2.metadata.deletion_timestamp = None
+        pod_gnb2.spec.node_name = "ran-mec-gnb-2"
+
+        pod_edge1 = MagicMock()
+        pod_edge1.metadata.name = "vllm-pod-edge1"
+        pod_edge1.metadata.deletion_timestamp = None
+        pod_edge1.spec.node_name = "ran-mec-edge-1"
+
+        mock_core_v1.list_namespaced_pod.return_value.items = [pod_gnb2, pod_edge1]
+
+        settings = KubernetesSettings(default_namespace="services", dry_run=False)
+        client = KubernetesPlacementClient(
+            settings=settings,
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+        )
+        client._connected = True
+
+        result = client.deschedule_worst_pod(
+            deployment_name="vllm-edge-inference",
+            namespace="services",
+            node_scores={"ran-mec-edge-1": 0.85, "ran-mec-gnb-2": 0.45},
+            target_nodes=["ran-mec-edge-1"],
+            deschedule_nodes=["ran-mec-gnb-2"],
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.target_node, "ran-mec-gnb-2")
+        self.assertEqual(result.mechanism, "descheduler-pod-eviction")
+
+        # Must annotate pod-deletion-cost: "-1000"
+        mock_core_v1.patch_namespaced_pod.assert_called_once_with(
+            name="vllm-pod-gnb2",
+            namespace="services",
+            body={"metadata": {"annotations": {"controller.kubernetes.io/pod-deletion-cost": "-1000"}}},
+        )
+        # Must issue delete request
+        mock_core_v1.delete_namespaced_pod.assert_called_once_with(
+            name="vllm-pod-gnb2",
+            namespace="services",
+        )
+
+    def test_actuate_policy_decision_scale_down_triggers_descheduler(self) -> None:
+        """When scale_direction is DOWN, actuate_policy_decision deschedules worst pod and scales down."""
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+
+        current_dep = MagicMock()
+        current_dep.spec.replicas = 2
+        mock_apps_v1.read_namespaced_deployment.return_value = current_dep
+
+        pod_gnb2 = MagicMock()
+        pod_gnb2.metadata.name = "vllm-pod-gnb2"
+        pod_gnb2.metadata.deletion_timestamp = None
+        pod_gnb2.spec.node_name = "ran-mec-gnb-2"
+
+        pod_edge1 = MagicMock()
+        pod_edge1.metadata.name = "vllm-pod-edge1"
+        pod_edge1.metadata.deletion_timestamp = None
+        pod_edge1.spec.node_name = "ran-mec-edge-1"
+
+        mock_core_v1.list_namespaced_pod.return_value.items = [pod_gnb2, pod_edge1]
+
+        settings = KubernetesSettings(default_namespace="services", dry_run=False)
+        client = KubernetesPlacementClient(
+            settings=settings,
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+        )
+        client._connected = True
+
+        result = client.actuate_policy_decision(
+            workload=self.workload,
+            target_replicas=1,
+            target_nodes=["ran-mec-edge-1"],
+            scale_direction="DOWN",
+            deschedule_nodes=["ran-mec-gnb-2"],
+            node_scores={"ran-mec-edge-1": 0.85, "ran-mec-gnb-2": 0.45},
+        )
+
+        self.assertTrue(result.success)
+        mock_core_v1.delete_namespaced_pod.assert_called_once_with(
+            name="vllm-pod-gnb2",
+            namespace="services",
+        )
+        mock_apps_v1.patch_namespaced_deployment.assert_called_once_with(
+            name="vllm-edge-inference",
+            namespace="services",
+            body={"spec": {"replicas": 1}},
+        )
+        self.assertIn("Destroyed pod", result.message)
+
 
 if __name__ == "__main__":
     unittest.main()
