@@ -1,0 +1,202 @@
+apiVersion: v1
+kind: ConfigMap
+data:
+  apply-bandwidth.sh: |
+    #!/bin/sh
+    set -eu
+
+    if [ "$#" -ne 7 ]; then
+      echo "usage: $0 CAP E_MIN E_MAX U_MIN U_MAX M_MIN M_MAX" >&2
+      exit 64
+    fi
+
+    CAP=$1
+    E_MIN=$2
+    E_MAX=$3
+    U_MIN=$4
+    U_MAX=$5
+    M_MIN=$6
+    M_MAX=$7
+
+    for VALUE in "$CAP" "$E_MIN" "$E_MAX" "$U_MIN" "$U_MAX" "$M_MIN" "$M_MAX"; do
+      case "$VALUE" in
+        ''|*[!0-9]*) echo "semua nilai harus bilangan bulat Mbps" >&2; exit 65 ;;
+      esac
+      [ "$VALUE" -gt 0 ] || { echo "nilai harus lebih besar dari nol" >&2; exit 65; }
+    done
+
+    [ "$E_MIN" -le "$E_MAX" ] || exit 66
+    [ "$U_MIN" -le "$U_MAX" ] || exit 66
+    [ "$M_MIN" -le "$M_MAX" ] || exit 66
+    [ "$E_MAX" -le "$CAP" ] || exit 67
+    [ "$U_MAX" -le "$CAP" ] || exit 67
+    [ "$M_MAX" -le "$CAP" ] || exit 67
+    [ $((E_MIN + U_MIN + M_MIN)) -le "$CAP" ] || exit 68
+    [ $((E_MAX + U_MAX + M_MAX)) -le "$CAP" ] || exit 68
+
+    TUN=ogstun2s
+    IFB=ifbdns2
+    STATE_DIR=/run/dns-shaper
+    LAST_SAFE="$STATE_DIR/last-safe"
+    LOCK_DIR="$STATE_DIR/apply.lock"
+
+    mkdir -p "$STATE_DIR"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo 'pembaruan lain masih berjalan' >&2
+      exit 69
+    fi
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+
+    apply_classes() {
+      A_CAP=$1
+      A_E_MIN=$2
+      A_E_MAX=$3
+      A_U_MIN=$4
+      A_U_MAX=$5
+      A_M_MIN=$6
+      A_M_MAX=$7
+
+      tc class change dev "$TUN" parent 1: classid 1:1 htb rate "${A_CAP}mbit" ceil "${A_CAP}mbit" burst 64k cburst 64k &&
+      tc class change dev "$TUN" parent 1:1 classid 1:11 htb rate "${A_E_MIN}mbit" ceil "${A_E_MAX}mbit" prio 1 quantum 15140 burst 64k cburst 64k &&
+      tc class change dev "$TUN" parent 1:1 classid 1:12 htb rate "${A_U_MIN}mbit" ceil "${A_U_MAX}mbit" prio 1 quantum 15140 burst 64k cburst 64k &&
+      tc class change dev "$TUN" parent 1:1 classid 1:13 htb rate "${A_M_MIN}mbit" ceil "${A_M_MAX}mbit" prio 1 quantum 15140 burst 64k cburst 64k &&
+      tc class change dev "$TUN" parent 1:1 classid 1:99 htb rate 1kbit ceil "${A_CAP}mbit" prio 7 quantum 1514 &&
+      tc class change dev "$IFB" parent 2: classid 2:1 htb rate "${A_CAP}mbit" ceil "${A_CAP}mbit" burst 64k cburst 64k &&
+      tc class change dev "$IFB" parent 2:1 classid 2:11 htb rate "${A_E_MIN}mbit" ceil "${A_E_MAX}mbit" prio 1 quantum 15140 burst 64k cburst 64k &&
+      tc class change dev "$IFB" parent 2:1 classid 2:12 htb rate "${A_U_MIN}mbit" ceil "${A_U_MAX}mbit" prio 1 quantum 15140 burst 64k cburst 64k &&
+      tc class change dev "$IFB" parent 2:1 classid 2:13 htb rate "${A_M_MIN}mbit" ceil "${A_M_MAX}mbit" prio 1 quantum 15140 burst 64k cburst 64k &&
+      tc class change dev "$IFB" parent 2:1 classid 2:99 htb rate 1kbit ceil "${A_CAP}mbit" prio 7 quantum 1514
+    }
+
+    if ! apply_classes "$CAP" "$E_MIN" "$E_MAX" "$U_MIN" "$U_MAX" "$M_MIN" "$M_MAX"; then
+      echo 'penerapan gagal; mencoba mengembalikan konfigurasi terakhir yang aman' >&2
+      if [ -s "$LAST_SAFE" ]; then
+        # Berkas hanya berisi tujuh bilangan bulat yang ditulis script ini.
+        set -- $(cat "$LAST_SAFE")
+        apply_classes "$@" || echo 'pemulihan class HTB juga gagal' >&2
+      fi
+      exit 70
+    fi
+
+    TEMP_SAFE="$LAST_SAFE.tmp.$$"
+    printf '%s %s %s %s %s %s %s\n' \
+      "$CAP" "$E_MIN" "$E_MAX" "$U_MIN" "$U_MAX" "$M_MIN" "$M_MAX" > "$TEMP_SAFE"
+    mv "$TEMP_SAFE" "$LAST_SAFE"
+  check-ready.sh: |
+    #!/bin/sh
+    set -eu
+    pgrep open5gs-upfd >/dev/null
+    for PAIR in ogstun2s:1 ifbdns2:2; do
+      DEV=${PAIR%:*}
+      MAJOR=${PAIR##*:}
+      CLASSES=$(tc class show dev "$DEV")
+      for MINOR in 1 11 12 13; do
+        printf '%s\n' "$CLASSES" | grep -Eq "^class htb $MAJOR:$MINOR "
+      done
+    done
+    iptables -C FORWARD -i ogstun2s -j DNS_VLLM_EMBB
+    iptables -C FORWARD -i ogstun2s -j DNS_CAMERA_EMBB
+    iptables -C INPUT -i ogstun2s -j DNS_VLLM_EMBB
+    iptables -C INPUT -i ogstun2s -j DNS_CAMERA_EMBB
+  enforce-camera-embb.sh: |
+    #!/bin/sh
+    set -eu
+    CHAIN=DNS_CAMERA_EMBB
+    iptables -N "$CHAIN" 2>/dev/null || true
+    iptables -F "$CHAIN"
+    iptables -A "$CHAIN" -s 10.63.1.0/24 -j RETURN
+    iptables -A "$CHAIN" -p tcp -m multiport --dports 8554,31854 -m comment --comment CAMERA-EMBB-ONLY -j REJECT --reject-with tcp-reset
+    iptables -A "$CHAIN" -j RETURN
+    iptables -C FORWARD -i ogstun2s -j "$CHAIN" 2>/dev/null || iptables -I FORWARD 1 -i ogstun2s -j "$CHAIN"
+
+    iptables -C INPUT -i ogstun2s -j "$CHAIN" 2>/dev/null || iptables -I INPUT 1 -i ogstun2s -j "$CHAIN"
+  enforce-vllm-embb.sh: |
+    #!/bin/sh
+    set -eu
+    CHAIN=DNS_VLLM_EMBB
+    iptables -N "$CHAIN" 2>/dev/null || true
+    iptables -F "$CHAIN"
+    iptables -A "$CHAIN" -s 10.63.1.0/24 -j RETURN
+    # These are the reserved research inference ports; do not depend on changing Pod IPs.
+    for PORT in 8000 30090; do
+      iptables -A "$CHAIN" -p tcp --dport "$PORT" -m comment --comment VLLM-EMBB-ONLY -j REJECT --reject-with tcp-reset
+    done
+    iptables -A "$CHAIN" -j RETURN
+    iptables -C FORWARD -i ogstun2s -j "$CHAIN" 2>/dev/null || iptables -I FORWARD 1 -i ogstun2s -j "$CHAIN"
+
+    iptables -C INPUT -i ogstun2s -j "$CHAIN" 2>/dev/null || iptables -I INPUT 1 -i ogstun2s -j "$CHAIN"
+  rollback-shaper.sh: |
+    #!/bin/sh
+    set -eu
+    tc qdisc del dev ogstun2s ingress 2>/dev/null || true
+    tc qdisc del dev ogstun2s root 2>/dev/null || true
+    tc qdisc del dev ifbdns2 root 2>/dev/null || true
+    ip link del ifbdns2 type ifb 2>/dev/null || true
+    tc qdisc replace dev ogstun2s root fq_codel 2>/dev/null || true
+  setup-shaper.sh: |
+    #!/bin/sh
+    set -eu
+
+    TUN=ogstun2s
+    IFB=ifbdns2
+    ATTEMPT=0
+
+    until ip link show "$TUN" >/dev/null 2>&1; do
+      ATTEMPT=$((ATTEMPT + 1))
+      if [ "$ATTEMPT" -gt 30 ]; then
+        echo "interface $TUN tidak tersedia" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+
+    ip link add "$IFB" type ifb 2>/dev/null || true
+    ip link set "$IFB" up
+
+    # Struktur qdisc dan filter hanya dibuat ketika Pod mulai. Pembaruan
+    # controller selanjutnya cukup mengubah class sehingga counter tidak
+    # direset setiap periode keputusan.
+    tc qdisc replace dev "$TUN" root handle 1: htb default 99
+    tc class replace dev "$TUN" parent 1: classid 1:1 htb rate 100mbit ceil 100mbit burst 64k cburst 64k
+    tc class replace dev "$TUN" parent 1:1 classid 1:11 htb rate 1mbit ceil 10mbit prio 1 quantum 15140 burst 64k cburst 64k
+    tc class replace dev "$TUN" parent 1:1 classid 1:12 htb rate 1mbit ceil 10mbit prio 1 quantum 15140 burst 64k cburst 64k
+    tc class replace dev "$TUN" parent 1:1 classid 1:13 htb rate 1mbit ceil 10mbit prio 1 quantum 15140 burst 64k cburst 64k
+    tc class replace dev "$TUN" parent 1:1 classid 1:99 htb rate 1kbit ceil 10mbit prio 7 quantum 1514
+    tc qdisc replace dev "$TUN" parent 1:11 handle 111: fq_codel
+    tc qdisc replace dev "$TUN" parent 1:12 handle 112: fq_codel
+    tc qdisc replace dev "$TUN" parent 1:13 handle 113: fq_codel
+    tc filter replace dev "$TUN" protocol ip parent 1: prio 11 flower dst_ip 10.63.1.0/24 classid 1:11
+    tc filter replace dev "$TUN" protocol ip parent 1: prio 12 flower dst_ip 10.63.2.0/24 classid 1:12
+    tc filter replace dev "$TUN" protocol ip parent 1: prio 13 flower dst_ip 10.63.3.0/24 classid 1:13
+
+    tc qdisc del dev "$TUN" ingress 2>/dev/null || true
+    tc qdisc add dev "$TUN" handle ffff: ingress
+    tc filter add dev "$TUN" parent ffff: protocol all prio 1 matchall action mirred egress redirect dev "$IFB"
+
+    tc qdisc replace dev "$IFB" root handle 2: htb default 99
+    tc class replace dev "$IFB" parent 2: classid 2:1 htb rate 100mbit ceil 100mbit burst 64k cburst 64k
+    tc class replace dev "$IFB" parent 2:1 classid 2:11 htb rate 1mbit ceil 10mbit prio 1 quantum 15140 burst 64k cburst 64k
+    tc class replace dev "$IFB" parent 2:1 classid 2:12 htb rate 1mbit ceil 10mbit prio 1 quantum 15140 burst 64k cburst 64k
+    tc class replace dev "$IFB" parent 2:1 classid 2:13 htb rate 1mbit ceil 10mbit prio 1 quantum 15140 burst 64k cburst 64k
+    tc class replace dev "$IFB" parent 2:1 classid 2:99 htb rate 1kbit ceil 10mbit prio 7 quantum 1514
+    tc qdisc replace dev "$IFB" parent 2:11 handle 211: fq_codel
+    tc qdisc replace dev "$IFB" parent 2:12 handle 212: fq_codel
+    tc qdisc replace dev "$IFB" parent 2:13 handle 213: fq_codel
+    tc filter replace dev "$IFB" protocol ip parent 2: prio 11 flower src_ip 10.63.1.0/24 classid 2:11
+    tc filter replace dev "$IFB" protocol ip parent 2: prio 12 flower src_ip 10.63.2.0/24 classid 2:12
+    tc filter replace dev "$IFB" protocol ip parent 2: prio 13 flower src_ip 10.63.3.0/24 classid 2:13
+
+    mkdir -p /run/dns-shaper
+    printf '%s\n' '100 1 10 1 10 1 10' > /run/dns-shaper/last-safe
+
+    # Only the eMBB UE subnet may use the current vLLM endpoints.
+    sh /opt/dns-shaper/enforce-vllm-embb.sh
+
+    # RTSP on the research port is restricted to the eMBB UE pool.
+    sh /opt/dns-shaper/enforce-camera-embb.sh
+metadata:
+  name: dns-shaper-gnb2-v1
+  namespace: open5gs
+  labels:
+    owner: nafi-skripsi
+    purpose: bandwidth-slicing

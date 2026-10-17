@@ -1,37 +1,35 @@
+# UPF updates are manual to preserve active PDU sessions; see README-slicing.md.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: upf-gnb-3
   namespace: open5gs
 spec:
-  serviceName: upf-gnb-3
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  podManagementPolicy: OrderedReady
   replicas: 1
+  revisionHistoryLimit: 10
   selector:
     matchLabels:
       app: upf-gnb-3
+  serviceName: upf-gnb-3
   template:
     metadata:
-      labels:
-        app: upf-gnb-3
       annotations:
         cni.projectcalico.org/ipAddrs: '["172.16.20.200"]'
+        dns.nafi/config-version: three-slice-only-20261014
+        kubectl.kubernetes.io/restartedAt: '2026-10-17T00:59:08Z'
+      labels:
+        app: upf-gnb-3
     spec:
-      nodeSelector:
-        site: gnb-3
       containers:
-        - name: upf
-          image: 10.34.100.93:30500/open5gs-upf:latest
-          imagePullPolicy: IfNotPresent
-          env:
+        - env:
             - name: DB_URI
               value: mongodb://mongodb.open5gs.svc.cluster.local:27017/open5gs
-          securityContext:
-            privileged: true
-            capabilities:
-              add:
-                - NET_ADMIN
-                - NET_RAW
-                - SYS_ADMIN
+          image: 10.34.100.93:30500/open5gs-upf:latest
+          imagePullPolicy: IfNotPresent
           lifecycle:
             postStart:
               exec:
@@ -39,6 +37,7 @@ spec:
                   - /bin/sh
                   - -c
                   - |
+                    set -eu
                     ip tuntap add name ogstun3s mode tun 2>/dev/null || true
                     ip addr flush dev ogstun3s 2>/dev/null || true
                     ip addr add 10.64.1.1/24 dev ogstun3s
@@ -49,16 +48,29 @@ spec:
                     ip route replace 10.64.2.0/24 dev ogstun3s src 10.64.2.1
                     ip route replace 10.64.3.0/24 dev ogstun3s src 10.64.3.1
                     # Redirect HTTP traffic to LLM ports (8000 / 30090) from UE tunnel (ogstun+) to local Envoy before masquerade
-                    iptables -t nat -C PREROUTING -i ogstun+ -p tcp --dport 8000 -j REDIRECT --to-ports 8000 2>/dev/null || \
-                      iptables -t nat -A PREROUTING -i ogstun+ -p tcp --dport 8000 -j REDIRECT --to-ports 8000
-                    iptables -t nat -C PREROUTING -i ogstun+ -p tcp --dport 30090 -j REDIRECT --to-ports 8000 2>/dev/null || \
-                      iptables -t nat -A PREROUTING -i ogstun+ -p tcp --dport 30090 -j REDIRECT --to-ports 8000
+                    iptables -t nat -C PREROUTING -i ogstun3s -s 10.64.1.0/24 -p tcp --dport 8000 -j REDIRECT --to-ports 8000 2>/dev/null || \
+                      iptables -t nat -A PREROUTING -i ogstun3s -s 10.64.1.0/24 -p tcp --dport 8000 -j REDIRECT --to-ports 8000
+                    iptables -t nat -C PREROUTING -i ogstun3s -s 10.64.1.0/24 -p tcp --dport 30090 -j REDIRECT --to-ports 8000 2>/dev/null || \
+                      iptables -t nat -A PREROUTING -i ogstun3s -s 10.64.1.0/24 -p tcp --dport 30090 -j REDIRECT --to-ports 8000
                     iptables -t nat -C POSTROUTING -s 10.64.1.0/24 ! -o ogstun3s -j MASQUERADE 2>/dev/null || \
                       iptables -t nat -A POSTROUTING -s 10.64.1.0/24 ! -o ogstun3s -j MASQUERADE
                     iptables -t nat -C POSTROUTING -s 10.64.2.0/24 ! -o ogstun3s -j MASQUERADE 2>/dev/null || \
                       iptables -t nat -A POSTROUTING -s 10.64.2.0/24 ! -o ogstun3s -j MASQUERADE
                     iptables -t nat -C POSTROUTING -s 10.64.3.0/24 ! -o ogstun3s -j MASQUERADE 2>/dev/null || \
                       iptables -t nat -A POSTROUTING -s 10.64.3.0/24 ! -o ogstun3s -j MASQUERADE
+
+                    sh /opt/dns-shaper/setup-shaper.sh
+          livenessProbe:
+            exec:
+              command:
+                - pgrep
+                - open5gs-upfd
+            failureThreshold: 3
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: upf
           ports:
             - containerPort: 8805
               name: pfcp
@@ -69,55 +81,62 @@ spec:
             - containerPort: 9090
               name: metrics
               protocol: TCP
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - /opt/dns-shaper/check-ready.sh
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            limits:
+              cpu: '2'
+              memory: 1Gi
+            requests:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            capabilities:
+              add:
+                - NET_ADMIN
+                - NET_RAW
+                - SYS_ADMIN
+            privileged: true
           startupProbe:
             exec:
               command:
                 - pgrep
                 - open5gs-upfd
+            failureThreshold: 3
             initialDelaySeconds: 15
             periodSeconds: 10
-            failureThreshold: 3
-          readinessProbe:
-            exec:
-              command:
-                - pgrep
-                - open5gs-upfd
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            failureThreshold: 3
-          livenessProbe:
-            exec:
-              command:
-                - pgrep
-                - open5gs-upfd
-            initialDelaySeconds: 20
-            periodSeconds: 10
-            failureThreshold: 3
-          resources:
-            requests:
-              cpu: 500m
-              memory: 512Mi
-            limits:
-              cpu: "2"
-              memory: 1Gi
+            successThreshold: 1
+            timeoutSeconds: 1
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
           volumeMounts:
             - mountPath: /etc/open5gs/custom
               name: config
+            - mountPath: /opt/dns-shaper
+              name: dns-shaper
+              readOnly: true
             - mountPath: /var/log/open5gs
               name: logs
               subPath: upf-gnb-3
             - mountPath: /dev/net/tun
               name: dev-net-tun
-        - name: envoy
-          image: docker.io/envoyproxy/envoy:v1.31-latest
-          imagePullPolicy: IfNotPresent
-          args:
+        - args:
             - -c
             - /etc/envoy-config/envoy.yaml
             - --service-cluster
             - upf-gnb-3-envoy
             - --service-node
             - upf-gnb-3
+          image: docker.io/envoyproxy/envoy:v1.31-latest
+          imagePullPolicy: IfNotPresent
+          name: envoy
           ports:
             - containerPort: 8000
               name: llm-proxy
@@ -126,37 +145,98 @@ spec:
               name: envoy-admin
               protocol: TCP
           readinessProbe:
+            failureThreshold: 3
             httpGet:
               path: /ready
               port: 9901
+              scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 1
           resources:
-            requests:
-              cpu: 100m
-              memory: 64Mi
             limits:
               cpu: 500m
               memory: 256Mi
+            requests:
+              cpu: 100m
+              memory: 64Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
           volumeMounts:
-            - name: envoy-config
-              mountPath: /etc/envoy-config
+            - mountPath: /etc/envoy-config
+              name: envoy-config
               readOnly: true
+        - env:
+            - name: SITE
+              value: gnb-3
+            - name: TC_MAPPINGS
+              value: downlink|ogstun3s|1:11|embb,downlink|ogstun3s|1:12|urllc,downlink|ogstun3s|1:13|mmtc,uplink|ifbdns3|2:11|embb,uplink|ifbdns3|2:12|urllc,uplink|ifbdns3|2:13|mmtc
+          image: 10.34.100.93:30500/dns-tc-exporter@sha256:71ce50517282c0955902f5e6ccee346356678651c4b4daf951d321eab74ecec6
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /livez
+              port: dns-metrics
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            successThreshold: 1
+            timeoutSeconds: 3
+          name: dns-tc-exporter
+          ports:
+            - containerPort: 9200
+              name: dns-metrics
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /healthz
+              port: dns-metrics
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 6
+          resources:
+            limits:
+              cpu: 200m
+              memory: 128Mi
+            requests:
+              cpu: 20m
+              memory: 32Mi
+          securityContext:
+            runAsUser: 0
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      nodeSelector:
+        site: gnb-3
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30
       volumes:
-        - name: config
-          configMap:
+        - configMap:
+            defaultMode: 420
             name: upf-gnb-3-config-dns-v1
+          name: config
+        - configMap:
             defaultMode: 420
-        - name: envoy-config
-          configMap:
             name: upf-gnb-3-envoy-config
-            defaultMode: 420
-        - name: logs
-          hostPath:
+          name: envoy-config
+        - configMap:
+            defaultMode: 365
+            name: dns-shaper-gnb3-v1
+          name: dns-shaper
+        - hostPath:
             path: /mnt/data/open5gs-logs
             type: DirectoryOrCreate
-        - name: dev-net-tun
-          hostPath:
+          name: logs
+        - hostPath:
             path: /dev/net/tun
             type: CharDevice
-
+          name: dev-net-tun
+  updateStrategy:
+    type: OnDelete
