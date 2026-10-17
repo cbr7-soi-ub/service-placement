@@ -71,7 +71,7 @@ data:
                             - match:
                                 prefix: "/"
                               route:
-                                cluster: original_dst_cluster
+                                cluster: vllm_cluster
                                 timeout: 300s
                                 idle_timeout: 300s
                     http_filters:
@@ -80,7 +80,7 @@ data:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
       clusters:
-        - name: original_dst_cluster
+        - name: vllm_cluster
           connect_timeout: 5s
           type: ORIGINAL_DST
           lb_policy: CLUSTER_PROVIDED
