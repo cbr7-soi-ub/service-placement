@@ -68,10 +68,22 @@ data:
                         - name: vllm_backend
                           domains: ["*"]
                           routes:
+                            # 1. Local Node Bypass: When client targets local node gnb-2, forward to ClusterIP to force node-local GPU
+                            - match:
+                                prefix: "/"
+                                headers:
+                                  - name: ":authority"
+                                    string_match:
+                                      contains: "10.34.211.196"
+                              route:
+                                cluster: vllm_local
+                                timeout: 300s
+                                idle_timeout: 300s
+                            # 2. Remote Node / HAProxy Passthrough: Forward via ORIGINAL_DST
                             - match:
                                 prefix: "/"
                               route:
-                                cluster: vllm_cluster
+                                cluster: vllm_passthrough
                                 timeout: 300s
                                 idle_timeout: 300s
                     http_filters:
@@ -80,7 +92,24 @@ data:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
       clusters:
-        - name: vllm_cluster
+        # Cluster for 100% node-local GPU execution (ClusterIP with internalTrafficPolicy: Local)
+        - name: vllm_local
+          connect_timeout: 5s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          load_assignment:
+            cluster_name: vllm_local
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-service.services.svc.cluster.local
+                          port_value: 8000
+
+        # Cluster for remote execution (gnb-3:30090, HAProxy, etc.)
+        - name: vllm_passthrough
           connect_timeout: 5s
           type: ORIGINAL_DST
           lb_policy: CLUSTER_PROVIDED

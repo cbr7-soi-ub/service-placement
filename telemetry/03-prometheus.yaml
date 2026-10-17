@@ -150,12 +150,12 @@ data:
           - record: upf:response_time_ms:mean
             expr: |
               (
-                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"}[30s]))
+                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_sum{envoy_cluster_name=~"vllm.*"}[30s]))
                 /
-                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name=~"vllm.*"}[30s])) > 0)
               )
               or
-              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*"}))
 
           # 15s Sliding Window Normalized Response Time (ms)
           - record: upf:response_time_ms:avg15s
@@ -167,13 +167,13 @@ data:
               (
                 histogram_quantile(
                   0.90,
-                  sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[30s]))
+                  sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=~"vllm.*"}[30s]))
                 )
                 and on(node, upf, pod)
-                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name=~"vllm.*"}[30s])) > 0)
               )
               or
-              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*"}))
 
           # P50 (Median) Response Time in ms (drops to 0 when idle)
           - record: upf:response_time_ms:p50
@@ -181,32 +181,32 @@ data:
               (
                 histogram_quantile(
                   0.50,
-                  sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="vllm_cluster"}[30s]))
+                  sum by (le, node, upf, pod) (rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=~"vllm.*"}[30s]))
                 )
                 and on(node, upf, pod)
-                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}[30s])) > 0)
+                (sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_time_count{envoy_cluster_name=~"vllm.*"}[30s])) > 0)
               )
               or
-              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}))
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*"}))
 
           # Last Recorded Response Time (Cumulative Historical Average in ms)
           - record: upf:response_time_ms:last_recorded
             expr: |
-              sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_sum{envoy_cluster_name="vllm_cluster"})
+              sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_sum{envoy_cluster_name=~"vllm.*"})
               /
-              (sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_count{envoy_cluster_name="vllm_cluster"}) > 0)
+              (sum by (node, upf, pod) (envoy_cluster_upstream_rq_time_count{envoy_cluster_name=~"vllm.*"}) > 0)
 
           # UE Request Arrival Rate lambda_n (req/s) forwarded to vLLM (15s sliding window; drops to 0 when idle)
           - record: upf:request_rate:lambda
-            expr: sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"}[15s]))
+            expr: sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*"}[15s]))
 
           # Total UE Requests Processed to vLLM per UPF/Node
           - record: upf:requests:total
-            expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name="vllm_cluster"})
+            expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*"})
 
           # Active In-Flight UE Requests to vLLM per UPF/Node (drops to 0 when idle)
           - record: upf:requests:active
-            expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_active{envoy_cluster_name="vllm_cluster"})
+            expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_active{envoy_cluster_name=~"vllm.*"})
 
   prometheus.yml: |
     global:
