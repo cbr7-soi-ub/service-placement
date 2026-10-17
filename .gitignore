@@ -68,3 +68,7 @@ ehthumbs.db
 # Logs and runtime artifacts
 *.log
 
+# Test Results
+test/results/*
+!test/results/.gitkeep
+

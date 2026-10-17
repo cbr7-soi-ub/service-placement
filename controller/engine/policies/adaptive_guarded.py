@@ -185,15 +185,17 @@ class AdaptiveGuardedPolicy(BasePolicy):
                     f"SLO violation (P90={p90:.1f}ms), but already at max replicas ({self._max_replicas})."
                 )
             else:
-                # All guards passed: Scale up by 1 (step cap)
-                target_replicas = min(self._max_replicas, current_replicas + 1)
+                # Formula (3.1) Marchese & Tomarchio (2025): r_d = min(R_max, ceil((rt_c / rt_d) * r_c))
+                ratio_target = int(math.ceil(ratio * current_replicas))
+                target_replicas = min(self._max_replicas, max(current_replicas + 1, ratio_target))
                 scale_direction = "UP"
                 self._last_scale_action_time = now
                 self._last_scale_down_candidate_time = None
                 scale_reason = (
                     f"SLO violation (P90={p90:.1f}ms > {self._slo_target_ms:.1f}ms, ratio={ratio:.2f}) "
                     f"with active queueing ({inflight_per_replica:.1f} inflight/replica > 0.4*N_knee) "
-                    f"-> Scaling UP from {current_replicas} to {target_replicas}."
+                    f"-> Scaling UP from {current_replicas} to {target_replicas} "
+                    f"(Formula 3.1 target={ratio_target}, R_max={self._max_replicas})."
                 )
 
         # 3. Evaluate Scale-Down Conditions (Hysteresis & Stabilization)

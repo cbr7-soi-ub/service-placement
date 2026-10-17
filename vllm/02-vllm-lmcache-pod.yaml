@@ -141,6 +141,7 @@ spec:
             exec vllm serve Qwen/Qwen3-4B-AWQ \
               --host 0.0.0.0 \
               --port 8000 \
+              --enforce-eager \
               --gpu-memory-utilization 0.40 \
               --max-model-len 4096 \
               --enable-per-request-metrics \
@@ -162,8 +163,8 @@ spec:
           httpGet:
             path: /health
             port: 8000
-          initialDelaySeconds: 30
-          periodSeconds: 5
+          initialDelaySeconds: 10
+          periodSeconds: 3
         volumeMounts:
         - name: dshm
           mountPath: /dev/shm
