@@ -42,6 +42,7 @@ class PureRatioPolicy(BasePolicy):
         mobility_snapshot: MobilityMetricsSnapshot,
         current_replicas: int,
         pending_replicas: int,
+        current_nodes: list[str] | None = None,
     ) -> PolicyDecision:
         p90 = slo_snapshot.p90_latency_ms
         effective_replicas = max(1, current_replicas + pending_replicas)
@@ -68,12 +69,16 @@ class PureRatioPolicy(BasePolicy):
         elif target_replicas < (current_replicas + pending_replicas):
             scale_direction = "DOWN"
 
-        # Placement: Pick top GPU nodes ranked by available VRAM / headroom
+        # Placement: Pick top GPU nodes ranked by available VRAM, prioritizing current nodes
         gpu_nodes = [
             n for n in cluster_state.nodes
             if n.capacity.gpu > 0 and n.is_ready
         ]
-        gpu_nodes.sort(key=lambda n: n.available.vram, reverse=True)
+        curr_set = set(current_nodes or [])
+        gpu_nodes.sort(
+            key=lambda n: (1 if n.name in curr_set else 0, n.available.vram),
+            reverse=True,
+        )
         chosen_nodes = [n.name for n in gpu_nodes[:target_replicas]]
 
         scale_reason = (

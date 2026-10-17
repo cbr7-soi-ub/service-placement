@@ -145,7 +145,12 @@ class KubernetesPlacementClient:
             return [
                 p.spec.node_name
                 for p in pods.items
-                if p.spec and p.spec.node_name and p.status and p.status.phase in ("Running", "Pending")
+                if p.spec
+                and p.spec.node_name
+                and p.metadata
+                and p.metadata.deletion_timestamp is None
+                and p.status
+                and p.status.phase in ("Running", "Pending")
             ]
         except Exception as exc:
             logger.debug("Error listing pod nodes for '%s/%s': %s", ns, deployment_name, exc)
@@ -215,9 +220,10 @@ class KubernetesPlacementClient:
         spec["replicas"] = self._settings.default_replicas
         pod_spec = spec.setdefault("template", {}).setdefault("spec", {})
         existing_selector = pod_spec.get("nodeSelector") or {}
-        existing_selector.update(node_selector)
+        if node_selector:
+            existing_selector.update(node_selector)
         pod_spec["nodeSelector"] = existing_selector
-        pod_spec["affinity"] = {
+        affinity: dict[str, Any] = {
             "podAntiAffinity": {
                 "requiredDuringSchedulingIgnoredDuringExecution": [
                     {
@@ -235,6 +241,24 @@ class KubernetesPlacementClient:
                 ]
             }
         }
+        if target_node:
+            affinity["nodeAffinity"] = {
+                "preferredDuringSchedulingIgnoredDuringExecution": [
+                    {
+                        "weight": 100,
+                        "preference": {
+                            "matchExpressions": [
+                                {
+                                    "key": self._settings.node_selector_key,
+                                    "operator": "In",
+                                    "values": [target_node],
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        pod_spec["affinity"] = affinity
 
         try:
             assert self._apps_v1 is not None
@@ -255,7 +279,7 @@ class KubernetesPlacementClient:
             msg = (
                 f"[COLD-START] Created Deployment '{namespace}/{deployment_name}' "
                 f"(replicas={spec['replicas']}) on node '{target_node}' "
-                f"with nodeSelector={existing_selector}"
+                f"with nodeSelector={pod_spec['nodeSelector']}"
             )
             logger.info(msg)
             return ActuationResult(
@@ -518,44 +542,29 @@ class KubernetesPlacementClient:
                 message=msg,
             )
 
+        curr_replicas = getattr(current_dep.spec, "replicas", 0) or 0
+        if curr_replicas == target_replicas and scale_direction == "NONE":
+            msg = (
+                f"Deployment '{ns}/{dep_name}' already at target replicas={target_replicas}. "
+                f"No scaling mutation needed."
+            )
+            logger.debug(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=dep_name,
+                namespace=ns,
+                target_node=",".join(target_nodes),
+                mechanism="policy-actuation-noop",
+                dry_run=False,
+                message=msg,
+            )
+
+        # Scale only spec.replicas: template remains untouched, preventing rolling updates
         patch_body: dict[str, Any] = {
             "spec": {
                 "replicas": target_replicas,
-                "template": {
-                    "spec": {}
-                }
             }
         }
-
-        if target_replicas == 1 and target_nodes:
-            # Single replica pinned to specific optimal node
-            patch_body["spec"]["template"]["spec"]["nodeSelector"] = {
-                self._settings.node_selector_key: target_nodes[0]
-            }
-            patch_body["spec"]["template"]["spec"]["affinity"] = None
-        elif target_replicas > 1:
-            # Multi-replica: Allow scheduling on GPU nodes, with anti-affinity to spread across nodes
-            patch_body["spec"]["template"]["spec"]["nodeSelector"] = {
-                "hardware-type": "gpu"
-            }
-            patch_body["spec"]["template"]["spec"]["affinity"] = {
-                "podAntiAffinity": {
-                    "requiredDuringSchedulingIgnoredDuringExecution": [
-                        {
-                            "labelSelector": {
-                                "matchExpressions": [
-                                    {
-                                        "key": "app",
-                                        "operator": "In",
-                                        "values": [dep_name],
-                                    }
-                                ]
-                            },
-                            "topologyKey": "kubernetes.io/hostname",
-                        }
-                    ]
-                }
-            }
 
         try:
             self._apps_v1.patch_namespaced_deployment(

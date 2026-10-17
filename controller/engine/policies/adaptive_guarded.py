@@ -114,6 +114,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         mobility_snapshot: MobilityMetricsSnapshot,
         current_replicas: int,
         pending_replicas: int,
+        current_nodes: list[str] | None = None,
     ) -> PolicyDecision:
         now = time.time()
         p90 = slo_snapshot.p90_latency_ms
@@ -219,6 +220,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
             if n.capacity.gpu > 0 and n.is_ready
         ]
         node_scores: list[tuple[Node, float, float, float]] = []
+        curr_set = set(current_nodes or [])
 
         for node in gpu_nodes:
             # Per-node in-flight and lambda
@@ -231,13 +233,28 @@ class AdaptiveGuardedPolicy(BasePolicy):
             # Mobility term M_n = lambda_n / sum(lambda)
             mobility_mn = mobility_snapshot.traffic_shares.get(node.name, 0.0)
 
+            # Locality stickiness: give existing hosting nodes a +0.15 affinity bonus
+            # to prevent score ties from causing flapping/churn.
+            affinity_bonus = 0.15 if node.name in curr_set else 0.0
+
             # Combined score: Headroom as primary feasibility gate, mobility as soft tie-breaker
-            score = (0.70 * headroom_rn) + (0.30 * mobility_mn)
+            score = (0.70 * headroom_rn) + (0.30 * mobility_mn) + affinity_bonus
             node_scores.append((node, score, headroom_rn, mobility_mn))
 
         # Sort descending by score
         node_scores.sort(key=lambda item: item[1], reverse=True)
-        chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
+
+        # Placement Locking: If pods are pending or within startup stabilization,
+        # freeze current placement to avoid terminating pods mid-startup.
+        if curr_set and (pending_replicas > 0 or (now - self._last_scale_action_time) < self._startup_lag_sec):
+            chosen_nodes = [node_name for node_name in (current_nodes or []) if any(n.name == node_name for n in gpu_nodes)]
+            for item in node_scores:
+                if len(chosen_nodes) >= target_replicas:
+                    break
+                if item[0].name not in chosen_nodes:
+                    chosen_nodes.append(item[0].name)
+        else:
+            chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
 
         placement_breakdown = ", ".join(
             f"{n.name}(Score={s:.2f}, R={r:.2f}, M={m:.2f})"

@@ -31,6 +31,7 @@ spec:
                 values:
                 - vllm-edge-inference
             topologyKey: "kubernetes.io/hostname"
+      terminationGracePeriodSeconds: 10
       nodeSelector:
         hardware-type: gpu
 

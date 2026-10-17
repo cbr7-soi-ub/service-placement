@@ -26,14 +26,19 @@ class StaticPolicy(BasePolicy):
         mobility_snapshot: MobilityMetricsSnapshot,
         current_replicas: int,
         pending_replicas: int,
+        current_nodes: list[str] | None = None,
     ) -> PolicyDecision:
         # Filter nodes with GPU
         gpu_nodes = [
             n for n in cluster_state.nodes
             if n.capacity.gpu > 0 and n.is_ready
         ]
-        # Sort by available VRAM descending
-        gpu_nodes.sort(key=lambda n: n.available.vram, reverse=True)
+        # Sort by available VRAM descending, giving preference to currently occupied nodes
+        curr_set = set(current_nodes or [])
+        gpu_nodes.sort(
+            key=lambda n: (1 if n.name in curr_set else 0, n.available.vram),
+            reverse=True,
+        )
 
         chosen_nodes = [n.name for n in gpu_nodes[: self._target_replicas]]
         scale_direction = "NONE"

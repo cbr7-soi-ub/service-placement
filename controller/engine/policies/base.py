@@ -46,6 +46,7 @@ class BasePolicy(ABC):
         mobility_snapshot: MobilityMetricsSnapshot,
         current_replicas: int,
         pending_replicas: int,
+        current_nodes: list[str] | None = None,
     ) -> PolicyDecision:
         """Evaluate telemetry and return scaling and node placement decisions."""
         ...

@@ -173,6 +173,50 @@ class TestPolicies(unittest.TestCase):
         self.assertEqual(dec2.scale_direction, "NONE")
         self.assertIn("already pending/starting", dec2.scale_reason)
 
+    def test_placement_locking_during_startup_lag(self) -> None:
+        """When a pod is starting up on gnb-2, placement is locked to gnb-2."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=60.0,
+            max_replicas=2,
+        )
+        mobility = MobilityMetricsSnapshot()
+        slo = SLOMetricsSnapshot(p90_latency_ms=0.0)
+
+        # Pending replica on gnb-2
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=0,
+            pending_replicas=1,
+            current_nodes=["gnb-2"],
+        )
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.target_nodes, ["gnb-2"])
+
+    def test_affinity_stickiness_prevents_flapping_on_idle_ties(self) -> None:
+        """Idle ties should not flip the current node."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=60.0,
+            max_replicas=2,
+        )
+        mobility = MobilityMetricsSnapshot()
+        slo = SLOMetricsSnapshot(p90_latency_ms=0.0)
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=["gnb-2"],
+        )
+        self.assertEqual(dec.target_nodes[0], "gnb-2")
+
 
 if __name__ == "__main__":
     unittest.main()
