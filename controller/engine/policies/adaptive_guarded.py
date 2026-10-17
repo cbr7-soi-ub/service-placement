@@ -137,7 +137,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         inflight_per_replica = inflight / float(max(1, current_replicas))
 
         # Latency ratio
-        ratio = (p90 / self._slo_target_ms) if p90 > 0.0 else 1.0
+        ratio = (p90 / self._slo_target_ms) if p90 > 0.0 else 0.0
 
         # Capacity demand estimate: lambda / (mu * target_utilization)
         capacity_target = int(
@@ -213,6 +213,10 @@ class AdaptiveGuardedPolicy(BasePolicy):
                 )
         else:
             self._last_scale_down_candidate_time = None
+            if current_replicas <= self._min_replicas and ratio < 0.60:
+                scale_reason = f"Operating at minimum replicas ({self._min_replicas})."
+            else:
+                scale_reason = "Operating within SLO boundaries."
 
         # 4. Placement Scoring across Feasible GPU Nodes (Section 5.4)
         gpu_nodes = [
