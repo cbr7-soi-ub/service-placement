@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entry point for the Two-Tier 5G MEC Custom Placement Controller."""
+"""Entry point for the Two-Tier 5G MEC Custom Placement & Scaling Controller."""
 
 from __future__ import annotations
 
@@ -16,8 +16,15 @@ from config.settings import (
 )
 from engine.filters.capacity_filter import CapacityFilter
 from engine.filters.latency_filter import LatencyFilter
-from engine.models import Node, PlacementResult, ResourceVector, Workload
+from engine.models import ClusterState, Node, PlacementResult, ResourceVector, Workload
 from engine.pipeline import DecisionPipeline, TargetSelector
+from engine.policies import (
+    AdaptiveGuardedPolicy,
+    BasePolicy,
+    PolicyDecision,
+    PureRatioPolicy,
+    StaticPolicy,
+)
 from engine.scorers.resource_headroom_scorer import ResourceHeadroomScorer
 from engine.scorers.traffic_locality_scorer import TrafficLocalityScorer
 from orchestrator.k8s_client import ActuationResult, KubernetesPlacementClient
@@ -30,7 +37,7 @@ logger = logging.getLogger("mec-placement-controller")
 
 
 class MECPlacementController:
-    """Closed-loop placement controller wiring Collectors -> DecisionPipeline -> K8sActuator."""
+    """Closed-loop controller wiring Collectors -> Policy / Pipeline -> K8sActuator."""
 
     def __init__(
         self,
@@ -38,6 +45,7 @@ class MECPlacementController:
         node_collector: MetricCollector[list[Node]],
         pipeline: DecisionPipeline,
         k8s_client: KubernetesPlacementClient,
+        policy: BasePolicy | None = None,
         slo_collector: MetricCollector[SLOMetricsSnapshot] | None = None,
         mobility_collector: MetricCollector[MobilityMetricsSnapshot] | None = None,
     ) -> None:
@@ -45,19 +53,64 @@ class MECPlacementController:
         self._node_collector = node_collector
         self._pipeline = pipeline
         self._k8s_client = k8s_client
-        self._slo_collector = slo_collector or SLOCollector()
-        self._mobility_collector = mobility_collector or MobilityCollector()
+        self._policy = policy
+        self._slo_collector = slo_collector or SLOCollector(settings=settings.prometheus)
+        self._mobility_collector = mobility_collector or MobilityCollector(
+            settings=settings.prometheus
+        )
 
     def reconcile_once(
         self, workload: Workload
-    ) -> tuple[PlacementResult, ActuationResult | None]:
-        """Run one closed-loop placement evaluation and actuate if required."""
-        # 1. Collect infrastructure telemetry (and stubbed SLO/Mobility snapshots)
+    ) -> tuple[PolicyDecision | PlacementResult, ActuationResult | None]:
+        """Run one closed-loop placement & scaling evaluation and actuate if required."""
+        # 1. Collect infrastructure, SLO, and mobility telemetry
         nodes = self._node_collector.collect()
         slo_snapshot = self._slo_collector.collect()
         mobility_snapshot = self._mobility_collector.collect()
 
-        # 2. Execute Stage 1 (Filtering) -> Stage 2 (Scoring) -> Optimal Selection
+        # 2. If a Scaling & Placement Policy is configured, execute policy evaluation
+        if self._policy is not None:
+            ready_reps, pending_reps, desired_reps = (
+                self._k8s_client.get_deployment_replica_status(
+                    deployment_name=workload.name,
+                    namespace=workload.namespace,
+                )
+            )
+
+            cluster_state = ClusterState.from_nodes(
+                nodes=nodes,
+                slo_metrics=slo_snapshot.raw,
+                mobility_metrics=mobility_snapshot.raw,
+            )
+
+            policy_decision = self._policy.evaluate(
+                cluster_state=cluster_state,
+                workload=workload,
+                slo_snapshot=slo_snapshot,
+                mobility_snapshot=mobility_snapshot,
+                current_replicas=ready_reps,
+                pending_replicas=pending_reps,
+            )
+
+            # Check if Kubernetes mutation is needed
+            scale_needed = policy_decision.scale_direction != "NONE"
+            node_changed = (
+                workload.current_node is None
+                or workload.current_node not in policy_decision.target_nodes
+            )
+
+            if scale_needed or node_changed:
+                actuation = self._k8s_client.actuate_policy_decision(
+                    workload=workload,
+                    target_replicas=policy_decision.target_replicas,
+                    target_nodes=policy_decision.target_nodes,
+                    scale_direction=policy_decision.scale_direction,
+                )
+                return policy_decision, actuation
+
+            return policy_decision, None
+
+        # 3. Fallback to Stage 1 (Filtering) -> Stage 2 (Scoring) -> Target Selection
         decision = self._pipeline.evaluate(
             nodes=nodes,
             workload=workload,
@@ -83,7 +136,6 @@ class MECPlacementController:
             )
             return decision, None
 
-        # 3. Actuate placement in Kubernetes
         actuation = self._k8s_client.place_workload(
             workload=workload,
             target_node=decision.selected_node.name,
@@ -95,9 +147,8 @@ class MECPlacementController:
         workload: Workload,
         max_iterations: int | None = None,
     ) -> None:
-        """Run the continuous closed-loop automation cycle (supporting cold-start bootstrap)."""
+        """Run the continuous closed-loop automation cycle."""
         iteration = 0
-        # Sync initial placement from K3s if not explicitly provided (None -> Cold Start)
         detected_node = workload.current_node or self._k8s_client.get_current_deployment_node(
             deployment_name=workload.name,
             namespace=workload.namespace,
@@ -112,42 +163,40 @@ class MECPlacementController:
             associated_gnb_id=workload.associated_gnb_id,
             kv_session_id=workload.kv_session_id,
         )
-        if detected_node is None:
-            logger.info(
-                "Cold-start detected: '%s/%s' has no active instance deployed.",
-                current_workload.namespace,
-                current_workload.name,
-            )
-        else:
-            logger.info(
-                "Detected existing placement for '%s/%s' on node '%s'.",
-                current_workload.namespace,
-                current_workload.name,
-                detected_node,
-            )
 
         while max_iterations is None or iteration < max_iterations:
             iteration += 1
             logger.info("=== Control Loop Iteration #%d ===", iteration)
             decision, actuation = self.reconcile_once(current_workload)
-            print_decision_summary(decision, actuation)
 
-            if (
-                decision.feasible
-                and decision.selected_node is not None
-                and decision.rescheduled
-                and (actuation is None or actuation.success)
-            ):
-                current_workload = Workload(
-                    name=current_workload.name,
-                    namespace=current_workload.namespace,
-                    requests=current_workload.requests,
-                    current_node=decision.selected_node.name,
-                    target_kind=current_workload.target_kind,
-                    max_latency_ms=current_workload.max_latency_ms,
-                    associated_gnb_id=current_workload.associated_gnb_id,
-                    kv_session_id=current_workload.kv_session_id,
-                )
+            if isinstance(decision, PolicyDecision):
+                print_policy_decision_summary(decision, actuation)
+                if (
+                    decision.target_nodes
+                    and (actuation is None or actuation.success)
+                ):
+                    current_workload = Workload(
+                        name=current_workload.name,
+                        namespace=current_workload.namespace,
+                        requests=current_workload.requests,
+                        current_node=decision.target_nodes[0],
+                        target_kind=current_workload.target_kind,
+                    )
+            else:
+                print_decision_summary(decision, actuation)
+                if (
+                    decision.feasible
+                    and decision.selected_node is not None
+                    and decision.rescheduled
+                    and (actuation is None or actuation.success)
+                ):
+                    current_workload = Workload(
+                        name=current_workload.name,
+                        namespace=current_workload.namespace,
+                        requests=current_workload.requests,
+                        current_node=decision.selected_node.name,
+                        target_kind=current_workload.target_kind,
+                    )
 
             if max_iterations is not None and iteration >= max_iterations:
                 break
@@ -157,24 +206,23 @@ class MECPlacementController:
 def build_default_controller(
     settings: ControllerSettings | None = None,
     mock_nodes: list[Node] | None = None,
+    policy: BasePolicy | None = None,
 ) -> MECPlacementController:
     """Factory wiring all modular components via dependency injection."""
     cfg = settings or ControllerSettings()
 
-    # 1. Telemetry Collectors
     node_collector = PrometheusNodeCollector(
         settings=cfg.prometheus,
         mock_nodes=mock_nodes,
     )
-    slo_collector = SLOCollector()
-    mobility_collector = MobilityCollector()
+    slo_collector = SLOCollector(settings=cfg.prometheus)
+    mobility_collector = MobilityCollector(settings=cfg.prometheus)
 
-    # 2. Stage 1 Filters & Stage 2 Scorers
     capacity_filter = CapacityFilter(thresholds=cfg.thresholds)
-    latency_filter = LatencyFilter(enabled=False)  # Stub for future propagation bounds
+    latency_filter = LatencyFilter(enabled=False)
 
     resource_scorer = ResourceHeadroomScorer(weights=cfg.weights)
-    locality_scorer = TrafficLocalityScorer()  # Stub for future UE mobility scoring
+    locality_scorer = TrafficLocalityScorer()
 
     target_selector = TargetSelector(
         reschedule_improvement_factor=cfg.reschedule_improvement_factor
@@ -188,7 +236,6 @@ def build_default_controller(
         .register_scorer(locality_scorer, weight=cfg.locality_scorer_weight)
     )
 
-    # 3. Kubernetes API Actuator
     k8s_client = KubernetesPlacementClient(settings=cfg.kubernetes)
 
     return MECPlacementController(
@@ -196,9 +243,35 @@ def build_default_controller(
         node_collector=node_collector,
         pipeline=pipeline,
         k8s_client=k8s_client,
+        policy=policy,
         slo_collector=slo_collector,
         mobility_collector=mobility_collector,
     )
+
+
+def print_policy_decision_summary(
+    decision: PolicyDecision,
+    actuation: ActuationResult | None = None,
+) -> None:
+    """Render a structured report for scaling and placement policy decisions."""
+    print("\n" + "=" * 92)
+    print(f"ADAPTIVE POLICY DECISION REPORT | Policy: [{decision.policy_name.upper()}]")
+    print("=" * 92)
+    m = decision.metrics
+    print(f"  • P90 Latency      : {m.get('p90_ms', 0.0):.1f} ms (Ratio vs SLO: {decision.latency_ratio:.2f}x)")
+    print(f"  • Online mu_hat    : {m.get('mu_hat_rps', decision.estimated_mu_rps):.1f} req/s per replica (~{m.get('mu_hat_tokens', 0.0):.0f} tok/s)")
+    print(f"  • Active In-Flight : Total={m.get('inflight_total', 0)}, Per Replica={m.get('inflight_per_replica', 0.0):.1f} (N_knee={m.get('n_knee_per_replica', 0.0):.1f})")
+    print(f"  • Traffic Demand   : Total Lambda={m.get('total_lambda', 0.0):.1f} req/s")
+    print("-" * 92)
+    print(f"  • Replicas Ready   : {decision.current_replicas} (Pending/Starting: {decision.pending_replicas})")
+    print(f"  • Target Replicas  : {decision.target_replicas} (Direction: {decision.scale_direction})")
+    print(f"  • Target Node(s)   : {decision.target_nodes}")
+    print(f"  • Scaling Reason   : {decision.scale_reason}")
+    print(f"  • Placement Reason : {decision.placement_reason}")
+    if actuation is not None:
+        status_sym = "✓" if actuation.success else "✗"
+        print(f"  • K8s Actuation {status_sym}: {actuation.message}")
+    print("=" * 92 + "\n")
 
 
 def print_decision_summary(
@@ -257,7 +330,37 @@ def print_decision_summary(
 def parse_args() -> argparse.Namespace:
     default_k8s = KubernetesSettings()
     parser = argparse.ArgumentParser(
-        description="5G Two-Tier MEC Custom Resource-Aware Placement Controller"
+        description="5G Two-Tier MEC Custom Placement & Scaling Controller"
+    )
+    parser.add_argument(
+        "--policy",
+        choices=["adaptive", "pure_ratio", "static_1", "static_2", "pipeline_only"],
+        default="adaptive",
+        help="Scaling & placement policy strategy (default: 'adaptive' per Section 5)",
+    )
+    parser.add_argument(
+        "--slo-ms",
+        type=float,
+        default=2000.0,
+        help="Target P90 latency SLO in milliseconds (default: 2000.0 ms = 2.0s)",
+    )
+    parser.add_argument(
+        "--startup-lag",
+        type=float,
+        default=60.0,
+        help="Replica startup lag T_startup in seconds (default: 60.0s)",
+    )
+    parser.add_argument(
+        "--cooldown-down",
+        type=float,
+        default=90.0,
+        help="Scale-down stabilization cooldown window in seconds (default: 90.0s)",
+    )
+    parser.add_argument(
+        "--max-replicas",
+        type=int,
+        default=2,
+        help="Maximum edge replicas allowed across GPU nodes (default: 2)",
     )
     parser.add_argument(
         "--prom-url",
@@ -277,7 +380,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--manifest",
         default=default_k8s.manifest_path,
-        help="Path to Deployment YAML manifest used to bootstrap on cold start (when not yet deployed)",
+        help="Path to Deployment YAML manifest used to bootstrap on cold start",
     )
     parser.add_argument(
         "--replicas",
@@ -324,7 +427,7 @@ def parse_args() -> argparse.Namespace:
         "--once",
         action="store_true",
         default=True,
-        help="Run a single placement evaluation cycle and exit (default: True)",
+        help="Run a single evaluation cycle and exit (default: True)",
     )
     parser.add_argument(
         "--loop",
@@ -382,11 +485,33 @@ def main() -> None:
         ),
     )
 
-    controller = build_default_controller(settings=settings)
+    # Initialize requested policy strategy
+    policy: BasePolicy | None = None
+    if args.policy == "adaptive":
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=args.slo_ms,
+            startup_lag_sec=args.startup_lag,
+            cooldown_down_sec=args.cooldown_down,
+            min_replicas=1,
+            max_replicas=args.max_replicas,
+        )
+    elif args.policy == "pure_ratio":
+        policy = PureRatioPolicy(
+            slo_target_ms=args.slo_ms,
+            min_replicas=1,
+            max_replicas=args.max_replicas,
+        )
+    elif args.policy == "static_1":
+        policy = StaticPolicy(target_replicas=1)
+    elif args.policy == "static_2":
+        policy = StaticPolicy(target_replicas=2)
+    elif args.policy == "pipeline_only":
+        policy = None
+
+    controller = build_default_controller(settings=settings, policy=policy)
     max_iters = None if args.loop else 1
     controller.run_loop(workload=workload, max_iterations=max_iters)
 
 
 if __name__ == "__main__":
     main()
-

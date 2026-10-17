@@ -91,6 +91,33 @@ def _resolve_default_kubeconfig() -> str | None:
     return None
 
 
+def _resolve_default_manifest_path() -> str:
+    """Resolve default vLLM Deployment manifest path across repository layouts."""
+    env_path = os.getenv("VLLM_MANIFEST_PATH")
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    base_dir = os.path.dirname(__file__)
+    candidates = [
+        os.path.abspath(os.path.join(base_dir, "../../vllm/02-vllm-lmcache-pod.yaml")),
+        os.path.abspath(
+            os.path.join(
+                base_dir,
+                "../../../open5gs/open5gs-k3s-calico/05-edge-apps/vllm/02-vllm-lmcache-pod.yaml",
+            )
+        ),
+        os.path.abspath(
+            os.path.join(
+                base_dir,
+                "../../open5gs/open5gs-k3s-calico/05-edge-apps/vllm/02-vllm-lmcache-pod.yaml",
+            )
+        ),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return candidates[0]
+
+
 @dataclass(frozen=True)
 class KubernetesSettings:
     """Kubernetes / K3s API client settings for workload placement actuation."""
@@ -100,16 +127,7 @@ class KubernetesSettings:
     default_namespace: str = "services"
     node_selector_key: str = "kubernetes.io/hostname"
     default_replicas: int = 1
-    manifest_path: str | None = field(
-        default_factory=lambda: str(
-            os.path.abspath(
-                os.path.join(
-                    os.path.dirname(__file__),
-                    "../../open5gs/open5gs-k3s-calico/05-edge-apps/vllm/02-vllm-lmcache-pod.yaml",
-                )
-            )
-        )
-    )
+    manifest_path: str | None = field(default_factory=_resolve_default_manifest_path)
     dry_run: bool = False
 
 

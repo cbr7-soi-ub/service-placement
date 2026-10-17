@@ -105,6 +105,31 @@ class KubernetesPlacementClient:
             )
             return None
 
+    def get_deployment_replica_status(
+        self, deployment_name: str, namespace: str | None = None
+    ) -> tuple[int, int, int]:
+        """Query Kubernetes for Deployment replica counts: (ready, pending, desired)."""
+        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            return (1, 0, 1)
+
+        ns = namespace or self._settings.default_namespace
+        try:
+            dep = self._apps_v1.read_namespaced_deployment(
+                name=deployment_name, namespace=ns
+            )
+            desired = getattr(dep.spec, "replicas", 0) or 0
+            ready = getattr(dep.status, "ready_replicas", 0) or 0
+            pending = max(0, desired - ready)
+            return (ready, pending, desired)
+        except ApiException as exc:
+            if exc.status == 404:
+                return (0, 0, 0)
+            logger.warning(
+                "Error reading replica status for '%s/%s': %s", ns, deployment_name, exc
+            )
+            return (1, 0, 1)
+
+
     def _create_deployment_from_manifest(
         self,
         deployment_name: str,
@@ -398,4 +423,134 @@ class KubernetesPlacementClient:
             target_node=target_node,
             namespace=workload.namespace,
         )
+
+    def actuate_policy_decision(
+        self,
+        workload: Workload,
+        target_replicas: int,
+        target_nodes: list[str],
+        scale_direction: str,
+    ) -> ActuationResult:
+        """Actuate policy decision: scale Deployment replicas and enforce node placement."""
+        ns = workload.namespace
+        dep_name = workload.name
+
+        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            msg = (
+                f"[DRY-RUN] Actuated policy for '{ns}/{dep_name}': "
+                f"target_replicas={target_replicas}, nodes={target_nodes}, direction={scale_direction}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=dep_name,
+                namespace=ns,
+                target_node=",".join(target_nodes),
+                mechanism="policy-actuation",
+                dry_run=True,
+                message=msg,
+            )
+
+        # Check if Deployment exists
+        try:
+            current_dep = self._apps_v1.read_namespaced_deployment(
+                name=dep_name, namespace=ns
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                first_node = target_nodes[0] if target_nodes else "gnb-2"
+                selector = {self._settings.node_selector_key: first_node}
+                return self._create_deployment_from_manifest(
+                    deployment_name=dep_name,
+                    namespace=ns,
+                    target_node=first_node,
+                    node_selector=selector,
+                )
+            msg = f"Error reading Deployment '{ns}/{dep_name}': status={exc.status}, reason={exc.reason}"
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=dep_name,
+                namespace=ns,
+                target_node=",".join(target_nodes),
+                mechanism="policy-actuation",
+                dry_run=False,
+                message=msg,
+            )
+
+        patch_body: dict[str, Any] = {
+            "spec": {
+                "replicas": target_replicas,
+                "template": {
+                    "spec": {}
+                }
+            }
+        }
+
+        if target_replicas == 1 and target_nodes:
+            # Single replica pinned to specific optimal node
+            patch_body["spec"]["template"]["spec"]["nodeSelector"] = {
+                self._settings.node_selector_key: target_nodes[0]
+            }
+            patch_body["spec"]["template"]["spec"]["affinity"] = None
+        elif target_replicas > 1:
+            # Multi-replica: Allow scheduling on GPU nodes, with anti-affinity to spread across nodes
+            patch_body["spec"]["template"]["spec"]["nodeSelector"] = {
+                "hardware-type": "gpu"
+            }
+            patch_body["spec"]["template"]["spec"]["affinity"] = {
+                "podAntiAffinity": {
+                    "preferredDuringSchedulingIgnoredDuringExecution": [
+                        {
+                            "weight": 100,
+                            "podAffinityTerm": {
+                                "labelSelector": {
+                                    "matchExpressions": [
+                                        {
+                                            "key": "app",
+                                            "operator": "In",
+                                            "values": [dep_name],
+                                        }
+                                    ]
+                                },
+                                "topologyKey": self._settings.node_selector_key,
+                            },
+                        }
+                    ]
+                }
+            }
+
+        try:
+            self._apps_v1.patch_namespaced_deployment(
+                name=dep_name,
+                namespace=ns,
+                body=patch_body,
+            )
+            msg = (
+                f"Actuated '{ns}/{dep_name}' -> replicas={target_replicas} "
+                f"(direction={scale_direction}), nodes={target_nodes}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=dep_name,
+                namespace=ns,
+                target_node=",".join(target_nodes),
+                mechanism="policy-actuation",
+                dry_run=False,
+                message=msg,
+            )
+        except ApiException as exc:
+            msg = f"Failed patching Deployment '{ns}/{dep_name}': status={exc.status}, reason={exc.reason}"
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=dep_name,
+                namespace=ns,
+                target_node=",".join(target_nodes),
+                mechanism="policy-actuation",
+                dry_run=False,
+                message=msg,
+            )
+
 

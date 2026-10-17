@@ -264,6 +264,7 @@ class TestResourceAwarePlacement(unittest.TestCase):
         """Verify MECPlacementController invokes KubernetesPlacementClient on placement."""
         mock_apps_v1 = MagicMock()
         mock_core_v1 = MagicMock()
+        mock_apps_v1.read_namespaced_deployment.return_value.spec.replicas = 1
 
         settings = ControllerSettings(
             kubernetes=KubernetesSettings(
@@ -311,7 +312,7 @@ class TestResourceAwarePlacement(unittest.TestCase):
 
         mock_apps_v1 = MagicMock()
         mock_core_v1 = MagicMock()
-        mock_apps_v1.patch_namespaced_deployment.side_effect = ApiException(
+        mock_apps_v1.read_namespaced_deployment.side_effect = ApiException(
             status=404, reason="Not Found"
         )
 

@@ -1,0 +1,273 @@
+"""Adaptive placement and scaling policy with online capacity estimation and guardrails."""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from typing import Any
+
+from engine.models import ClusterState, Node, Workload
+from engine.policies.base import BasePolicy, PolicyDecision
+from telemetry.mobility_collector import MobilityMetricsSnapshot
+from telemetry.slo_collector import SLOMetricsSnapshot
+
+logger = logging.getLogger(__name__)
+
+
+class AdaptiveGuardedPolicy(BasePolicy):
+    """Adaptive SLO-driven scaling with online saturation tracking and placement guards.
+
+    Implements:
+      1. Latency ratio: ratio = P90 / SLO.
+      2. Online capacity estimation: tracks completed req/s and tokens/s (mu_hat)
+         per replica during saturated periods (no per-token-class manual profiling).
+      3. Guards:
+         - Queueing guard: Only scale up if in-flight requests per ready replica
+           exceed estimated knee (prevents scaling during cold-start or network delays).
+         - Startup cooldown: Respects T_startup (e.g. 60s) before subsequent scale-up.
+         - Scale-down hysteresis and step caps.
+      4. Placement:
+         - Headroom R_n = 1 - (inflight_n / saturation_n) as a feasibility filter.
+         - Mobility M_n = lambda_n / sum(lambda) as soft tie-breaker.
+    """
+
+    def __init__(
+        self,
+        slo_target_ms: float = 2000.0,
+        startup_lag_sec: float = 60.0,
+        cooldown_down_sec: float = 90.0,
+        min_replicas: int = 1,
+        max_replicas: int = 2,
+        initial_mu_rps: float = 17.0,
+        initial_mu_tokens_sec: float = 2200.0,
+        target_utilization: float = 0.80,
+        ema_beta: float = 0.80,
+    ) -> None:
+        self._slo_target_ms = slo_target_ms
+        self._startup_lag_sec = startup_lag_sec
+        self._cooldown_down_sec = cooldown_down_sec
+        self._min_replicas = min_replicas
+        self._max_replicas = max_replicas
+        self._target_utilization = target_utilization
+        self._ema_beta = ema_beta
+
+        # Online estimated capacity per replica
+        self._mu_hat_rps: float = initial_mu_rps
+        self._mu_hat_tokens_sec: float = initial_mu_tokens_sec
+
+        # State timestamps
+        self._last_scale_action_time: float = 0.0
+        self._last_scale_down_candidate_time: float | None = None
+
+    @property
+    def name(self) -> str:
+        return "adaptive-guarded"
+
+    @property
+    def estimated_mu_rps(self) -> float:
+        return self._mu_hat_rps
+
+    @property
+    def estimated_mu_tokens(self) -> float:
+        return self._mu_hat_tokens_sec
+
+    def _update_online_capacity(
+        self,
+        ready_replicas: int,
+        total_lambda: float,
+        p90_ms: float,
+        inflight: int,
+    ) -> None:
+        """Dynamically update mu_hat per replica when the system is saturated."""
+        if ready_replicas <= 0 or total_lambda <= 0.0:
+            return
+
+        # Saturated condition: P90 is near or above SLO, or in-flight is high
+        is_saturated = (
+            p90_ms >= (0.80 * self._slo_target_ms)
+            or (inflight / ready_replicas) >= 15.0
+        )
+        if not is_saturated:
+            return
+
+        # Observed completed throughput per ready replica
+        observed_rps_per_replica = total_lambda / float(ready_replicas)
+        if 5.0 <= observed_rps_per_replica <= 50.0:
+            # Update EMA: mu_hat = beta * mu_hat + (1 - beta) * observed
+            self._mu_hat_rps = (self._ema_beta * self._mu_hat_rps) + (
+                (1.0 - self._ema_beta) * observed_rps_per_replica
+            )
+            # Estimate tokens per second assuming ~128 tokens/req
+            self._mu_hat_tokens_sec = self._mu_hat_rps * 128.0
+            logger.debug(
+                "[Online Capacity] Updated mu_hat: %.2f req/s per replica (~%.0f tok/s)",
+                self._mu_hat_rps,
+                self._mu_hat_tokens_sec,
+            )
+
+    def evaluate(
+        self,
+        cluster_state: ClusterState,
+        workload: Workload,
+        slo_snapshot: SLOMetricsSnapshot,
+        mobility_snapshot: MobilityMetricsSnapshot,
+        current_replicas: int,
+        pending_replicas: int,
+    ) -> PolicyDecision:
+        now = time.time()
+        p90 = slo_snapshot.p90_latency_ms
+        inflight = slo_snapshot.active_inflight_requests
+        total_lambda = mobility_snapshot.total_lambda
+        effective_replicas = max(1, current_replicas + pending_replicas)
+
+        # 1. Update online capacity estimate mu_hat
+        self._update_online_capacity(
+            ready_replicas=current_replicas,
+            total_lambda=total_lambda,
+            p90_ms=p90,
+            inflight=inflight,
+        )
+
+        # Little's law knee estimate per replica: N_knee = mu_hat * W_slo
+        n_knee_per_replica = max(
+            10.0, self._mu_hat_rps * (self._slo_target_ms / 1000.0)
+        )
+        inflight_per_replica = inflight / float(max(1, current_replicas))
+
+        # Latency ratio
+        ratio = (p90 / self._slo_target_ms) if p90 > 0.0 else 1.0
+
+        # Capacity demand estimate: lambda / (mu * target_utilization)
+        capacity_target = int(
+            math.ceil(total_lambda / (self._mu_hat_rps * self._target_utilization))
+        ) if total_lambda > 0 else 1
+
+        scale_direction = "NONE"
+        scale_reason = "Operating within SLO boundaries."
+        target_replicas = current_replicas + pending_replicas
+
+        # 2. Evaluate Scale-Up Conditions
+        time_since_last_action = now - self._last_scale_action_time
+        if ratio > 1.0:
+            # Latency violation observed! Check Guards (Section 5.2):
+            if pending_replicas > 0:
+                scale_reason = (
+                    f"SLO violation (P90={p90:.1f}ms > {self._slo_target_ms:.1f}ms), "
+                    f"but {pending_replicas} replica(s) are already pending/starting. Suppressing scale-up."
+                )
+            elif time_since_last_action < self._startup_lag_sec:
+                scale_reason = (
+                    f"SLO violation (P90={p90:.1f}ms > {self._slo_target_ms:.1f}ms), "
+                    f"but within startup stabilization cooldown ({time_since_last_action:.1f}s < "
+                    f"{self._startup_lag_sec:.0f}s). Suppressing scale-up."
+                )
+            elif inflight_per_replica < (0.40 * n_knee_per_replica):
+                # Queueing guard: Latency is high, but in-flight is low!
+                scale_reason = (
+                    f"SLO violation (P90={p90:.1f}ms), but in-flight per replica ({inflight_per_replica:.1f}) "
+                    f"is below saturation knee ({n_knee_per_replica:.1f}). Treated as cold-cache or "
+                    f"network path latency; suppressing scale-up."
+                )
+            elif current_replicas >= self._max_replicas:
+                scale_reason = (
+                    f"SLO violation (P90={p90:.1f}ms), but already at max replicas ({self._max_replicas})."
+                )
+            else:
+                # All guards passed: Scale up by 1 (step cap)
+                target_replicas = min(self._max_replicas, current_replicas + 1)
+                scale_direction = "UP"
+                self._last_scale_action_time = now
+                self._last_scale_down_candidate_time = None
+                scale_reason = (
+                    f"SLO violation (P90={p90:.1f}ms > {self._slo_target_ms:.1f}ms, ratio={ratio:.2f}) "
+                    f"with active queueing ({inflight_per_replica:.1f} inflight/replica > 0.4*N_knee) "
+                    f"-> Scaling UP from {current_replicas} to {target_replicas}."
+                )
+
+        # 3. Evaluate Scale-Down Conditions (Hysteresis & Stabilization)
+        elif ratio < 0.60 and current_replicas > self._min_replicas and pending_replicas == 0:
+            if self._last_scale_down_candidate_time is None:
+                self._last_scale_down_candidate_time = now
+                scale_reason = f"Low load observed (ratio={ratio:.2f}). Beginning scale-down stabilization window."
+            elif (now - self._last_scale_down_candidate_time) >= self._cooldown_down_sec:
+                # Check if 1 fewer replica can comfortably absorb current lambda
+                reduced_capacity = (current_replicas - 1) * self._mu_hat_rps * self._target_utilization
+                if total_lambda < reduced_capacity:
+                    target_replicas = current_replicas - 1
+                    scale_direction = "DOWN"
+                    self._last_scale_action_time = now
+                    self._last_scale_down_candidate_time = None
+                    scale_reason = (
+                        f"Low latency sustained for {self._cooldown_down_sec:.0f}s (P90={p90:.1f}ms, "
+                        f"ratio={ratio:.2f}) and traffic {total_lambda:.1f} req/s < reduced capacity "
+                        f"({reduced_capacity:.1f} req/s). Scaling DOWN to {target_replicas}."
+                    )
+                else:
+                    scale_reason = "Scale-down suppressed: traffic exceeds capacity of reduced replicas."
+            else:
+                scale_reason = (
+                    f"Scale-down candidate active ({now - self._last_scale_down_candidate_time:.1f}s / "
+                    f"{self._cooldown_down_sec:.0f}s window)."
+                )
+        else:
+            self._last_scale_down_candidate_time = None
+
+        # 4. Placement Scoring across Feasible GPU Nodes (Section 5.4)
+        gpu_nodes = [
+            n for n in cluster_state.nodes
+            if n.capacity.gpu > 0 and n.is_ready
+        ]
+        node_scores: list[tuple[Node, float, float, float]] = []
+
+        for node in gpu_nodes:
+            # Per-node in-flight and lambda
+            node_inflight = slo_snapshot.node_active_inflight.get(node.name, 0)
+            node_lambda = mobility_snapshot.node_arrival_rates_lambda.get(node.name, 0.0)
+
+            # Headroom R_n = 1 - (inflight_n / saturation_n)
+            headroom_rn = max(0.0, 1.0 - (node_inflight / max(1.0, n_knee_per_replica)))
+
+            # Mobility term M_n = lambda_n / sum(lambda)
+            mobility_mn = mobility_snapshot.traffic_shares.get(node.name, 0.0)
+
+            # Combined score: Headroom as primary feasibility gate, mobility as soft tie-breaker
+            score = (0.70 * headroom_rn) + (0.30 * mobility_mn)
+            node_scores.append((node, score, headroom_rn, mobility_mn))
+
+        # Sort descending by score
+        node_scores.sort(key=lambda item: item[1], reverse=True)
+        chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
+
+        placement_breakdown = ", ".join(
+            f"{n.name}(Score={s:.2f}, R={r:.2f}, M={m:.2f})"
+            for n, s, r, m in node_scores
+        )
+        placement_reason = (
+            f"Selected nodes {chosen_nodes} based on headroom feasibility & locality: {placement_breakdown}."
+        )
+
+        return PolicyDecision(
+            policy_name=self.name,
+            target_replicas=target_replicas,
+            current_replicas=current_replicas,
+            pending_replicas=pending_replicas,
+            target_nodes=chosen_nodes,
+            scale_direction=scale_direction,
+            scale_reason=scale_reason,
+            placement_reason=placement_reason,
+            latency_ratio=ratio,
+            estimated_mu_rps=self._mu_hat_rps,
+            metrics={
+                "p90_ms": p90,
+                "ratio": ratio,
+                "mu_hat_rps": round(self._mu_hat_rps, 2),
+                "mu_hat_tokens": round(self._mu_hat_tokens_sec, 1),
+                "inflight_total": inflight,
+                "inflight_per_replica": round(inflight_per_replica, 1),
+                "n_knee_per_replica": round(n_knee_per_replica, 1),
+                "total_lambda": round(total_lambda, 2),
+                "chosen_nodes": chosen_nodes,
+            },
+        )
+

@@ -1,0 +1,179 @@
+"""Unit tests for Switchable Placement & Scaling Policies (Static, Pure Ratio, Adaptive Guarded)."""
+
+from __future__ import annotations
+
+import time
+import unittest
+
+from engine.models import ClusterState, Node, ResourceVector, Workload
+from engine.policies import (
+    AdaptiveGuardedPolicy,
+    PolicyDecision,
+    PureRatioPolicy,
+    StaticPolicy,
+)
+from telemetry.mobility_collector import MobilityMetricsSnapshot
+from telemetry.slo_collector import SLOMetricsSnapshot
+
+
+def make_policy_test_nodes() -> list[Node]:
+    """Two GPU-capable edge nodes (RAN-MEC) and one core node (CN-MEC)."""
+    return [
+        Node(
+            name="gnb-3",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+        ),
+        Node(
+            name="gnb-2",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=6.0, ram=12.0, gpu=2000.0, vram=6.0),
+        ),
+        Node(
+            name="core-0",
+            tier="CN-MEC",
+            capacity=ResourceVector(cpu=32.0, ram=64.0, gpu=0.0, vram=0.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=0.0, vram=0.0),
+        ),
+    ]
+
+
+class TestPolicies(unittest.TestCase):
+    def setUp(self) -> None:
+        self.nodes = make_policy_test_nodes()
+        self.workload = Workload(
+            name="vllm-edge-inference",
+            namespace="services",
+            requests=ResourceVector(cpu=2.0, ram=4.0, gpu=1000.0, vram=6.0),
+        )
+        self.cluster_state = ClusterState.from_nodes(self.nodes)
+
+    def test_static_policy(self) -> None:
+        """StaticPolicy must maintain fixed target replicas regardless of latency."""
+        policy_1 = StaticPolicy(target_replicas=1)
+        slo = SLOMetricsSnapshot(p90_latency_ms=8000.0)  # Heavy violation
+        mobility = MobilityMetricsSnapshot()
+
+        dec = policy_1.evaluate(
+            self.cluster_state, self.workload, slo, mobility, current_replicas=1, pending_replicas=0
+        )
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertEqual(len(dec.target_nodes), 1)
+
+        policy_2 = StaticPolicy(target_replicas=2)
+        dec2 = policy_2.evaluate(
+            self.cluster_state, self.workload, slo, mobility, current_replicas=1, pending_replicas=0
+        )
+        self.assertEqual(dec2.target_replicas, 2)
+        self.assertEqual(dec2.scale_direction, "UP")
+        self.assertEqual(len(dec2.target_nodes), 2)
+
+    def test_pure_ratio_policy(self) -> None:
+        """PureRatioPolicy scales purely based on P90 / SLO ratio and accounts for pending pods."""
+        policy = PureRatioPolicy(slo_target_ms=2000.0, min_replicas=1, max_replicas=2)
+        mobility = MobilityMetricsSnapshot()
+
+        # Case 1: Healthy latency (P90 = 1200ms < 2000ms) -> No scale
+        slo_ok = SLOMetricsSnapshot(p90_latency_ms=1200.0)
+        dec_ok = policy.evaluate(
+            self.cluster_state, self.workload, slo_ok, mobility, current_replicas=1, pending_replicas=0
+        )
+        self.assertEqual(dec_ok.target_replicas, 1)
+        self.assertEqual(dec_ok.scale_direction, "NONE")
+
+        # Case 2: Latency violation (P90 = 4000ms = 2x SLO) -> Scales UP to 2
+        slo_bad = SLOMetricsSnapshot(p90_latency_ms=4000.0)
+        dec_bad = policy.evaluate(
+            self.cluster_state, self.workload, slo_bad, mobility, current_replicas=1, pending_replicas=0
+        )
+        self.assertEqual(dec_bad.target_replicas, 2)
+        self.assertEqual(dec_bad.scale_direction, "UP")
+
+        # Case 3: Pending pod prevents overshoot during startup lag
+        dec_pending = policy.evaluate(
+            self.cluster_state, self.workload, slo_bad, mobility, current_replicas=1, pending_replicas=1
+        )
+        # effective = 1 ready + 1 pending = 2. Clamped to max_replicas = 2.
+        self.assertEqual(dec_pending.target_replicas, 2)
+        self.assertEqual(dec_pending.scale_direction, "NONE")
+
+    def test_adaptive_guarded_queueing_guard(self) -> None:
+        """AdaptiveGuardedPolicy suppresses scale-up when latency is high but in-flight is low."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=60.0,
+            initial_mu_rps=17.0,
+        )
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 2.0}, total_lambda=2.0
+        )
+        # High P90 (3500ms > 2000ms), but active in-flight is only 3 requests (low queueing!)
+        slo_cold = SLOMetricsSnapshot(
+            p90_latency_ms=3500.0,
+            active_inflight_requests=3,
+            node_active_inflight={"gnb-3": 3},
+        )
+
+        dec = policy.evaluate(
+            self.cluster_state, self.workload, slo_cold, mobility, current_replicas=1, pending_replicas=0
+        )
+        # Scale-up should be suppressed because cause is not queueing exhaustion
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertIn("below saturation knee", dec.scale_reason)
+
+    def test_adaptive_guarded_scale_up_under_saturation(self) -> None:
+        """AdaptiveGuardedPolicy triggers scale-up when P90 > SLO and in-flight is saturated."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=60.0,
+            initial_mu_rps=17.0,
+        )
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 25.0}, total_lambda=25.0
+        )
+        # High P90 (4500ms > 2000ms) with heavy in-flight queue (50 requests!)
+        slo_sat = SLOMetricsSnapshot(
+            p90_latency_ms=4500.0,
+            active_inflight_requests=50,
+            node_active_inflight={"gnb-3": 50},
+        )
+
+        dec = policy.evaluate(
+            self.cluster_state, self.workload, slo_sat, mobility, current_replicas=1, pending_replicas=0
+        )
+        self.assertEqual(dec.target_replicas, 2)
+        self.assertEqual(dec.scale_direction, "UP")
+        self.assertEqual(len(dec.target_nodes), 2)
+        self.assertIn("Scaling UP", dec.scale_reason)
+
+    def test_adaptive_guarded_cooldown_window(self) -> None:
+        """After scaling up, cooldown window prevents consecutive scale-up before startup lag."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=60.0,
+            max_replicas=3,
+        )
+        mobility = MobilityMetricsSnapshot(total_lambda=35.0)
+        slo_sat = SLOMetricsSnapshot(p90_latency_ms=4500.0, active_inflight_requests=60)
+
+        # First evaluation scales up
+        dec1 = policy.evaluate(
+            self.cluster_state, self.workload, slo_sat, mobility, current_replicas=1, pending_replicas=0
+        )
+        self.assertEqual(dec1.scale_direction, "UP")
+
+        # Second evaluation immediately after (e.g. 5 seconds later)
+        dec2 = policy.evaluate(
+            self.cluster_state, self.workload, slo_sat, mobility, current_replicas=1, pending_replicas=1
+        )
+        self.assertEqual(dec2.scale_direction, "NONE")
+        self.assertIn("already pending/starting", dec2.scale_reason)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
