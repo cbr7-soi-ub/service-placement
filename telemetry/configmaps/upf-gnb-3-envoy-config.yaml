@@ -78,8 +78,9 @@ data:
       clusters:
         - name: vllm_cluster
           connect_timeout: 5s
-          type: STATIC
+          type: STRICT_DNS
           lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
           load_assignment:
             cluster_name: vllm_cluster
             endpoints:
@@ -87,8 +88,8 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: HOST_IP_PLACEHOLDER
-                          port_value: 30090
+                          address: vllm-service.services.svc.cluster.local
+                          port_value: 8000
 
     admin:
       address:

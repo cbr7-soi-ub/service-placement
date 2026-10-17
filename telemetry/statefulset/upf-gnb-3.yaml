@@ -111,16 +111,13 @@ spec:
         - name: envoy
           image: docker.io/envoyproxy/envoy:v1.31-latest
           imagePullPolicy: IfNotPresent
-          env:
-            - name: HOST_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.hostIP
-          command: ["/bin/sh", "-c"]
           args:
-            - |
-              sed "s/HOST_IP_PLACEHOLDER/${HOST_IP}/g" /etc/envoy-config/envoy.yaml > /tmp/envoy.yaml
-              exec envoy -c /tmp/envoy.yaml --service-cluster upf-gnb-3-envoy --service-node upf-gnb-3
+            - -c
+            - /etc/envoy-config/envoy.yaml
+            - --service-cluster
+            - upf-gnb-3-envoy
+            - --service-node
+            - upf-gnb-3
           ports:
             - containerPort: 8000
               name: llm-proxy

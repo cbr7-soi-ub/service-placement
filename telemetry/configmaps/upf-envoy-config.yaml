@@ -88,7 +88,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-cluster-service.services.svc.cluster.local
                           port_value: 8000
 
     admin:
