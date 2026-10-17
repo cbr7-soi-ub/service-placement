@@ -10,8 +10,8 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1       # Allows the new pod to start BEFORE terminating the old pod
-      maxUnavailable: 0 # Ensures zero downtime ("make-before-break")
+      maxSurge: 0       # Prevents scheduling 2 pods on the same 1-GPU node during rollout
+      maxUnavailable: 1 # Allows graceful pod replacement
   selector:
     matchLabels:
       app: vllm-edge-inference
@@ -21,6 +21,16 @@ spec:
         app: vllm-edge-inference
     spec:
       runtimeClassName: nvidia
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchExpressions:
+              - key: app
+                operator: In
+                values:
+                - vllm-edge-inference
+            topologyKey: "kubernetes.io/hostname"
       nodeSelector:
         hardware-type: gpu
 

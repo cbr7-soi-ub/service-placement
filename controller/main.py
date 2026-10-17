@@ -93,13 +93,21 @@ class MECPlacementController:
             )
 
             # Check if Kubernetes mutation is needed
+            actual_pod_nodes = self._k8s_client.get_deployment_pod_nodes(
+                deployment_name=workload.name,
+                namespace=workload.namespace,
+            )
             scale_needed = policy_decision.scale_direction != "NONE"
+            placement_mismatched = (
+                bool(actual_pod_nodes)
+                and set(actual_pod_nodes) != set(policy_decision.target_nodes)
+            )
             node_changed = (
                 workload.current_node is None
                 or workload.current_node not in policy_decision.target_nodes
             )
 
-            if scale_needed or node_changed:
+            if scale_needed or placement_mismatched or node_changed:
                 actuation = self._k8s_client.actuate_policy_decision(
                     workload=workload,
                     target_replicas=policy_decision.target_replicas,

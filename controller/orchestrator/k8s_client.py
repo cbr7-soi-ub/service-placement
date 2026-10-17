@@ -129,6 +129,28 @@ class KubernetesPlacementClient:
             )
             return (1, 0, 1)
 
+    def get_deployment_pod_nodes(
+        self, deployment_name: str, namespace: str | None = None
+    ) -> list[str]:
+        """Query Kubernetes for node names currently hosting active pods of this Deployment."""
+        if self._settings.dry_run or not self._connected or self._core_v1 is None:
+            return []
+
+        ns = namespace or self._settings.default_namespace
+        try:
+            pods = self._core_v1.list_namespaced_pod(
+                namespace=ns,
+                label_selector=f"app={deployment_name}",
+            )
+            return [
+                p.spec.node_name
+                for p in pods.items
+                if p.spec and p.spec.node_name and p.status and p.status.phase in ("Running", "Pending")
+            ]
+        except Exception as exc:
+            logger.debug("Error listing pod nodes for '%s/%s': %s", ns, deployment_name, exc)
+            return []
+
 
     def _create_deployment_from_manifest(
         self,
@@ -195,6 +217,24 @@ class KubernetesPlacementClient:
         existing_selector = pod_spec.get("nodeSelector") or {}
         existing_selector.update(node_selector)
         pod_spec["nodeSelector"] = existing_selector
+        pod_spec["affinity"] = {
+            "podAntiAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [
+                    {
+                        "labelSelector": {
+                            "matchExpressions": [
+                                {
+                                    "key": "app",
+                                    "operator": "In",
+                                    "values": [deployment_name],
+                                }
+                            ]
+                        },
+                        "topologyKey": "kubernetes.io/hostname",
+                    }
+                ]
+            }
+        }
 
         try:
             assert self._apps_v1 is not None
@@ -500,21 +540,18 @@ class KubernetesPlacementClient:
             }
             patch_body["spec"]["template"]["spec"]["affinity"] = {
                 "podAntiAffinity": {
-                    "preferredDuringSchedulingIgnoredDuringExecution": [
+                    "requiredDuringSchedulingIgnoredDuringExecution": [
                         {
-                            "weight": 100,
-                            "podAffinityTerm": {
-                                "labelSelector": {
-                                    "matchExpressions": [
-                                        {
-                                            "key": "app",
-                                            "operator": "In",
-                                            "values": [dep_name],
-                                        }
-                                    ]
-                                },
-                                "topologyKey": self._settings.node_selector_key,
+                            "labelSelector": {
+                                "matchExpressions": [
+                                    {
+                                        "key": "app",
+                                        "operator": "In",
+                                        "values": [dep_name],
+                                    }
+                                ]
                             },
+                            "topologyKey": "kubernetes.io/hostname",
                         }
                     ]
                 }

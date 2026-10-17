@@ -42,10 +42,10 @@ class CapacityFilter(BaseFilter):
         )
         avail = node.available
         req = workload.requests
-        # On the node already hosting the workload, the current workload's consumption is already in used.
-        # Its effective available headroom to keep hosting this workload is avail + req (capped at capacity).
+        # On the node already hosting the workload, discount its existing allocation
+        # rather than assuming the entire raw node capacity is free.
         if is_current_node:
-            check_avail = node.capacity
+            check_avail = node.release_workload_usage(req).available
         else:
             check_avail = avail
 
