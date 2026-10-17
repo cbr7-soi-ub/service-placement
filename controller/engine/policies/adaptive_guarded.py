@@ -148,9 +148,19 @@ class AdaptiveGuardedPolicy(BasePolicy):
         scale_reason = "Operating within SLO boundaries."
         target_replicas = current_replicas + pending_replicas
 
-        # 2. Evaluate Scale-Up Conditions
+        # 2. Evaluate Scale-Up Conditions / Cold-Start Bootstrap
         time_since_last_action = now - self._last_scale_action_time
-        if ratio > 1.0:
+        if (current_replicas + pending_replicas) < self._min_replicas:
+            # Cold-start bootstrap: Replicas are below minimum configured threshold
+            target_replicas = self._min_replicas
+            scale_direction = "UP"
+            self._last_scale_action_time = now
+            self._last_scale_down_candidate_time = None
+            scale_reason = (
+                f"Cold start bootstrap: current replicas ({current_replicas} ready, {pending_replicas} pending) "
+                f"below minimum threshold ({self._min_replicas}). Scaling UP to {target_replicas}."
+            )
+        elif ratio > 1.0:
             # Latency violation observed! Check Guards (Section 5.2):
             if pending_replicas > 0:
                 scale_reason = (

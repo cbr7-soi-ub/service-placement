@@ -266,6 +266,31 @@ class TestPolicies(unittest.TestCase):
         self.assertIn("DESCHEDULER", dec.placement_reason)
         self.assertIn("gnb-2", dec.placement_reason)
 
+    def test_adaptive_guarded_cold_start_bootstrap(self) -> None:
+        """When 0 replicas are running (e.g. initial deployment replicas: 0), policy bootstraps to min_replicas."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            min_replicas=1,
+            max_replicas=2,
+        )
+        mobility = MobilityMetricsSnapshot()
+        slo_idle = SLOMetricsSnapshot(p90_latency_ms=0.0, active_inflight_requests=0)
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_idle,
+            mobility,
+            current_replicas=0,
+            pending_replicas=0,
+            current_nodes=[],
+        )
+
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.scale_direction, "UP")
+        self.assertEqual(len(dec.target_nodes), 1)
+        self.assertIn("Cold start bootstrap", dec.scale_reason)
+
 
 if __name__ == "__main__":
     unittest.main()
