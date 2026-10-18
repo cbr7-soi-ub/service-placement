@@ -718,7 +718,7 @@ data:
         },
         {
           "id": 24,
-          "title": "Total UE Requests Processed",
+          "title": "UE Requests (15s Window)",
           "type": "stat",
           "gridPos": { "h": 4, "w": 6, "x": 18, "y": 45 },
           "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
@@ -737,7 +737,7 @@ data:
           },
           "targets": [
             {
-              "expr": "upf:requests:total",
+              "expr": "upf:requests:window15s",
               "legendFormat": "{{upf}} ({{node}})"
             }
           ]
@@ -865,7 +865,7 @@ data:
         },
         {
           "id": 29,
-          "title": "Total Requests per Serving gNodeB",
+          "title": "Serving gNodeB Requests (15s Window)",
           "type": "stat",
           "gridPos": { "h": 4, "w": 6, "x": 12, "y": 56 },
           "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
@@ -884,7 +884,7 @@ data:
           },
           "targets": [
             {
-              "expr": "sum by (gnb) (gnb:requests:total)",
+              "expr": "sum by (gnb) (gnb:requests:window15s)",
               "legendFormat": "{{gnb}}"
             }
           ]
@@ -917,7 +917,7 @@ data:
         },
         {
           "id": 31,
-          "title": "Serving gNodeB Request Arrival Rate (λ_gnb) - Real-Time",
+          "title": "Serving gNodeB Request Arrival Rate (λ_gnb) - 15s Window",
           "type": "timeseries",
           "gridPos": { "h": 6, "w": 12, "x": 0, "y": 60 },
           "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
@@ -936,7 +936,7 @@ data:
         },
         {
           "id": 32,
-          "title": "Cumulative Requests & Active In-Flight per Serving gNodeB",
+          "title": "Serving gNodeB Requests (15s Window) & Active In-Flight",
           "type": "timeseries",
           "gridPos": { "h": 6, "w": 12, "x": 12, "y": 60 },
           "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
@@ -948,8 +948,8 @@ data:
           },
           "targets": [
             {
-              "expr": "sum by (gnb) (gnb:requests:total)",
-              "legendFormat": "{{gnb}} - Cumulative Total"
+              "expr": "sum by (gnb) (gnb:requests:window15s)",
+              "legendFormat": "{{gnb}} - Requests (15s Window)"
             },
             {
               "expr": "sum by (gnb) (gnb:requests:active)",

@@ -103,8 +103,8 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
                 except (IndexError, ValueError):
                     pass
 
-        # 3. Query total and active requests per serving gNB
-        gnb_totals_raw = self._query_prometheus("gnb:requests:total")
+        # 3. Query window-15s (or total) and active requests per serving gNB
+        gnb_totals_raw = self._query_prometheus("gnb:requests:window15s") or self._query_prometheus("gnb:requests:total")
         gnb_totals: dict[str, float] = {}
         for item in gnb_totals_raw:
             gnb = item.get("metric", {}).get("gnb") or "default"

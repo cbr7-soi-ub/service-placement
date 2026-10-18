@@ -150,9 +150,9 @@ def main():
         else:
             print("  • VRAM      : N/A (CPU-only node)")
 
-    # 5. Print Serving gNodeB Origin & UE Mobility Overview
+    # 5. Print Serving gNodeB Origin & UE Mobility Overview (15s Sliding Window)
     gnb_rules = {
-        "total": "gnb:requests:total",
+        "window15s": "gnb:requests:window15s",
         "lambda": "gnb:request_rate:lambda",
         "active": "gnb:requests:active",
         "share": "gnb:mobility:share",
@@ -174,17 +174,19 @@ def main():
     all_gnbs = sorted(set(g for m in gnb_data.values() for g in m.keys() if g != "unknown"))
     if all_gnbs:
         print("\n" + "=" * 90)
-        print(f"{'SERVING gNodeB ORIGIN & UE MOBILITY OVERVIEW':^90}")
+        print(f"{'SERVING gNodeB ORIGIN & UE MOBILITY OVERVIEW (15s Window Average)':^90}")
         print("=" * 90)
-        header_gnb = f"{'gNodeB':<12} | {'Total Requests':<16} | {'Arrival Rate λ (req/s)':<24} | {'Active In-Flight':<18} | {'Mobility Share':<14}"
+        header_gnb = f"{'gNodeB':<12} | {'15s Requests':<16} | {'Arrival Rate λ (req/s)':<24} | {'Active In-Flight':<18} | {'Mobility Share':<14}"
         print(header_gnb)
         print("-" * 90)
         for g in all_gnbs:
-            tot = gnb_data["total"].get(g, 0.0)
+            w15 = gnb_data["window15s"].get(g, 0.0)
             lam = gnb_data["lambda"].get(g, 0.0)
+            if w15 == 0.0 and lam > 0.0:
+                w15 = round(lam * 15.0)
             act = int(gnb_data["active"].get(g, 0.0))
             sh = gnb_data["share"].get(g, 0.0) * 100.0
-            print(f"{g:<12} | {tot:>14.0f} | {lam:>22.2f} | {act:>16} | {sh:>12.1f}%")
+            print(f"{g:<12} | {w15:>14.0f} | {lam:>22.2f} | {act:>16} | {sh:>12.1f}%")
         print("-" * 90)
 
 
