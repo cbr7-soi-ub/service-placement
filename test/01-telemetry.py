@@ -150,6 +150,43 @@ def main():
         else:
             print("  • VRAM      : N/A (CPU-only node)")
 
+    # 5. Print Serving gNodeB Origin & UE Mobility Overview
+    gnb_rules = {
+        "total": "gnb:requests:total",
+        "lambda": "gnb:request_rate:lambda",
+        "active": "gnb:requests:active",
+        "share": "gnb:mobility:share",
+    }
+    gnb_data = {}
+    for k, rule in gnb_rules.items():
+        try:
+            resp = requests.get(f"{PROM_URL}/api/v1/query", params={"query": rule}, timeout=5)
+            if resp.status_code == 200:
+                res = resp.json().get("data", {}).get("result", [])
+                gnb_data[k] = {
+                    r["metric"].get("gnb", "unknown"): float(r["value"][1])
+                    for r in res
+                    if "value" in r and len(r["value"]) > 1
+                }
+        except Exception:
+            gnb_data[k] = {}
+
+    all_gnbs = sorted(set(g for m in gnb_data.values() for g in m.keys() if g != "unknown"))
+    if all_gnbs:
+        print("\n" + "=" * 90)
+        print(f"{'SERVING gNodeB ORIGIN & UE MOBILITY OVERVIEW':^90}")
+        print("=" * 90)
+        header_gnb = f"{'gNodeB':<12} | {'Total Requests':<16} | {'Arrival Rate λ (req/s)':<24} | {'Active In-Flight':<18} | {'Mobility Share':<14}"
+        print(header_gnb)
+        print("-" * 90)
+        for g in all_gnbs:
+            tot = gnb_data["total"].get(g, 0.0)
+            lam = gnb_data["lambda"].get(g, 0.0)
+            act = int(gnb_data["active"].get(g, 0.0))
+            sh = gnb_data["share"].get(g, 0.0) * 100.0
+            print(f"{g:<12} | {tot:>14.0f} | {lam:>22.2f} | {act:>16} | {sh:>12.1f}%")
+        print("-" * 90)
+
 
 if __name__ == "__main__":
     main()
