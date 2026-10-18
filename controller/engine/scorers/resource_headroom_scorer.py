@@ -38,15 +38,20 @@ class ResourceHeadroomScorer(BaseScorer):
         return self._weights
 
     def compute_dimension_scores(
-        self, node: Node, workload: Workload, cluster_state: ClusterState
+        self,
+        node: Node,
+        workload: Workload,
+        cluster_state: ClusterState,
+        is_current_node: bool | None = None,
     ) -> dict[str, float]:
         """Compute normalized post-placement headroom ratio for each resource k in K:
 
             h_k(n, p) = (C_k(n) - U_k_current(n) - R_k(p)) / C_k_max
         """
-        is_current_node = (
-            workload.current_node is not None and node.name == workload.current_node
-        )
+        if is_current_node is None:
+            is_current_node = (
+                workload.current_node is not None and node.name == workload.current_node
+            )
         c_max = cluster_state.max_capacity
         dim_scores: dict[str, float] = {}
 
@@ -70,10 +75,16 @@ class ResourceHeadroomScorer(BaseScorer):
         return dim_scores
 
     def score(
-        self, node: Node, workload: Workload, cluster_state: ClusterState
+        self,
+        node: Node,
+        workload: Workload,
+        cluster_state: ClusterState,
+        is_current_node: bool | None = None,
     ) -> float:
         """Compute total weighted resource headroom score S_res(n, p)."""
-        dim_scores = self.compute_dimension_scores(node, workload, cluster_state)
+        dim_scores = self.compute_dimension_scores(
+            node, workload, cluster_state, is_current_node=is_current_node
+        )
         alpha = self._weights.as_dict()
 
         s_res = sum(alpha[k] * dim_scores[k] for k in RESOURCE_KEYS)

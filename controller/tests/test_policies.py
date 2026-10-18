@@ -349,8 +349,8 @@ class TestPolicies(unittest.TestCase):
             pending_replicas=0,
             current_nodes=[],
         )
-        # Verify node_scores in dec: gnb-2 should have M=0.00
-        self.assertIn("gnb-2(Score=0.70, R=1.00, M=0.00)", dec.placement_reason)
+        # Verify node_scores in dec: gnb-2 should have M=0.00 and R evaluated from hardware freeness
+        self.assertIn("gnb-2(Score=0.19, R=0.26, M=0.00)", dec.placement_reason)
 
     def test_adaptive_guarded_cold_start_mobility_zero(self) -> None:
         """On cold start (total_lambda=0), all nodes must have M=0.00."""
@@ -378,9 +378,9 @@ class TestPolicies(unittest.TestCase):
             pending_replicas=0,
             current_nodes=[],
         )
-        # Both nodes should have M=0.00 and equal headroom R=1.00
-        self.assertIn("gnb-3(Score=0.70, R=1.00, M=0.00)", dec.placement_reason)
-        self.assertIn("gnb-2(Score=0.70, R=1.00, M=0.00)", dec.placement_reason)
+        # Both nodes should have M=0.00, with R evaluated from hardware resource freeness (gnb-3 > gnb-2)
+        self.assertIn("gnb-3(Score=0.27, R=0.38, M=0.00)", dec.placement_reason)
+        self.assertIn("gnb-2(Score=0.19, R=0.26, M=0.00)", dec.placement_reason)
 
 
 if __name__ == "__main__":

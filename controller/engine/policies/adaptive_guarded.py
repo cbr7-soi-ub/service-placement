@@ -9,6 +9,7 @@ from typing import Any
 
 from engine.models import ClusterState, Node, Workload
 from engine.policies.base import BasePolicy, PolicyDecision
+from engine.scorers.resource_headroom_scorer import ResourceHeadroomScorer
 from telemetry.mobility_collector import MobilityMetricsSnapshot
 from telemetry.slo_collector import SLOMetricsSnapshot
 
@@ -28,8 +29,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
          - Startup cooldown: Respects T_startup (e.g. 60s) before subsequent scale-up.
          - Scale-down hysteresis and step caps.
       4. Placement:
-         - Headroom R_n = 1 - (inflight_n / saturation_n) as a feasibility filter.
-         - Mobility M_n = lambda_n / sum(lambda) as soft tie-breaker.
+         - Resource Freeness R_n = S_res(n, p) across CPU, RAM, GPU, VRAM.
+         - Mobility M_n = lambda_n / sum(lambda) (traffic locality / in-flight share).
     """
 
     def __init__(
@@ -45,6 +46,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         ema_beta: float = 0.80,
         resource_weight: float = 0.70,
         mobility_weight: float = 0.30,
+        resource_scorer: ResourceHeadroomScorer | None = None,
     ) -> None:
         self._slo_target_ms = slo_target_ms
         self._startup_lag_sec = startup_lag_sec
@@ -55,6 +57,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         self._ema_beta = ema_beta
         self._resource_weight = resource_weight
         self._mobility_weight = mobility_weight
+        self._resource_scorer = resource_scorer or ResourceHeadroomScorer()
 
         # Online estimated capacity per replica
         self._mu_hat_rps: float = initial_mu_rps
@@ -243,8 +246,13 @@ class AdaptiveGuardedPolicy(BasePolicy):
         curr_set = set(current_nodes or [])
 
         for node in gpu_nodes:
-            # Per-node in-flight and lambda
-            node_inflight = slo_snapshot.node_active_inflight.get(node.name, 0)
+            # Resource Freeness R_n = S_res(n, p) based on residual CPU, RAM, GPU, VRAM capacity
+            resource_rn = self._resource_scorer.score(
+                node, workload, cluster_state, is_current_node=(node.name in curr_set)
+            )
+
+            # Mobility term M_n: If active traffic exists, use traffic share / lambda;
+            # fall back to active in-flight request distribution if lambda has scraper lag.
             node_lambda = mobility_snapshot.node_arrival_rates_lambda.get(node.name, 0.0)
             if node_lambda == 0.0:
                 for k, v in mobility_snapshot.node_arrival_rates_lambda.items():
@@ -252,11 +260,6 @@ class AdaptiveGuardedPolicy(BasePolicy):
                         node_lambda = v
                         break
 
-            # Headroom R_n = 1 - (inflight_n / saturation_n)
-            headroom_rn = max(0.0, 1.0 - (node_inflight / max(1.0, n_knee_per_replica)))
-
-            # Mobility term M_n: If active traffic exists (total_lambda > 0.0), use traffic share
-            # recorded via Envoy; on cold start / zero traffic, ignore mobility (all nodes M_n = 0.0).
             if total_lambda > 0.0:
                 mobility_mn = mobility_snapshot.traffic_shares.get(node.name, 0.0)
                 if mobility_mn == 0.0:
@@ -264,16 +267,24 @@ class AdaptiveGuardedPolicy(BasePolicy):
                         if node.matches_gnb(k):
                             mobility_mn = v
                             break
+                if mobility_mn == 0.0 and total_lambda > 0.0:
+                    mobility_mn = node_lambda / total_lambda
             else:
-                mobility_mn = 0.0
+                # Cold start or zero lambda: check if active in-flight exists across nodes
+                total_inflight = sum(slo_snapshot.node_active_inflight.values())
+                if total_inflight > 0:
+                    node_inflight = slo_snapshot.node_active_inflight.get(node.name, 0)
+                    mobility_mn = node_inflight / float(total_inflight)
+                else:
+                    mobility_mn = 0.0
 
             # Locality stickiness: give existing hosting nodes a +0.15 affinity bonus
             # to prevent score ties from causing flapping/churn.
             affinity_bonus = 0.15 if node.name in curr_set else 0.0
 
-            # Combined score: Headroom as primary feasibility gate, mobility as soft tie-breaker
-            score = (self._resource_weight * headroom_rn) + (self._mobility_weight * mobility_mn) + affinity_bonus
-            node_scores.append((node, score, headroom_rn, mobility_mn))
+            # Combined score: Resource freeness (R_n) + Mobility locality (M_n) + affinity
+            score = (self._resource_weight * resource_rn) + (self._mobility_weight * mobility_mn) + affinity_bonus
+            node_scores.append((node, score, resource_rn, mobility_mn))
 
         # Sort descending by score
         node_scores.sort(key=lambda item: item[1], reverse=True)
