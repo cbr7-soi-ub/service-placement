@@ -208,6 +208,74 @@ data:
           - record: upf:requests:active
             expr: sum by (node, upf, pod) (envoy_cluster_upstream_rq_active{envoy_cluster_name=~"vllm.*"})
 
+          # =======================================================
+          # 6. Serving gNodeB Request Counters & UE Mobility (Core UE-Info Inferred)
+          # =======================================================
+          # Cumulative UE requests originating from serving gNB-2
+          - record: gnb:requests:total
+            expr: |
+              sum by (node, upf, pod) (envoy_vhost_vllm_backend_vcluster_from_gnb_2_upstream_rq_total)
+            labels:
+              gnb: gnb-2
+
+          # Cumulative UE requests originating from serving gNB-3
+          - record: gnb:requests:total
+            expr: |
+              sum by (node, upf, pod) (envoy_vhost_vllm_backend_vcluster_from_gnb_3_upstream_rq_total)
+            labels:
+              gnb: gnb-3
+
+          # UE Request Arrival Rate lambda_gnb (req/s) from serving gNB-2 (15s sliding window)
+          - record: gnb:request_rate:lambda
+            expr: |
+              sum by (node, upf, pod) (rate(envoy_vhost_vllm_backend_vcluster_from_gnb_2_upstream_rq_total[15s]))
+            labels:
+              gnb: gnb-2
+
+          # UE Request Arrival Rate lambda_gnb (req/s) from serving gNB-3 (15s sliding window)
+          - record: gnb:request_rate:lambda
+            expr: |
+              sum by (node, upf, pod) (rate(envoy_vhost_vllm_backend_vcluster_from_gnb_3_upstream_rq_total[15s]))
+            labels:
+              gnb: gnb-3
+
+          # Active In-Flight UE Requests originating from serving gNB-2
+          - record: gnb:requests:active
+            expr: |
+              sum by (node, upf, pod) (envoy_vhost_vllm_backend_vcluster_from_gnb_2_upstream_rq_active)
+            labels:
+              gnb: gnb-2
+
+          # Active In-Flight UE Requests originating from serving gNB-3
+          - record: gnb:requests:active
+            expr: |
+              sum by (node, upf, pod) (envoy_vhost_vllm_backend_vcluster_from_gnb_3_upstream_rq_active)
+            labels:
+              gnb: gnb-3
+
+          # Total requests across all UPF entry points grouped by serving gNB
+          - record: gnb:requests:aggregate:total
+            expr: sum by (gnb) (gnb:requests:total)
+
+          # Aggregate Request Arrival Rate lambda_gnb across all UPFs
+          - record: gnb:request_rate:aggregate:lambda
+            expr: sum by (gnb) (gnb:request_rate:lambda)
+
+          # Aggregate Active In-Flight Requests across all UPFs per serving gNB
+          - record: gnb:requests:aggregate:active
+            expr: sum by (gnb) (gnb:requests:active)
+
+          # UE Mobility Share per serving gNB: M_gnb = lambda_gnb / sum(lambda)
+          - record: gnb:mobility:share
+            expr: |
+              (
+                sum by (gnb) (gnb:request_rate:lambda)
+                /
+                scalar(sum(gnb:request_rate:lambda) > 0)
+              )
+              or
+              (0 * count by (gnb) (gnb:request_rate:lambda))
+
   prometheus.yml: |
     global:
       scrape_interval: 1s

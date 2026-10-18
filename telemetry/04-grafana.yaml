@@ -794,6 +794,168 @@ data:
               "legendFormat": "{{upf}} ({{node}}) - Active In-Flight"
             }
           ]
+        },
+        {
+          "collapsed": false,
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 55 },
+          "id": 105,
+          "title": "Serving gNodeB Origin & UE Mobility Telemetry (5G Core AMF /ue-info Inferred)",
+          "type": "row"
+        },
+        {
+          "id": 27,
+          "title": "Serving gNB Request Arrival Rate (λ_gnb)",
+          "type": "stat",
+          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 56 },
+          "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "color": { "mode": "fixed", "fixedColor": "blue" }
+            }
+          },
+          "options": {
+            "graphMode": "none",
+            "colorMode": "value",
+            "orientation": "auto",
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "expr": "sum by (gnb) (gnb:request_rate:lambda)",
+              "legendFormat": "{{gnb}}"
+            }
+          ]
+        },
+        {
+          "id": 28,
+          "title": "Serving gNB Mobility Traffic Share (M_gnb)",
+          "type": "stat",
+          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 56 },
+          "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "min": 0,
+              "max": 100,
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "blue", "value": null },
+                  { "color": "green", "value": 30 },
+                  { "color": "orange", "value": 60 }
+                ]
+              }
+            }
+          },
+          "options": {
+            "graphMode": "none",
+            "colorMode": "value",
+            "orientation": "auto",
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "expr": "(gnb:mobility:share) * 100",
+              "legendFormat": "{{gnb}}"
+            }
+          ]
+        },
+        {
+          "id": 29,
+          "title": "Total Requests per Serving gNodeB",
+          "type": "stat",
+          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 56 },
+          "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "fixed", "fixedColor": "purple" }
+            }
+          },
+          "options": {
+            "graphMode": "none",
+            "colorMode": "value",
+            "orientation": "auto",
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "expr": "sum by (gnb) (gnb:requests:total)",
+              "legendFormat": "{{gnb}}"
+            }
+          ]
+        },
+        {
+          "id": 30,
+          "title": "Active In-Flight per Serving gNodeB",
+          "type": "stat",
+          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 56 },
+          "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "fixed", "fixedColor": "orange" }
+            }
+          },
+          "options": {
+            "graphMode": "none",
+            "colorMode": "value",
+            "orientation": "auto",
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "expr": "sum by (gnb) (gnb:requests:active)",
+              "legendFormat": "{{gnb}}"
+            }
+          ]
+        },
+        {
+          "id": 31,
+          "title": "Serving gNodeB Request Arrival Rate (λ_gnb) - Real-Time",
+          "type": "timeseries",
+          "gridPos": { "h": 6, "w": 12, "x": 0, "y": 60 },
+          "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "custom": { "lineWidth": 2, "fillOpacity": 10, "spanNulls": true, "showPoints": "auto" }
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum by (gnb) (gnb:request_rate:lambda)",
+              "legendFormat": "{{gnb}} - λ_gnb (req/s)"
+            }
+          ]
+        },
+        {
+          "id": 32,
+          "title": "Cumulative Requests & Active In-Flight per Serving gNodeB",
+          "type": "timeseries",
+          "gridPos": { "h": 6, "w": 12, "x": 12, "y": 60 },
+          "datasource": { "type": "prometheus", "uid": "placement-prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": { "lineWidth": 2, "fillOpacity": 10, "spanNulls": true, "showPoints": "auto" }
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum by (gnb) (gnb:requests:total)",
+              "legendFormat": "{{gnb}} - Cumulative Total"
+            },
+            {
+              "expr": "sum by (gnb) (gnb:requests:active)",
+              "legendFormat": "{{gnb}} - Active In-Flight"
+            }
+          ]
         }
       ],
       "refresh": "1s",
