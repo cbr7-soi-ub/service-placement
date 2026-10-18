@@ -322,6 +322,66 @@ class TestPolicies(unittest.TestCase):
         # With equal in-flight load, gnb-3 should be the top ranked node due to 85% mobility share
         self.assertEqual(dec.target_nodes[0], "gnb-3")
 
+    def test_adaptive_guarded_active_traffic_assigns_correct_mobility(self) -> None:
+        """When traffic is active from gNB-3, gNB-2 must have M=0.00 and gNB-3 M=1.00."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            min_replicas=1,
+            max_replicas=2,
+        )
+        # Active traffic 100% on gNB-3, 0% on gNB-2
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 6.4, "gnb-2": 0.0},
+            total_lambda=6.4,
+            traffic_shares={"gnb-3": 1.0, "gnb-2": 0.0},
+        )
+        slo_ok = SLOMetricsSnapshot(
+            p90_latency_ms=1200.0,
+            active_inflight_requests=4,
+            node_active_inflight={"gnb-3": 4, "gnb-2": 0},
+        )
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_ok,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=[],
+        )
+        # Verify node_scores in dec: gnb-2 should have M=0.00
+        self.assertIn("gnb-2(Score=0.70, R=1.00, M=0.00)", dec.placement_reason)
+
+    def test_adaptive_guarded_cold_start_mobility_zero(self) -> None:
+        """On cold start (total_lambda=0), all nodes must have M=0.00."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            min_replicas=1,
+            max_replicas=2,
+        )
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 0.0, "gnb-2": 0.0},
+            total_lambda=0.0,
+            traffic_shares={"gnb-3": 0.0, "gnb-2": 0.0},
+        )
+        slo_ok = SLOMetricsSnapshot(
+            p90_latency_ms=0.0,
+            active_inflight_requests=0,
+            node_active_inflight={"gnb-3": 0, "gnb-2": 0},
+        )
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_ok,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=[],
+        )
+        # Both nodes should have M=0.00 and equal headroom R=1.00
+        self.assertIn("gnb-3(Score=0.70, R=1.00, M=0.00)", dec.placement_reason)
+        self.assertIn("gnb-2(Score=0.70, R=1.00, M=0.00)", dec.placement_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

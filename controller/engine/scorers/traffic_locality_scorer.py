@@ -17,13 +17,10 @@ class TrafficLocalityScorer(BaseScorer):
       1. Under active UE traffic (sum_{m in N} lambda_m > 0):
            S_loc(n, p) = lambda_n / sum_{m in N} lambda_m
          where lambda_n is the request arrival rate originating from the serving
-         gNodeB attached to or co-located with node n (inferred via Envoy + 5G Core AMF /ue-info).
+         gNodeB attached to or co-located with node n (recorded via Envoy).
       2. Under idle traffic / cold start (sum_{m} lambda_m == 0):
-           S_loc(n, p) = UEs_n / sum_{m in N} UEs_m
-         falling back to active UE attachment counts per serving gNB from AMF /ue-info.
-      3. Neutral fallback (no telemetry available):
-           S_loc(n, p) = 0.5
-      4. Workload gNB Affinity Bonus:
+           S_loc(n, p) = 0.0 (mobility ignored on cold start, all nodes equal 0.0).
+      3. Workload gNB Affinity Bonus:
            If workload.associated_gnb_id is set and matches node n, an affinity bonus
            (+0.20, clamped to 1.0) is added.
     """
@@ -67,24 +64,6 @@ class TrafficLocalityScorer(BaseScorer):
                     return float(val)
         return None
 
-    def _extract_node_ue_share(self, node: Node, cluster_state: ClusterState) -> float | None:
-        """Extract active UE attachment share from 5G Core AMF /ue-info if available."""
-        metrics = cluster_state.mobility_metrics or {}
-        ue_counts = metrics.get("serving_gnb_ue_count") or metrics.get("ue_counts") or {}
-        if isinstance(ue_counts, dict) and ue_counts:
-            total_ues = sum(ue_counts.values())
-            if total_ues > 0:
-                count = 0.0
-                if node.name in ue_counts:
-                    count = float(ue_counts[node.name])
-                else:
-                    for k, val in ue_counts.items():
-                        if node.matches_gnb(k):
-                            count = float(val)
-                            break
-                return count / total_ues
-        return None
-
     def score(
         self, node: Node, workload: Workload, cluster_state: ClusterState
     ) -> float:
@@ -102,12 +81,8 @@ class TrafficLocalityScorer(BaseScorer):
             if total_lambda > 0.0:
                 base_score = node_lambda / total_lambda
             else:
-                # Cold start: Fallback to attached UE count from AMF /ue-info
-                ue_share = self._extract_node_ue_share(node, cluster_state)
-                if ue_share is not None:
-                    base_score = ue_share
-                else:
-                    base_score = 0.5
+                # Cold start: Ignore mobility, all nodes have equal 0.0 score
+                base_score = 0.0
 
         # Workload-level explicit gNB affinity
         if workload.associated_gnb_id and node.matches_gnb(workload.associated_gnb_id):

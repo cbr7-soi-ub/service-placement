@@ -37,13 +37,9 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
         self,
         settings: PrometheusSettings | None = None,
         mock_snapshot: MobilityMetricsSnapshot | None = None,
-        core_ue_info_url: str | None = None,
     ) -> None:
         self._settings = settings or PrometheusSettings()
         self._mock_snapshot = mock_snapshot
-        self._core_ue_info_url = core_ue_info_url or os.getenv(
-            "CORE_UE_INFO_URL", "http://10.34.100.93:9005/ue-info"
-        )
 
     @property
     def name(self) -> str:
@@ -68,26 +64,6 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
         except Exception as exc:
             logger.debug("Prometheus query failed for '%s': %s", query, exc)
         return []
-
-    def _query_core_ue_info(self) -> dict[str, int]:
-        """Query 5G Core AMF /ue-info endpoint to count active UEs attached per gNodeB."""
-        try:
-            req = urllib.request.Request(
-                self._core_ue_info_url,
-                headers={"User-Agent": "5g-placement-mobility-collector"},
-            )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                counts: dict[str, int] = {}
-                for item in data.get("items", []):
-                    gnb_id = item.get("gnb", {}).get("gnb_id") or item.get("location", {}).get("nr_cgi", {}).get("gnb_id")
-                    if gnb_id is not None:
-                        gnb_name = f"gnb-{gnb_id}"
-                        counts[gnb_name] = counts.get(gnb_name, 0) + 1
-                return counts
-        except Exception as exc:
-            logger.debug("Core ue-info query failed (%s): %s", self._core_ue_info_url, exc)
-            return {}
 
     def collect(self) -> MobilityMetricsSnapshot:
         """Collect current arrival rates lambda_n and compute mobility shares M_n."""
@@ -146,19 +122,15 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
             except (IndexError, ValueError):
                 pass
 
-        # 4. Query live 5G Core AMF ue-info for current attached UEs per gNodeB
-        ue_counts = self._query_core_ue_info()
-
         total_lambda = sum(node_lambda.values())
         shares: dict[str, float] = {}
         if total_lambda > 0:
             for node, rate in node_lambda.items():
                 shares[node] = rate / total_lambda
-        elif ue_counts:
-            # When traffic is idle (cold start), guide mobility affinity by active UE attachments
-            total_ues = sum(ue_counts.values())
-            for node, count in ue_counts.items():
-                shares[node] = (count / total_ues) if total_ues > 0 else 0.0
+        else:
+            # Cold start: Ignore mobility, all nodes have equal 0.0 share
+            for node in node_lambda:
+                shares[node] = 0.0
 
         return MobilityMetricsSnapshot(
             node_arrival_rates_lambda=node_lambda,
@@ -167,7 +139,7 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
             gnb_arrival_rates=gnb_lambda or node_lambda,
             gnb_total_requests=gnb_totals,
             gnb_active_inflight=gnb_active,
-            serving_gnb_ue_count=ue_counts,
+            serving_gnb_ue_count={},
             raw={
                 "gnb_lambda": gnb_lambda_results,
                 "node_lambda": node_lambda,
@@ -176,6 +148,5 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
                 "gnb_arrival_rates": gnb_lambda or node_lambda,
                 "gnb_totals": gnb_totals,
                 "gnb_active": gnb_active,
-                "ue_counts": ue_counts,
             },
         )

@@ -251,20 +251,17 @@ class AdaptiveGuardedPolicy(BasePolicy):
             # Headroom R_n = 1 - (inflight_n / saturation_n)
             headroom_rn = max(0.0, 1.0 - (node_inflight / max(1.0, n_knee_per_replica)))
 
-            # Mobility term M_n = lambda_n / sum(lambda)
-            mobility_mn = mobility_snapshot.traffic_shares.get(node.name, 0.0)
-            if mobility_mn == 0.0:
-                for k, v in mobility_snapshot.traffic_shares.items():
-                    if node.matches_gnb(k):
-                        mobility_mn = v
-                        break
-            if mobility_mn == 0.0 and mobility_snapshot.serving_gnb_ue_count:
-                total_ues = sum(mobility_snapshot.serving_gnb_ue_count.values())
-                if total_ues > 0:
-                    for k, count in mobility_snapshot.serving_gnb_ue_count.items():
+            # Mobility term M_n: If active traffic exists (total_lambda > 0.0), use traffic share
+            # recorded via Envoy; on cold start / zero traffic, ignore mobility (all nodes M_n = 0.0).
+            if total_lambda > 0.0:
+                mobility_mn = mobility_snapshot.traffic_shares.get(node.name, 0.0)
+                if mobility_mn == 0.0:
+                    for k, v in mobility_snapshot.traffic_shares.items():
                         if node.matches_gnb(k):
-                            mobility_mn = count / total_ues
+                            mobility_mn = v
                             break
+            else:
+                mobility_mn = 0.0
 
             # Locality stickiness: give existing hosting nodes a +0.15 affinity bonus
             # to prevent score ties from causing flapping/churn.

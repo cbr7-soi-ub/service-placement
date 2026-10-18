@@ -476,8 +476,8 @@ class TestResourceAwarePlacement(unittest.TestCase):
         self.assertAlmostEqual(score_3, 0.75, places=3)
         self.assertAlmostEqual(score_2, 0.25, places=3)
 
-    def test_traffic_locality_scorer_cold_start_ue_attachments(self) -> None:
-        """When traffic is idle (lambda=0), scorer falls back to attached UEs from 5G Core AMF ue-info."""
+    def test_traffic_locality_scorer_cold_start_zero_mobility(self) -> None:
+        """When traffic is idle (lambda=0), scorer ignores mobility and assigns 0.0 to all nodes."""
         scorer = TrafficLocalityScorer()
         node_gnb3 = Node(
             name="gnb-3",
@@ -493,18 +493,16 @@ class TestResourceAwarePlacement(unittest.TestCase):
             used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
             ue_arrival_rate_lambda=0.0,
         )
-        # AMF ue-info reports 3 active UEs on gNB-3 (e.g. 10.64.1.3) and 1 on gNB-2
         state = ClusterState.from_nodes(
             [node_gnb3, node_gnb2],
             mobility_metrics={
-                "serving_gnb_ue_count": {"gnb-3": 3, "gnb-2": 1},
                 "total_lambda": 0.0,
             },
         )
         score_3 = scorer.score(node_gnb3, self.workload, state)
         score_2 = scorer.score(node_gnb2, self.workload, state)
-        self.assertAlmostEqual(score_3, 0.75, places=3)
-        self.assertAlmostEqual(score_2, 0.25, places=3)
+        self.assertAlmostEqual(score_3, 0.0, places=3)
+        self.assertAlmostEqual(score_2, 0.0, places=3)
 
     def test_traffic_locality_scorer_workload_gnb_affinity(self) -> None:
         """Workload with explicit associated_gnb_id receives affinity bonus on matching node."""
@@ -530,9 +528,9 @@ class TestResourceAwarePlacement(unittest.TestCase):
         )
         score_3 = scorer.score(node_gnb3, affinity_workload, state)
         score_2 = scorer.score(node_gnb2, affinity_workload, state)
-        # Neutral 0.50 + 0.20 bonus = 0.70 for gnb-3 vs 0.50 for gnb-2
-        self.assertAlmostEqual(score_3, 0.70, places=3)
-        self.assertAlmostEqual(score_2, 0.50, places=3)
+        # Cold start 0.0 + 0.20 bonus = 0.20 for gnb-3 vs 0.00 for gnb-2
+        self.assertAlmostEqual(score_3, 0.20, places=3)
+        self.assertAlmostEqual(score_2, 0.00, places=3)
 
     def test_pipeline_breaks_resource_tie_using_traffic_locality(self) -> None:
         """When nodes have identical resource headroom, traffic locality breaks tie to serving gNB."""
