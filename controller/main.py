@@ -102,8 +102,13 @@ class MECPlacementController:
             scale_needed = policy_decision.scale_direction != "NONE"
             cold_start = desired_reps == 0 and policy_decision.target_replicas > 0
             replicas_mismatched = desired_reps != policy_decision.target_replicas
+            placement_needed = (
+                bool(policy_decision.target_nodes)
+                and set(actual_pod_nodes) != set(policy_decision.target_nodes)
+            )
+            deschedule_needed = bool(policy_decision.deschedule_nodes)
 
-            if scale_needed or cold_start or replicas_mismatched:
+            if scale_needed or cold_start or replicas_mismatched or placement_needed or deschedule_needed:
                 actuation = self._k8s_client.actuate_policy_decision(
                     workload=workload,
                     target_replicas=policy_decision.target_replicas,

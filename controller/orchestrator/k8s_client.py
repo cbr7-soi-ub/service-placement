@@ -709,6 +709,35 @@ class KubernetesPlacementClient:
 
         curr_replicas = getattr(current_dep.spec, "replicas", 0) or 0
         if curr_replicas == target_replicas and scale_direction == "NONE":
+            # If target node has changed (e.g. single-replica migration to a better node), patch nodeSelector
+            if target_replicas == 1 and target_nodes:
+                new_target = target_nodes[0]
+                current_selector = (
+                    getattr(current_dep.spec.template.spec, "node_selector", None) or {}
+                )
+                curr_target = current_selector.get(self._settings.node_selector_key)
+                if curr_target != new_target:
+                    logger.info(
+                        "[MIGRATION] Target node changed from '%s' to '%s'. Patching Deployment nodeSelector...",
+                        curr_target,
+                        new_target,
+                    )
+                    return self.patch_deployment_node_selector(
+                        deployment_name=dep_name,
+                        target_node=new_target,
+                        namespace=ns,
+                    )
+
+            # If multi-replica descheduler eviction is requested without scaling down
+            if deschedule_nodes:
+                return self.deschedule_worst_pod(
+                    deployment_name=dep_name,
+                    namespace=ns,
+                    node_scores=node_scores,
+                    target_nodes=target_nodes,
+                    deschedule_nodes=deschedule_nodes,
+                )
+
             msg = (
                 f"Deployment '{ns}/{dep_name}' already at target replicas={target_replicas}. "
                 f"No scaling mutation needed."
