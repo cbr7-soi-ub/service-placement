@@ -330,6 +330,9 @@ def build_default_controller(
     )
 
 
+import textwrap
+
+
 def _format_row(cols: list[str], widths: list[int]) -> str:
     cells = [f" {c[:w-2]:<{w-2}} " for c, w in zip(cols, widths)]
     return "│" + "│".join(cells) + "│"
@@ -341,8 +344,14 @@ def _format_divider(
     return left + mid.join(fill * w for w in widths) + right
 
 
-def _box_line(content: str, width: int = 94) -> str:
-    return f"│ {content[:width-2]:<{width-2}} │"
+def _box_line(content: str, width: int = 94, subsequent_indent: str = "    ") -> str:
+    avail = width - 2
+    if not content:
+        return f"│ {'':<{avail}} │"
+    lines = textwrap.wrap(content, width=avail, subsequent_indent=subsequent_indent)
+    if not lines:
+        return f"│ {'':<{avail}} │"
+    return "\n".join(f"│ {line:<{avail}} │" for line in lines)
 
 
 def print_policy_decision_summary(
@@ -381,11 +390,11 @@ def print_policy_decision_summary(
     traffic_str = f"Traffic Influx : {lam:.1f} req/s ({inflight} in-flight)"
 
     mu_hat = m.get("mu_hat_rps", decision.estimated_mu_rps)
-    tok_hat = m.get("mu_hat_tokens", 0.0)
     knee = m.get("n_knee_per_replica", 0.0)
-    model_str = f"Online Est : {mu_hat:.1f} req/s (~{tok_hat:.0f} tok/s) | N_knee={knee:.1f}"
+    model_str = f"Est Capacity   : {mu_hat:.1f} req/s (N_knee={knee:.1f})"
 
-    rep_str = f"Replica State  : {decision.current_replicas} Ready ({decision.pending_replicas} Pending) -> {decision.target_replicas} [{decision.scale_direction}]"
+    pend_suffix = f" ({decision.pending_replicas} Pend)" if decision.pending_replicas > 0 else ""
+    rep_str = f"Replica State  : {decision.current_replicas} Ready{pend_suffix} -> {decision.target_replicas} [{decision.scale_direction}]"
 
     print(_format_row([slo_str, traffic_str], w_stat))
     print(_format_row([model_str, rep_str], w_stat))
