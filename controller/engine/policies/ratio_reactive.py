@@ -22,7 +22,7 @@ class PureRatioPolicy(BasePolicy):
 
     def __init__(
         self,
-        slo_target_ms: float = 2000.0,
+        slo_target_ms: float = 3000.0,
         min_replicas: int = 1,
         max_replicas: int = 2,
     ) -> None:

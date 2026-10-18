@@ -77,7 +77,7 @@ echo "   Mode                : ${MODE_PARAM}"
 echo "   Profile / Stages    : ${STAGES_PARAM} concurrent workers"
 echo "   Dwell per Stage     : ${DURATION_PARAM} seconds (accommodates ~60s pod startup)"
 echo "   Steady-State Tail   : Last 40% of each stage duration"
-echo "   SLO Target          : P90 <= 2000 ms (2.0s)"
+echo "   SLO Target          : P90 <= 3000 ms (3.0s)"
 echo "================================================================================"
 echo ""
 echo "[*] Make sure the controller is running in another terminal:"
@@ -115,7 +115,7 @@ python3 "${PYTHON_TEST}" \
   --tail-ratio 0.40 \
   --warmup 5 \
   --cooldown 10 \
-  --slo-threshold-ms 2000.0 \
+  --slo-threshold-ms 3000.0 \
   --max-tokens 128 \
   --min-tokens 120 \
   --output-dir "${RESULTS_DIR}"
@@ -129,7 +129,7 @@ echo "==========================================================================
 LATEST_JSONL=$(ls -t "${RESULTS_DIR}"/requests_*.jsonl 2>/dev/null | head -n 1 || true)
 
 if [ -n "${LATEST_JSONL}" ]; then
-  python3 "${ANALYZE_SCRIPT}" "${LATEST_JSONL}" --slo-ms 2000.0
+  python3 "${ANALYZE_SCRIPT}" "${LATEST_JSONL}" --slo-ms 3000.0
 else
   echo "[!] No results JSONL found in ${RESULTS_DIR}"
 fi

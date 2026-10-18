@@ -34,7 +34,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
 
     def __init__(
         self,
-        slo_target_ms: float = 2000.0,
+        slo_target_ms: float = 3000.0,
         startup_lag_sec: float = 60.0,
         cooldown_down_sec: float = 90.0,
         min_replicas: int = 1,

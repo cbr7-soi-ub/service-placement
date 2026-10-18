@@ -421,8 +421,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--slo-ms",
         type=float,
-        default=2000.0,
-        help="Target P90 latency SLO in milliseconds (default: 2000.0 ms = 2.0s)",
+        default=3000.0,
+        help="Target P90 latency SLO in milliseconds (default: 3000.0 ms = 3.0s)",
     )
     parser.add_argument(
         "--startup-lag",

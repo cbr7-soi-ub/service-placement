@@ -34,7 +34,7 @@ Workers continuously issue requests; as soon as one completes, the next is issue
   --stages "5 10 20 50 100" \
   --duration 90 \
   --warmup 5 \
-  --slo-threshold-ms 2000.0 \
+  --slo-threshold-ms 3000.0 \
   --url http://10.34.211.196:30090/v1/chat/completions
 ```
 
@@ -47,7 +47,7 @@ Simulates independent UE arrivals where requests arrive at rate $\lambda$ (req/s
   --stages "5 10 15 20 25 30" \
   --duration 90 \
   --warmup 5 \
-  --slo-threshold-ms 2000.0 \
+  --slo-threshold-ms 3000.0 \
   --url http://10.34.211.196:30090/v1/chat/completions
 ```
 
@@ -98,7 +98,7 @@ $$\text{ratio} = \frac{P_{90}(\text{observed})}{\text{SLO}},\quad K_{\text{targe
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy pure_ratio \
-  --slo-ms 2000.0 \
+  --slo-ms 3000.0 \
   --max-replicas 2 \
   --prom-url http://10.34.100.93:30990 \
   --loop --poll-interval 10.0
@@ -114,7 +114,7 @@ Implements Sections 5.1–5.4:
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy adaptive \
-  --slo-ms 2000.0 \
+  --slo-ms 3000.0 \
   --startup-lag 60.0 \
   --cooldown-down 90.0 \
   --max-replicas 2 \

@@ -293,7 +293,7 @@ async def send_streaming_request(
 def compute_stage_statistics(
     records: list[RequestRecord],
     filter_steady: bool = False,
-    slo_threshold_ms: float = 2000.0,
+    slo_threshold_ms: float = 3000.0,
 ) -> dict[str, Any]:
     """Calculate summary percentiles and throughput over records."""
     if filter_steady:
@@ -478,7 +478,7 @@ async def run_warmup_phase(
     url: str,
     payload: dict[str, Any],
     num_requests: int = 5,
-    slo_threshold_ms: float = 2000.0,
+    slo_threshold_ms: float = 3000.0,
 ) -> None:
     """Execute warm-up requests sequentially before stage testing begins."""
     if num_requests <= 0:
@@ -793,8 +793,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--slo-threshold-ms",
         type=float,
-        default=2000.0,
-        help="Target P90 latency SLO in milliseconds (default: 2000.0 ms = 2.0s)",
+        default=3000.0,
+        help="Target P90 latency SLO in milliseconds (default: 3000.0 ms = 3.0s)",
     )
     parser.add_argument(
         "--model",
