@@ -72,6 +72,10 @@ class PrometheusNodeCollector(MetricCollector[list[Node]]):
                 f"avg_over_time(node:vram_gb:used[{window}])",
                 "node:vram_gb:used",
             ),
+            "lambda": (
+                "gnb:request_rate:lambda",
+                "upf:request_rate:lambda",
+            ),
         }
 
     @property
@@ -110,6 +114,7 @@ class PrometheusNodeCollector(MetricCollector[list[Node]]):
             node_name = (
                 metric.get("node")
                 or metric.get("kubernetes_node")
+                or metric.get("gnb")
                 or metric.get("instance")
                 or "unknown"
             )
@@ -166,12 +171,19 @@ class PrometheusNodeCollector(MetricCollector[list[Node]]):
                 tier = self._node_tier_map.get(
                     name, "CN-MEC" if "core" in name.lower() or "widhy" in name.lower() else "RAN-MEC"
                 )
+                lambda_rate = raw.get("lambda", {}).get(name, 0.0)
+                if lambda_rate == 0.0:
+                    for k, v in raw.get("lambda", {}).items():
+                        if k in name or name in k:
+                            lambda_rate = v
+                            break
                 nodes.append(
                     Node(
                         name=name,
                         tier=tier,
                         capacity=cap,
                         used=used,
+                        ue_arrival_rate_lambda=lambda_rate,
                         labels={
                             "kubernetes.io/hostname": name,
                             "mec-tier": tier,

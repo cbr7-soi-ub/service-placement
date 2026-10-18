@@ -291,6 +291,37 @@ class TestPolicies(unittest.TestCase):
         self.assertEqual(len(dec.target_nodes), 1)
         self.assertIn("Cold start bootstrap", dec.scale_reason)
 
+    def test_adaptive_guarded_mobility_placement(self) -> None:
+        """AdaptiveGuardedPolicy prioritizes node matching serving gNB with majority traffic share."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            min_replicas=1,
+            max_replicas=2,
+        )
+        # 85% traffic from serving gNB-3, 15% from gNB-2
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 85.0, "gnb-2": 15.0},
+            total_lambda=100.0,
+            traffic_shares={"gnb-3": 0.85, "gnb-2": 0.15},
+            gnb_arrival_rates={"gnb-3": 85.0, "gnb-2": 15.0},
+        )
+        slo_ok = SLOMetricsSnapshot(
+            p90_latency_ms=1200.0,
+            active_inflight_requests=8,
+            node_active_inflight={"gnb-3": 4, "gnb-2": 4},
+        )
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_ok,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=[],
+        )
+        # With equal in-flight load, gnb-3 should be the top ranked node due to 85% mobility share
+        self.assertEqual(dec.target_nodes[0], "gnb-3")
+
 
 if __name__ == "__main__":
     unittest.main()

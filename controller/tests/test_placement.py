@@ -447,6 +447,121 @@ class TestResourceAwarePlacement(unittest.TestCase):
         )
         self.assertIn("Destroyed pod", result.message)
 
+    def test_traffic_locality_scorer_active_traffic(self) -> None:
+        """TrafficLocalityScorer computes S_loc = lambda_n / sum(lambda) when traffic is active."""
+        scorer = TrafficLocalityScorer()
+        node_gnb3 = Node(
+            name="gnb-3",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+            ue_arrival_rate_lambda=75.0,
+        )
+        node_gnb2 = Node(
+            name="gnb-2",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+            ue_arrival_rate_lambda=25.0,
+        )
+        state = ClusterState.from_nodes(
+            [node_gnb3, node_gnb2],
+            mobility_metrics={
+                "traffic_shares": {"gnb-3": 0.75, "gnb-2": 0.25},
+                "total_lambda": 100.0,
+            },
+        )
+        score_3 = scorer.score(node_gnb3, self.workload, state)
+        score_2 = scorer.score(node_gnb2, self.workload, state)
+        self.assertAlmostEqual(score_3, 0.75, places=3)
+        self.assertAlmostEqual(score_2, 0.25, places=3)
+
+    def test_traffic_locality_scorer_cold_start_ue_attachments(self) -> None:
+        """When traffic is idle (lambda=0), scorer falls back to attached UEs from 5G Core AMF ue-info."""
+        scorer = TrafficLocalityScorer()
+        node_gnb3 = Node(
+            name="gnb-3",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+            ue_arrival_rate_lambda=0.0,
+        )
+        node_gnb2 = Node(
+            name="gnb-2",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+            ue_arrival_rate_lambda=0.0,
+        )
+        # AMF ue-info reports 3 active UEs on gNB-3 (e.g. 10.64.1.3) and 1 on gNB-2
+        state = ClusterState.from_nodes(
+            [node_gnb3, node_gnb2],
+            mobility_metrics={
+                "serving_gnb_ue_count": {"gnb-3": 3, "gnb-2": 1},
+                "total_lambda": 0.0,
+            },
+        )
+        score_3 = scorer.score(node_gnb3, self.workload, state)
+        score_2 = scorer.score(node_gnb2, self.workload, state)
+        self.assertAlmostEqual(score_3, 0.75, places=3)
+        self.assertAlmostEqual(score_2, 0.25, places=3)
+
+    def test_traffic_locality_scorer_workload_gnb_affinity(self) -> None:
+        """Workload with explicit associated_gnb_id receives affinity bonus on matching node."""
+        scorer = TrafficLocalityScorer(affinity_bonus=0.20)
+        node_gnb3 = Node(
+            name="gnb-3",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+        )
+        node_gnb2 = Node(
+            name="gnb-2",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+        )
+        state = ClusterState.from_nodes([node_gnb3, node_gnb2])
+        affinity_workload = Workload(
+            name="vllm-edge-inference",
+            namespace="services",
+            requests=ResourceVector(cpu=2.0, ram=4.0, gpu=1000.0, vram=6.0),
+            associated_gnb_id="gnb-3",
+        )
+        score_3 = scorer.score(node_gnb3, affinity_workload, state)
+        score_2 = scorer.score(node_gnb2, affinity_workload, state)
+        # Neutral 0.50 + 0.20 bonus = 0.70 for gnb-3 vs 0.50 for gnb-2
+        self.assertAlmostEqual(score_3, 0.70, places=3)
+        self.assertAlmostEqual(score_2, 0.50, places=3)
+
+    def test_pipeline_breaks_resource_tie_using_traffic_locality(self) -> None:
+        """When nodes have identical resource headroom, traffic locality breaks tie to serving gNB."""
+        node_a = Node(
+            name="gnb-3",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+            ue_arrival_rate_lambda=50.0,
+        )
+        node_b = Node(
+            name="gnb-2",
+            tier="RAN-MEC",
+            capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+            used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=4.0),
+            ue_arrival_rate_lambda=10.0,
+        )
+        pipeline = (
+            DecisionPipeline()
+            .register_filter(CapacityFilter())
+            .register_scorer(ResourceHeadroomScorer(), weight=0.70)
+            .register_scorer(TrafficLocalityScorer(), weight=0.30)
+        )
+        result = pipeline.evaluate([node_a, node_b], self.workload)
+        self.assertTrue(result.feasible)
+        assert result.selected_node is not None
+        # Both nodes have identical resource headroom, but gnb-3 has higher arrival rate (50 vs 10 req/s)
+        self.assertEqual(result.selected_node.name, "gnb-3")
+
 
 if __name__ == "__main__":
     unittest.main()

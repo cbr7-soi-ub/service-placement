@@ -97,6 +97,35 @@ class Node:
             vram=max(0.0, self.capacity.vram - self.used.vram),
         )
 
+    def matches_gnb(self, gnb_identifier: str) -> bool:
+        """Check if this node corresponds to a given gNodeB identifier.
+
+        Matches against:
+          1. Exact match on node name or labels (e.g. 'site', 'kubernetes.io/hostname').
+          2. Normalized alphanumeric name (e.g. 'gnb-3' matches 'gnb3', 'ran-mec-gnb-3').
+          3. Numeric ID (e.g. '3' or 'gnb-3' matches 'gnb3').
+        """
+        if not gnb_identifier:
+            return False
+        raw_id = str(gnb_identifier).strip().lower()
+        clean_id = raw_id.replace("-", "").replace("_", "")
+
+        candidates = [self.name.lower()]
+        for v in self.labels.values():
+            candidates.append(str(v).lower())
+
+        for cand in candidates:
+            cand_clean = cand.replace("-", "").replace("_", "")
+            if raw_id == cand or clean_id == cand_clean:
+                return True
+            if clean_id in cand_clean:
+                return True
+            if clean_id.isdigit() and f"gnb{clean_id}" in cand_clean:
+                return True
+            if cand_clean.isdigit() and f"gnb{cand_clean}" in clean_id:
+                return True
+        return False
+
     @property
     def cpu_utilization(self) -> float:
         """Compute CPU utilization ratio U_CPU(n) in [0.0, 1.0]."""

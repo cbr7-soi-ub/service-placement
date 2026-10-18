@@ -142,7 +142,7 @@ class ControllerSettings:
     poll_interval_seconds: float = 10.0
     # Hysteresis multiplier for rescheduling an already-placed workload
     reschedule_improvement_factor: float = 1.5
-    # Future scorer pipeline weights (currently resource=1.0, locality=0.0)
-    resource_scorer_weight: float = 1.0
-    locality_scorer_weight: float = 0.0
+    # Scorer pipeline weights: 0.70 resource headroom, 0.30 UE mobility locality
+    resource_scorer_weight: float = 0.70
+    locality_scorer_weight: float = 0.30
 

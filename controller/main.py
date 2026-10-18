@@ -372,23 +372,26 @@ def print_decision_summary(
         for node_name, reason in result.rejected_nodes.items():
             print(f"  ✗ {node_name:<22} -> {reason}")
 
-    print("\n[Stage 2: Feasible Nodes N_f & Fitness Scores F(n, p) = S_res(n, p)]")
+    print("\n[Stage 2: Feasible Nodes N_f & Fitness Scores F(n, p) = w_res*S_res + w_loc*S_loc]")
     if not result.feasible_evaluations:
         print("  (none — N_f is empty)")
     else:
         header = (
-            f"  {'Rank':<5} | {'Node':<22} | {'Tier':<8} | {'F(n, p)':<9} | "
-            f"{'CPU Avail':<10} | {'RAM Avail':<10} | {'GPU Avail':<11} | {'VRAM Avail':<10}"
+            f"  {'Rank':<5} | {'Node':<20} | {'Tier':<8} | {'F(n, p)':<8} | "
+            f"{'S_res':<7} | {'S_loc':<7} | {'CPU Avail':<9} | {'RAM Avail':<9} | {'GPU Avail':<9} | {'VRAM Avail':<10}"
         )
         print(header)
-        print("  " + "-" * 88)
+        print("  " + "-" * 105)
         for idx, ev in enumerate(result.feasible_evaluations, start=1):
             n = ev.node
             av = n.available
             marker = "*" if result.selected_node and n.name == result.selected_node.name else " "
+            s_res = ev.scorer_breakdown.get("resource-headroom-scorer", 0.0)
+            s_loc = ev.scorer_breakdown.get("traffic-locality-scorer", 0.0)
             print(
-                f" {marker}#{idx:<4} | {n.name:<22} | {n.tier:<8} | {ev.total_score:<9.4f} | "
-                f"{av.cpu:>5.1f}c    | {av.ram:>5.1f}GB   | {av.gpu:>6.0f}c    | {av.vram:>5.1f}GB"
+                f" {marker}#{idx:<4} | {n.name:<20} | {n.tier:<8} | {ev.total_score:<8.4f} | "
+                f"{s_res:<7.4f} | {s_loc:<7.4f} | {av.cpu:>5.1f}c   | {av.ram:>5.1f}GB  | "
+                f"{av.gpu:>6.0f}c  | {av.vram:>5.1f}GB"
             )
 
     print("\n[Stage 3: Optimal Selection & Actuation]")
@@ -518,6 +521,23 @@ def parse_args() -> argparse.Namespace:
         help="Polling interval in seconds when --loop is enabled",
     )
     parser.add_argument(
+        "--resource-weight",
+        type=float,
+        default=0.70,
+        help="Pipeline weight for ResourceHeadroomScorer (default: 0.70)",
+    )
+    parser.add_argument(
+        "--locality-weight",
+        type=float,
+        default=0.30,
+        help="Pipeline weight for TrafficLocalityScorer (default: 0.30)",
+    )
+    parser.add_argument(
+        "--associated-gnb",
+        default=None,
+        help="Explicit serving gNodeB association/affinity (e.g. 'gnb-3', 'gnb-2')",
+    )
+    parser.add_argument(
         "--deschedule",
         action="store_true",
         help="On-demand descheduler: identify and terminate the pod on the worst-scoring node immediately",
@@ -554,6 +574,8 @@ def main() -> None:
             dry_run=args.dry_run,
         ),
         poll_interval_seconds=args.poll_interval,
+        resource_scorer_weight=args.resource_weight,
+        locality_scorer_weight=args.locality_weight,
     )
 
     workload = Workload(
@@ -565,6 +587,7 @@ def main() -> None:
             gpu=args.req_gpu,
             vram=args.req_vram,
         ),
+        associated_gnb_id=args.associated_gnb,
     )
 
     # Initialize requested policy strategy
