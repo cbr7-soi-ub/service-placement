@@ -599,6 +599,8 @@ def main() -> None:
             cooldown_down_sec=args.cooldown_down,
             min_replicas=1,
             max_replicas=args.max_replicas,
+            resource_weight=args.resource_weight,
+            mobility_weight=args.locality_weight,
         )
     elif args.policy == "pure_ratio":
         policy = PureRatioPolicy(

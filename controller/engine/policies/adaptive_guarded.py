@@ -43,6 +43,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
         initial_mu_tokens_sec: float = 2200.0,
         target_utilization: float = 0.80,
         ema_beta: float = 0.80,
+        resource_weight: float = 0.70,
+        mobility_weight: float = 0.30,
     ) -> None:
         self._slo_target_ms = slo_target_ms
         self._startup_lag_sec = startup_lag_sec
@@ -51,6 +53,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
         self._max_replicas = max_replicas
         self._target_utilization = target_utilization
         self._ema_beta = ema_beta
+        self._resource_weight = resource_weight
+        self._mobility_weight = mobility_weight
 
         # Online estimated capacity per replica
         self._mu_hat_rps: float = initial_mu_rps
@@ -268,7 +272,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
             affinity_bonus = 0.15 if node.name in curr_set else 0.0
 
             # Combined score: Headroom as primary feasibility gate, mobility as soft tie-breaker
-            score = (0.70 * headroom_rn) + (0.30 * mobility_mn) + affinity_bonus
+            score = (self._resource_weight * headroom_rn) + (self._mobility_weight * mobility_mn) + affinity_bonus
             node_scores.append((node, score, headroom_rn, mobility_mn))
 
         # Sort descending by score
