@@ -38,7 +38,7 @@ ulimit -n 65535 2>/dev/null || true
 
 ARG_PROFILE="${1:-ramp}"
 ARG_DURATION="${2:-90}"
-ARG_URL="${3:-http://10.34.211.197:30090/v1/chat/completions}"
+ARG_URL="${3:-http://10.34.211.196:30090/v1/chat/completions}"
 
 # Resolve profile to stages
 case "${ARG_PROFILE}" in

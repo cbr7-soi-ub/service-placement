@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import logging
 import time
 
@@ -329,108 +330,182 @@ def build_default_controller(
     )
 
 
+def _format_row(cols: list[str], widths: list[int]) -> str:
+    cells = [f" {c[:w-2]:<{w-2}} " for c, w in zip(cols, widths)]
+    return "│" + "│".join(cells) + "│"
+
+
+def _format_divider(
+    widths: list[int], left: str = "├", mid: str = "┼", right: str = "┤", fill: str = "─"
+) -> str:
+    return left + mid.join(fill * w for w in widths) + right
+
+
+def _box_line(content: str, width: int = 94) -> str:
+    return f"│ {content[:width-2]:<{width-2}} │"
+
+
 def print_policy_decision_summary(
     decision: PolicyDecision,
     actuation: ActuationResult | None = None,
+    iteration: int | None = None,
+    poll_interval: float | None = None,
 ) -> None:
-    """Render a structured report for scaling and placement policy decisions."""
-    print("\n" + "=" * 92)
-    print(f"ADAPTIVE POLICY DECISION REPORT | Policy: [{decision.policy_name.upper()}]")
-    print("=" * 92)
+    """Render a structured, dashboard-styled terminal report for policy decisions."""
+    W = 94  # Inner width between borders (Total width = 96)
+    top_b = "┌" + ("─" * W) + "┐"
+    div_b = "├" + ("─" * W) + "┤"
+    bot_b = "└" + ("─" * W) + "┘"
     m = decision.metrics
-    print(f"  • P90 Latency      : {m.get('p90_ms', 0.0):.1f} ms (Ratio vs SLO: {decision.latency_ratio:.2f}x)")
-    print(f"  • Online mu_hat    : {m.get('mu_hat_rps', decision.estimated_mu_rps):.1f} req/s per replica (~{m.get('mu_hat_tokens', 0.0):.0f} tok/s)")
-    print(f"  • Active In-Flight : Total={m.get('inflight_total', 0)}, Per Replica={m.get('inflight_per_replica', 0.0):.1f} (N_knee={m.get('n_knee_per_replica', 0.0):.1f})")
-    print(f"  • Traffic Demand   : Total Lambda={m.get('total_lambda', 0.0):.1f} req/s")
-    print("-" * 92)
-    print(f"  • Replicas Ready   : {decision.current_replicas} (Pending/Starting: {decision.pending_replicas})")
-    print(f"  • Target Replicas  : {decision.target_replicas} (Direction: {decision.scale_direction})")
-    print(f"  • Target Node(s)   : {decision.target_nodes}")
-    if decision.deschedule_nodes:
-        print(f"  • Descheduled Node : {decision.deschedule_nodes} (Lowest fitness score)")
-    print(f"  • Scaling Reason   : {decision.scale_reason}")
-    print(f"  • Placement Reason : {decision.placement_reason}")
 
-    # Verbose Diagnostic Fitness Breakdown
+    print("\n" + top_b)
+    title = f"MEC AUTONOMOUS PLACEMENT CONTROLLER  •  [{decision.policy_name.upper()}]"
+    print(_box_line(f"{title:^{W-2}}"))
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    iter_label = f"Iteration: #{iteration}" if iteration is not None else "Cycle: Standalone"
+    int_label = f"Poll Interval: {poll_interval:.1f}s" if poll_interval else "Evaluation: Single"
+    meta_str = f"{iter_label}  •  Time: {now_str}  •  {int_label}"
+    print(_box_line(f"{meta_str:^{W-2}}"))
+    print(div_b)
+
+    # 1. Real-time Telemetry & SLO Status (2-column layout: widths [46, 47])
+    w_stat = [46, 47]
+    p90 = m.get("p90_ms", 0.0)
+    slo = m.get("slo_target_ms", 3000.0)
+    ratio = decision.latency_ratio
+    slo_badge = "[OK]" if ratio <= 1.0 else "[SLO VIOLATION]"
+    slo_str = f"SLO Target : {p90:.1f}/{slo:.0f}ms [{ratio:.2f}x] {slo_badge}"
+
+    inflight = m.get("inflight_total", 0)
+    lam = m.get("total_lambda", 0.0)
+    traffic_str = f"Traffic Influx : {lam:.1f} req/s ({inflight} in-flight)"
+
+    mu_hat = m.get("mu_hat_rps", decision.estimated_mu_rps)
+    tok_hat = m.get("mu_hat_tokens", 0.0)
+    knee = m.get("n_knee_per_replica", 0.0)
+    model_str = f"Online Est : {mu_hat:.1f} req/s (~{tok_hat:.0f} tok/s) | N_knee={knee:.1f}"
+
+    rep_str = f"Replica State  : {decision.current_replicas} Ready ({decision.pending_replicas} Pending) -> {decision.target_replicas} [{decision.scale_direction}]"
+
+    print(_format_row([slo_str, traffic_str], w_stat))
+    print(_format_row([model_str, rep_str], w_stat))
+    print(div_b)
+
+    # 2. Hardware Telemetry & Baseline Headroom Table
     node_breakdowns = m.get("node_breakdowns") or {}
-    if node_breakdowns:
-        w_res = m.get("resource_weight", 0.70)
-        w_mob = m.get("mobility_weight", 0.30)
-        req = m.get("workload_requests", {})
-        print("-" * 92)
-        print("NODE FITNESS & SCORING BREAKDOWN (Anti Flip-Flop Active):")
-        print(f"  • Active Weights   : W_resource={w_res:.2f}, W_mobility={w_mob:.2f}, Sticky_affinity=+0.15")
-        if req:
-            print(
-                f"  • Expected Demand  : CPU={req.get('cpu', 0.0):.1f}c, RAM={req.get('ram', 0.0):.1f}GB, "
-                f"GPU={req.get('gpu', 0.0):.0f}c, VRAM={req.get('vram', 0.0):.1f}GB"
-            )
-        print()
+    w_res = m.get("resource_weight", 0.70)
+    w_mob = m.get("mobility_weight", 0.30)
+    req = m.get("workload_requests", {})
 
-        sorted_breakdowns = sorted(
+    print(_box_line("CLUSTER HARDWARE TELEMETRY & BASELINE HEADROOM (Anti Flip-Flop Active)"))
+    if req:
+        demand_str = (
+            f"Workload Demand R(p): CPU={req.get('cpu', 0.0):.1f}c | RAM={req.get('ram', 0.0):.1f}GB | "
+            f"GPU={req.get('gpu', 0.0):.0f}c | VRAM={req.get('vram', 0.0):.1f}GB"
+        )
+        print(_box_line(demand_str))
+
+    if node_breakdowns:
+        w_t1 = [17, 26, 26, 22]
+        print(_format_divider(w_t1, left="├", mid="┬", right="┤"))
+        print(_format_row(["Node", "Telemetry (Used / Cap)", "Empty Baseline (Bg)", "Headroom (h_k)"], w_t1))
+        print(_format_divider(w_t1))
+
+        sorted_nodes = sorted(
             node_breakdowns.items(),
             key=lambda item: item[1].get("total_score", 0.0),
             reverse=True,
         )
 
-        for name, d in sorted_breakdowns:
+        for idx, (name, d) in enumerate(sorted_nodes):
+            is_host = d.get("is_current_host", False)
+            node_tag = f"{name} [HOST]" if is_host else name
+            cap = d.get("capacity", {})
+            u_tel = d.get("telemetry_used", {})
+            h_dim = d.get("dimension_headroom", {})
+
+            # Compute empty baseline by discounting vLLM if host
+            r_c = req.get("cpu", 0.0) if is_host else 0.0
+            r_m = req.get("ram", 0.0) if is_host else 0.0
+            r_g = req.get("gpu", 0.0) if is_host else 0.0
+            r_v = req.get("vram", 0.0) if is_host else 0.0
+
+            u_base_c = max(0.0, u_tel.get("cpu", 0.0) - r_c)
+            u_base_m = max(0.0, u_tel.get("ram", 0.0) - r_m)
+            u_base_g = max(0.0, u_tel.get("gpu", 0.0) - r_g)
+            u_base_v = max(0.0, u_tel.get("vram", 0.0) - r_v)
+
+            pct_c = int((u_tel.get('cpu', 0) / max(1.0, cap.get('cpu', 1))) * 100)
+            tel_c = f"CPU : {u_tel.get('cpu', 0):.1f}/{cap.get('cpu', 0):.1f}c ({pct_c}%)"
+            base_c = f"CPU : {u_base_c:.1f}/{cap.get('cpu', 0):.1f}c"
+            head_c = f"CPU : {h_dim.get('cpu', 0):.2f}"
+            print(_format_row([node_tag, tel_c, base_c, head_c], w_t1))
+
+            pct_m = int((u_tel.get('ram', 0) / max(1.0, cap.get('ram', 1))) * 100)
+            tel_m = f"RAM : {u_tel.get('ram', 0):.1f}/{cap.get('ram', 0):.1f}G ({pct_m}%)"
+            base_m = f"RAM : {u_base_m:.1f}/{cap.get('ram', 0):.1f}G"
+            head_m = f"RAM : {h_dim.get('ram', 0):.2f}"
+            print(_format_row(["", tel_m, base_m, head_m], w_t1))
+
+            pct_g = int((u_tel.get('gpu', 0) / max(1.0, cap.get('gpu', 1))) * 100)
+            tel_g = f"GPU : {u_tel.get('gpu', 0):.0f}/{cap.get('gpu', 0):.0f}c ({pct_g}%)"
+            base_g = f"GPU : {u_base_g:.0f}/{cap.get('gpu', 0):.0f}c"
+            head_g = f"GPU : {h_dim.get('gpu', 0):.2f}"
+            print(_format_row(["", tel_g, base_g, head_g], w_t1))
+
+            pct_v = int((u_tel.get('vram', 0) / max(1.0, cap.get('vram', 1))) * 100)
+            tel_v = f"VRAM: {u_tel.get('vram', 0):.1f}/{cap.get('vram', 0):.1f}G ({pct_v}%)"
+            base_v = f"VRAM: {u_base_v:.1f}/{cap.get('vram', 0):.1f}G"
+            head_v = f"VRAM: {h_dim.get('vram', 0):.2f}"
+            print(_format_row(["", tel_v, base_v, head_v], w_t1))
+
+            if idx < len(sorted_nodes) - 1:
+                print(_format_divider(w_t1))
+
+        print(div_b)
+
+        # 3. Candidate Fitness Scoring Breakdown Table
+        print(_box_line(f"CANDIDATE FITNESS SCORING BREAKDOWN (W_res={w_res:.2f}, W_mob={w_mob:.2f}, Sticky_affinity=+0.15)"))
+        w_t2 = [14, 7, 14, 14, 13, 13, 13]
+        print(_format_divider(w_t2, left="├", mid="┬", right="┤"))
+        print(_format_row(["Node", "Role", "Resource (R)", "Mobility (M)", "Sticky Aff.", "Final Score", "Outcome"], w_t2))
+        print(_format_divider(w_t2))
+
+        for name, d in sorted_nodes:
             is_winner = name in decision.target_nodes
             is_evicted = name in decision.deschedule_nodes
             is_host = d.get("is_current_host", False)
 
-            tags = []
-            if is_winner:
-                tags.append("WINNER")
-            if is_evicted:
-                tags.append("EVICTION CANDIDATE")
-            if is_host:
-                tags.append("CURRENT HOST (Discounted)")
-            tag_str = f" [{' | '.join(tags)}]" if tags else " [CANDIDATE]"
+            role = "HOST" if is_host else "PEER"
+            outcome = "★ WINNER" if is_winner else ("EVICTED" if is_evicted else "CANDIDATE")
 
-            cap = d.get("capacity", {})
-            u_tel = d.get("telemetry_used", {})
-            h_dim = d.get("dimension_headroom", {})
             r_val = d.get("resource_score", 0.0)
             m_val = d.get("mobility_score", 0.0)
-            node_lam = d.get("mobility_lambda", 0.0)
             aff = d.get("affinity_bonus", 0.0)
             tot = d.get("total_score", 0.0)
 
-            w_res_contrib = d.get("w_res_contribution", round(w_res * r_val, 3))
-            w_mob_contrib = d.get("w_mob_contribution", round(w_mob * m_val, 3))
+            r_str = f"{r_val:.2f} ({w_res * r_val:.3f})"
+            m_str = f"{m_val:.2f} ({w_mob * m_val:.3f})"
+            aff_str = f"+{aff:.3f}" if aff > 0 else "+0.000"
+            score_str = f"{tot:.3f}"
 
-            print(f"  * Node: {name}{tag_str}")
-            print(
-                f"    ├─ Telemetry (Used/Cap) : CPU={u_tel.get('cpu', 0.0):.1f}/{cap.get('cpu', 0.0):.1f}c | "
-                f"RAM={u_tel.get('ram', 0.0):.1f}/{cap.get('ram', 0.0):.1f}GB | "
-                f"GPU={u_tel.get('gpu', 0.0):.0f}/{cap.get('gpu', 0.0):.0f}c | "
-                f"VRAM={u_tel.get('vram', 0.0):.1f}/{cap.get('vram', 0.0):.1f}GB"
-            )
-            if is_host and req:
-                u_base_vram = max(0.0, u_tel.get('vram', 0.0) - req.get('vram', 0.0))
-                u_base_gpu = max(0.0, u_tel.get('gpu', 0.0) - req.get('gpu', 0.0))
-                print(
-                    f"    ├─ Empty Baseline (Bg)  : VRAM={u_base_vram:.1f}/{cap.get('vram', 0.0):.1f}GB | "
-                    f"GPU={u_base_gpu:.0f}/{cap.get('gpu', 0.0):.0f}c (Pre-allocated vLLM removed)"
-                )
-            print(
-                f"    ├─ Headroom per Dim(h_k): CPU={h_dim.get('cpu', 0.0):.2f} | "
-                f"RAM={h_dim.get('ram', 0.0):.2f} | "
-                f"GPU={h_dim.get('gpu', 0.0):.2f} | "
-                f"VRAM={h_dim.get('vram', 0.0):.2f}"
-            )
-            print(f"    ├─ Resource Freeness(R) : R={r_val:.2f}  ->  {w_res:.2f} * {r_val:.2f} = {w_res_contrib:.3f}")
-            print(f"    ├─ Traffic Locality (M) : M={m_val:.2f}  ->  {w_mob:.2f} * {m_val:.2f} = {w_mob_contrib:.3f} (Lambda={node_lam:.1f} req/s)")
-            if aff > 0:
-                print(f"    ├─ Sticky Affinity Bonus: +{aff:.3f} (Current host stability bonus)")
-            aff_str = f" + {aff:.3f}" if aff > 0 else ""
-            print(f"    └─ Composite Score      : Score = {w_res_contrib:.3f} + {w_mob_contrib:.3f}{aff_str} = {tot:.3f}")
-            print()
+            print(_format_row([name, role, r_str, m_str, aff_str, score_str, outcome], w_t2))
 
+        print(div_b)
+
+    # 4. Decision & Kubernetes Actuation
+    print(_box_line("DECISION & KUBERNETES ACTUATION:"))
+    scale_summary = f"  • Scaling Action   : {decision.scale_reason} (Direction: {decision.scale_direction}, Target Replicas: {decision.target_replicas})"
+    print(_box_line(scale_summary))
+    target_summary = f"  • Placement Target : {decision.target_nodes} ({decision.placement_reason})"
+    print(_box_line(target_summary))
     if actuation is not None:
         status_sym = "✓" if actuation.success else "✗"
-        print(f"  • K8s Actuation {status_sym}: {actuation.message}")
-    print("=" * 92 + "\n")
+        act_summary = f"  • Actuation Result : {status_sym} {actuation.message}"
+    else:
+        act_summary = "  • Actuation Result : ✓ No mutation needed (current deployment state matches optimal target)"
+    print(_box_line(act_summary))
+    print(bot_b + "\n")
 
 
 def print_decision_summary(
