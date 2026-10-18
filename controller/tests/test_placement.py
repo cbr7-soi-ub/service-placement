@@ -164,6 +164,28 @@ class TestResourceAwarePlacement(unittest.TestCase):
         )
         self.assertGreater(actual_edge_1, actual_gnb_2)
 
+    def test_anti_flip_flop_scoring_when_hosting_vllm(self) -> None:
+        """A node hosting vLLM has its available resources restored by demand, matching an identical empty node."""
+        cap = ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0)
+        req = ResourceVector(cpu=2.0, ram=4.0, gpu=1000.0, vram=6.0)
+        workload = Workload(name="vllm", namespace="services", requests=req)
+
+        # Node A is hosting vLLM (background 2c, 4G, 0g, 0v + vLLM 2c, 4G, 1000g, 6v = 4c, 8G, 1000g, 6v)
+        node_a = Node(name="gnb-2", capacity=cap, used=ResourceVector(cpu=4.0, ram=8.0, gpu=1000.0, vram=6.0))
+        # Node B is empty of vLLM (background only: 2c, 4G, 0g, 0v)
+        node_b = Node(name="gnb-3", capacity=cap, used=ResourceVector(cpu=2.0, ram=4.0, gpu=0.0, vram=0.0))
+
+        cluster_state = ClusterState.from_nodes([node_a, node_b])
+        scorer = ResourceHeadroomScorer()
+
+        # Score Node A with is_current_node=True (hosted vLLM discounted)
+        score_a = scorer.score(node_a, workload, cluster_state, is_current_node=True)
+        # Score Node B with is_current_node=False (empty node receiving projected vLLM)
+        score_b = scorer.score(node_b, workload, cluster_state, is_current_node=False)
+
+        # Both nodes have identical background load, so their freeness scores must be identical
+        self.assertAlmostEqual(score_a, score_b, places=6)
+
     def test_pipeline_selects_optimal_node(self) -> None:
         """DecisionPipeline must filter out invalid nodes and pick n* = argmax F(n, p)."""
         pipeline = (

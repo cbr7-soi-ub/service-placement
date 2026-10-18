@@ -320,6 +320,34 @@ class AdaptiveGuardedPolicy(BasePolicy):
         if deschedule_candidates:
             placement_reason += f" [DESCHEDULER] Marked worst-scoring node(s) {deschedule_candidates} for eviction."
 
+        # Build detailed diagnostic breakdown for verbose UI reporting
+        node_breakdowns: dict[str, dict[str, Any]] = {}
+        for n, s, r, m in node_scores:
+            is_curr = n.name in curr_set
+            dim_scores = self._resource_scorer.compute_dimension_scores(
+                n, workload, cluster_state, is_current_node=is_curr
+            )
+            node_lambda = mobility_snapshot.node_arrival_rates_lambda.get(n.name, 0.0)
+            if node_lambda == 0.0:
+                for k, v in mobility_snapshot.node_arrival_rates_lambda.items():
+                    if n.matches_gnb(k):
+                        node_lambda = v
+                        break
+            aff_bonus = 0.15 if is_curr else 0.0
+            node_breakdowns[n.name] = {
+                "capacity": n.capacity.to_dict(),
+                "telemetry_used": n.used.to_dict(),
+                "is_current_host": is_curr,
+                "dimension_headroom": {k: round(v, 3) for k, v in dim_scores.items()},
+                "resource_score": round(r, 3),
+                "w_res_contribution": round(self._resource_weight * r, 3),
+                "mobility_score": round(m, 3),
+                "mobility_lambda": round(node_lambda, 2),
+                "w_mob_contribution": round(self._mobility_weight * m, 3),
+                "affinity_bonus": round(aff_bonus, 3),
+                "total_score": round(s, 3),
+            }
+
         return PolicyDecision(
             policy_name=self.name,
             target_replicas=target_replicas,
@@ -343,6 +371,10 @@ class AdaptiveGuardedPolicy(BasePolicy):
                 "n_knee_per_replica": round(n_knee_per_replica, 1),
                 "total_lambda": round(total_lambda, 2),
                 "chosen_nodes": chosen_nodes,
+                "node_breakdowns": node_breakdowns,
+                "resource_weight": self._resource_weight,
+                "mobility_weight": self._mobility_weight,
+                "workload_requests": workload.requests.to_dict(),
             },
         )
 

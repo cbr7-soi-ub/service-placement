@@ -350,6 +350,83 @@ def print_policy_decision_summary(
         print(f"  • Descheduled Node : {decision.deschedule_nodes} (Lowest fitness score)")
     print(f"  • Scaling Reason   : {decision.scale_reason}")
     print(f"  • Placement Reason : {decision.placement_reason}")
+
+    # Verbose Diagnostic Fitness Breakdown
+    node_breakdowns = m.get("node_breakdowns") or {}
+    if node_breakdowns:
+        w_res = m.get("resource_weight", 0.70)
+        w_mob = m.get("mobility_weight", 0.30)
+        req = m.get("workload_requests", {})
+        print("-" * 92)
+        print("NODE FITNESS & SCORING BREAKDOWN (Anti Flip-Flop Active):")
+        print(f"  • Active Weights   : W_resource={w_res:.2f}, W_mobility={w_mob:.2f}, Sticky_affinity=+0.15")
+        if req:
+            print(
+                f"  • Expected Demand  : CPU={req.get('cpu', 0.0):.1f}c, RAM={req.get('ram', 0.0):.1f}GB, "
+                f"GPU={req.get('gpu', 0.0):.0f}c, VRAM={req.get('vram', 0.0):.1f}GB"
+            )
+        print()
+
+        sorted_breakdowns = sorted(
+            node_breakdowns.items(),
+            key=lambda item: item[1].get("total_score", 0.0),
+            reverse=True,
+        )
+
+        for name, d in sorted_breakdowns:
+            is_winner = name in decision.target_nodes
+            is_evicted = name in decision.deschedule_nodes
+            is_host = d.get("is_current_host", False)
+
+            tags = []
+            if is_winner:
+                tags.append("WINNER")
+            if is_evicted:
+                tags.append("EVICTION CANDIDATE")
+            if is_host:
+                tags.append("CURRENT HOST (Discounted)")
+            tag_str = f" [{' | '.join(tags)}]" if tags else " [CANDIDATE]"
+
+            cap = d.get("capacity", {})
+            u_tel = d.get("telemetry_used", {})
+            h_dim = d.get("dimension_headroom", {})
+            r_val = d.get("resource_score", 0.0)
+            m_val = d.get("mobility_score", 0.0)
+            node_lam = d.get("mobility_lambda", 0.0)
+            aff = d.get("affinity_bonus", 0.0)
+            tot = d.get("total_score", 0.0)
+
+            w_res_contrib = d.get("w_res_contribution", round(w_res * r_val, 3))
+            w_mob_contrib = d.get("w_mob_contribution", round(w_mob * m_val, 3))
+
+            print(f"  * Node: {name}{tag_str}")
+            print(
+                f"    ├─ Telemetry (Used/Cap) : CPU={u_tel.get('cpu', 0.0):.1f}/{cap.get('cpu', 0.0):.1f}c | "
+                f"RAM={u_tel.get('ram', 0.0):.1f}/{cap.get('ram', 0.0):.1f}GB | "
+                f"GPU={u_tel.get('gpu', 0.0):.0f}/{cap.get('gpu', 0.0):.0f}c | "
+                f"VRAM={u_tel.get('vram', 0.0):.1f}/{cap.get('vram', 0.0):.1f}GB"
+            )
+            if is_host and req:
+                u_base_vram = max(0.0, u_tel.get('vram', 0.0) - req.get('vram', 0.0))
+                u_base_gpu = max(0.0, u_tel.get('gpu', 0.0) - req.get('gpu', 0.0))
+                print(
+                    f"    ├─ Empty Baseline (Bg)  : VRAM={u_base_vram:.1f}/{cap.get('vram', 0.0):.1f}GB | "
+                    f"GPU={u_base_gpu:.0f}/{cap.get('gpu', 0.0):.0f}c (Pre-allocated vLLM removed)"
+                )
+            print(
+                f"    ├─ Headroom per Dim(h_k): CPU={h_dim.get('cpu', 0.0):.2f} | "
+                f"RAM={h_dim.get('ram', 0.0):.2f} | "
+                f"GPU={h_dim.get('gpu', 0.0):.2f} | "
+                f"VRAM={h_dim.get('vram', 0.0):.2f}"
+            )
+            print(f"    ├─ Resource Freeness(R) : R={r_val:.2f}  ->  {w_res:.2f} * {r_val:.2f} = {w_res_contrib:.3f}")
+            print(f"    ├─ Traffic Locality (M) : M={m_val:.2f}  ->  {w_mob:.2f} * {m_val:.2f} = {w_mob_contrib:.3f} (Lambda={node_lam:.1f} req/s)")
+            if aff > 0:
+                print(f"    ├─ Sticky Affinity Bonus: +{aff:.3f} (Current host stability bonus)")
+            aff_str = f" + {aff:.3f}" if aff > 0 else ""
+            print(f"    └─ Composite Score      : Score = {w_res_contrib:.3f} + {w_mob_contrib:.3f}{aff_str} = {tot:.3f}")
+            print()
+
     if actuation is not None:
         status_sym = "✓" if actuation.success else "✗"
         print(f"  • K8s Actuation {status_sym}: {actuation.message}")

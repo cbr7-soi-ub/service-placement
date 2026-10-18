@@ -65,11 +65,17 @@ class ResourceHeadroomScorer(BaseScorer):
             u_k = node.used.get(k)
             r_k = workload.requests.get(k)
 
-            # Projected utilization:
-            # - If workload is ALREADY hosted on this node, u_k already includes its usage (and any other instances).
-            # - If node is a candidate (not current), placing it there adds r_k to the existing usage (u_k + r_k).
-            projected_used = u_k if is_current_node else (u_k + r_k)
-            residual_k = max(0.0, c_k - projected_used)
+            # Available runtime resource on the node:
+            avail_k = max(0.0, c_k - u_k)
+
+            # Anti-flip-flop: If workload is ALREADY hosted on this node, its runtime telemetry
+            # (u_k) already contains the running workload footprint. Increase its current runtime
+            # available resource by expected demand R_k(p) so that all nodes are scored as if empty of vLLM.
+            if is_current_node:
+                avail_k = min(c_k, avail_k + r_k)
+
+            # Residual post-placement headroom across all nodes:
+            residual_k = max(0.0, avail_k - r_k)
             dim_scores[k] = residual_k / max_cap_k
 
         return dim_scores
