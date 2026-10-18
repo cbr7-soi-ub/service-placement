@@ -35,6 +35,7 @@ data:
                               timestamp: "%START_TIME%"
                               upf_site: "core"
                               ue_ip: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                              serving_gnb: "%REQ(X-SERVING-GNB)%"
                               xff: "%REQ(X-FORWARDED-FOR)%"
                               method: "%REQ(:METHOD)%"
                               path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
@@ -64,9 +65,24 @@ data:
                             key: "x-upf-site"
                             value: "core"
                           append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-serving-gnb"
+                            value: "%REQ(X-SERVING-GNB)%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
                       virtual_hosts:
                         - name: vllm_backend
                           domains: ["*"]
+                          virtual_clusters:
+                            - name: from_gnb_2
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-2"
+                            - name: from_gnb_3
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-3"
                           routes:
                             - match:
                                 prefix: "/"
@@ -75,6 +91,78 @@ data:
                                 timeout: 300s
                                 idle_timeout: 300s
                     http_filters:
+                      - name: envoy.filters.http.lua
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                          default_source_code:
+                            inline_string: |
+                              local dnn_to_gnb = {
+                                gnb2 = "gnb-2",
+                                gnb3 = "gnb-3"
+                              }
+                              local last_fetch = 0
+                              local CACHE_TTL_SEC = 3
+
+                              local function extract_dnn_to_gnb(body)
+                                local map = {}
+                                for item in string.gmatch(body, '{"supi".-pdu_sessions_count') do
+                                  local gnb_id = string.match(item, '"gnb_id"%s*:%s*(%d+)')
+                                  if gnb_id then
+                                    for dnn in string.gmatch(item, '"dnn"%s*:%s*"([^"]+)"') do
+                                      if string.find(dnn, "gnb2") then
+                                        map["gnb2"] = "gnb-" .. gnb_id
+                                      elseif string.find(dnn, "gnb3") then
+                                        map["gnb3"] = "gnb-" .. gnb_id
+                                      end
+                                      map[dnn] = "gnb-" .. gnb_id
+                                    end
+                                  end
+                                end
+                                return map
+                              end
+
+                              function envoy_on_request(request_handle)
+                                local ue_ip = request_handle:headers():get("x-ue-ip")
+                                if not ue_ip or ue_ip == "" then
+                                  local downstream_ip = request_handle:streamInfo():downstreamRemoteAddress()
+                                  if downstream_ip then
+                                    ue_ip = string.match(downstream_ip, "^([^:]+)")
+                                  end
+                                end
+
+                                local now = os.time()
+                                if (now - last_fetch) > CACHE_TTL_SEC then
+                                  local headers, body = request_handle:httpCall(
+                                    "core_amf_cluster",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/ue-info",
+                                      [":authority"] = "10.34.100.93:9005"
+                                    },
+                                    "",
+                                    1000
+                                  )
+                                  if headers and headers[":status"] == "200" and body then
+                                    local new_map = extract_dnn_to_gnb(body)
+                                    if new_map["gnb2"] or new_map["gnb3"] then
+                                      for k, v in pairs(new_map) do
+                                        dnn_to_gnb[k] = v
+                                      end
+                                      last_fetch = now
+                                    end
+                                  end
+                                end
+
+                                local serving_gnb = "gnb-3"
+                                if ue_ip and string.match(ue_ip, "^10%.63%.") then
+                                  serving_gnb = dnn_to_gnb["gnb2"] or "gnb-2"
+                                elseif ue_ip and string.match(ue_ip, "^10%.64%.") then
+                                  serving_gnb = dnn_to_gnb["gnb3"] or "gnb-3"
+                                end
+
+                                request_handle:headers():add("x-serving-gnb", serving_gnb)
+                                request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+                              end
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -85,6 +173,21 @@ data:
           type: ORIGINAL_DST
           lb_policy: CLUSTER_PROVIDED
           dns_lookup_family: V4_ONLY
+
+        # Cluster for 5G Core AMF ue-info lookup
+        - name: core_amf_cluster
+          connect_timeout: 1s
+          type: STATIC
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: core_amf_cluster
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: 10.34.100.93
+                          port_value: 9005
 
     admin:
       address:
