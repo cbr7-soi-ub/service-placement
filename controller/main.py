@@ -119,9 +119,52 @@ class MECPlacementController:
                     deschedule_nodes=policy_decision.deschedule_nodes,
                     node_scores=policy_decision.node_scores,
                 )
-                return policy_decision, actuation
+            else:
+                actuation = None
 
-            return policy_decision, None
+            # Capture telemetry snapshot for experimental plotting
+            pod_counts = {node.name: actual_pod_nodes.count(node.name) for node in nodes}
+            self._last_snapshot = {
+                "timestamp": time.time(),
+                "datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "workload": workload.name,
+                "namespace": workload.namespace,
+                "ready_replicas": ready_reps,
+                "pending_replicas": pending_reps,
+                "desired_replicas": desired_reps,
+                "actual_pod_nodes": actual_pod_nodes,
+                "pods_per_node": pod_counts,
+                "nodes": {
+                    node.name: {
+                        "gpu_util_pct": round(float(node.used.gpu), 1),
+                        "vram_used_gb": round(float(node.used.vram), 2),
+                        "vram_total_gb": round(float(node.capacity.vram), 2),
+                        "cpu_cores_used": round(float(node.used.cpu), 2),
+                        "cpu_cores_total": round(float(node.capacity.cpu), 1),
+                        "ram_used_gb": round(float(node.used.ram), 2),
+                        "ram_total_gb": round(float(node.capacity.ram), 1),
+                        "active_pods": pod_counts.get(node.name, 0),
+                    }
+                    for node in nodes
+                },
+                "slo": {
+                    "p90_ms": round(float(getattr(slo_snapshot, "p90_latency_ms", 0.0)), 1),
+                    "inflight": int(getattr(slo_snapshot, "active_inflight_requests", 0)),
+                },
+                "mobility": {
+                    g: round(float(val), 2) for g, val in getattr(mobility_snapshot, "gnb_arrival_rates", {}).items()
+                },
+                "decision": {
+                    "policy": policy_decision.policy_name,
+                    "scale_direction": policy_decision.scale_direction,
+                    "target_replicas": policy_decision.target_replicas,
+                    "target_nodes": policy_decision.target_nodes,
+                    "scale_reason": policy_decision.scale_reason,
+                    "latency_ratio": round(float(policy_decision.latency_ratio), 2),
+                },
+            }
+
+            return policy_decision, actuation
 
         # 3. Fallback to Stage 1 (Filtering) -> Stage 2 (Scoring) -> Target Selection
         decision = self._pipeline.evaluate(
@@ -138,21 +181,71 @@ class MECPlacementController:
                 workload.name,
                 decision.reason,
             )
-            return decision, None
-
-        if not decision.rescheduled:
+            actuation = None
+        elif not decision.rescheduled:
             logger.info(
                 "No placement mutation needed for '%s/%s': %s",
                 workload.namespace,
                 workload.name,
                 decision.reason,
             )
-            return decision, None
+            actuation = None
+        else:
+            actuation = self._k8s_client.place_workload(
+                workload=workload,
+                target_node=decision.selected_node.name,
+            )
 
-        actuation = self._k8s_client.place_workload(
-            workload=workload,
-            target_node=decision.selected_node.name,
-        )
+        # Record pipeline snapshot
+        try:
+            actual_pod_nodes = self._k8s_client.get_deployment_pod_nodes(
+                deployment_name=workload.name,
+                namespace=workload.namespace,
+            )
+        except Exception:
+            actual_pod_nodes = [decision.selected_node.name] if decision.selected_node else []
+
+        pod_counts = {node.name: actual_pod_nodes.count(node.name) for node in nodes}
+        self._last_snapshot = {
+            "timestamp": time.time(),
+            "datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "workload": workload.name,
+            "namespace": workload.namespace,
+            "ready_replicas": len(actual_pod_nodes),
+            "pending_replicas": 0,
+            "desired_replicas": len(actual_pod_nodes),
+            "actual_pod_nodes": actual_pod_nodes,
+            "pods_per_node": pod_counts,
+            "nodes": {
+                node.name: {
+                    "gpu_util_pct": round(float(node.used.gpu), 1),
+                    "vram_used_gb": round(float(node.used.vram), 2),
+                    "vram_total_gb": round(float(node.capacity.vram), 2),
+                    "cpu_cores_used": round(float(node.used.cpu), 2),
+                    "cpu_cores_total": round(float(node.capacity.cpu), 1),
+                    "ram_used_gb": round(float(node.used.ram), 2),
+                    "ram_total_gb": round(float(node.capacity.ram), 1),
+                    "active_pods": pod_counts.get(node.name, 0),
+                }
+                for node in nodes
+            },
+            "slo": {
+                "p90_ms": round(float(getattr(slo_snapshot, "p90_latency_ms", 0.0)), 1),
+                "inflight": int(getattr(slo_snapshot, "active_inflight_requests", 0)),
+            },
+            "mobility": {
+                g: round(float(val), 2) for g, val in getattr(mobility_snapshot, "gnb_arrival_rates", {}).items()
+            },
+            "decision": {
+                "policy": "pipeline",
+                "scale_direction": "NONE",
+                "target_replicas": len(actual_pod_nodes),
+                "target_nodes": [decision.selected_node.name] if decision.selected_node else [],
+                "scale_reason": decision.reason,
+                "latency_ratio": 1.0,
+            },
+        }
+
         return decision, actuation
 
     def deschedule_worst(self, workload: Workload) -> ActuationResult:
@@ -228,9 +321,17 @@ class MECPlacementController:
         self,
         workload: Workload,
         max_iterations: int | None = None,
+        telemetry_file: str | None = None,
     ) -> None:
         """Run the continuous closed-loop automation cycle."""
         iteration = 0
+        telemetry_path = None
+        if telemetry_file:
+            from pathlib import Path
+            telemetry_path = Path(telemetry_file)
+            telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+            logger.info("Recording cluster telemetry and pod placement to: %s", telemetry_path)
+
         detected_node = workload.current_node or self._k8s_client.get_current_deployment_node(
             deployment_name=workload.name,
             namespace=workload.namespace,
@@ -250,6 +351,14 @@ class MECPlacementController:
             iteration += 1
             logger.info("=== Control Loop Iteration #%d ===", iteration)
             decision, actuation = self.reconcile_once(current_workload)
+
+            # Persist cluster telemetry and pod placement to JSONL
+            if telemetry_path and getattr(self, "_last_snapshot", None):
+                import json
+                snapshot = dict(self._last_snapshot)
+                snapshot["iteration"] = iteration
+                with open(telemetry_path, "a", encoding="utf-8") as tf:
+                    tf.write(json.dumps(snapshot) + "\n")
 
             if isinstance(decision, PolicyDecision):
                 print_policy_decision_summary(decision, actuation)
@@ -792,6 +901,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="On-demand descheduler: identify and terminate the pod on the worst-scoring node immediately",
     )
+    parser.add_argument(
+        "--record-telemetry",
+        action="store_true",
+        default=True,
+        help="Record cluster telemetry snapshots to test/results/telemetry_<timestamp>.jsonl (default: True)",
+    )
+    parser.add_argument(
+        "--telemetry-file",
+        default=None,
+        help="Explicit output path for cluster telemetry JSONL log",
+    )
     return parser.parse_args()
 
 
@@ -886,8 +1006,21 @@ def main() -> None:
         print("=" * 92 + "\n")
         return
 
+    telemetry_file = args.telemetry_file
+    if telemetry_file is None and args.record_telemetry:
+        from pathlib import Path
+        import time
+        repo_root = Path(__file__).resolve().parent.parent
+        results_dir = repo_root / "test" / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        telemetry_file = str(results_dir / f"telemetry_{int(time.time())}.jsonl")
+
     max_iters = None if args.loop else 1
-    controller.run_loop(workload=workload, max_iterations=max_iters)
+    controller.run_loop(
+        workload=workload,
+        max_iterations=max_iters,
+        telemetry_file=telemetry_file,
+    )
 
 
 if __name__ == "__main__":
