@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import logging
+import os
 import time
 
 from config.settings import (
@@ -406,8 +407,16 @@ def build_default_controller(
         settings=cfg.prometheus,
         mock_nodes=mock_nodes,
     )
-    slo_collector = SLOCollector(settings=cfg.prometheus)
-    mobility_collector = MobilityCollector(settings=cfg.prometheus)
+    slo_collector = (
+        SLOCollector(mock_snapshot=SLOMetricsSnapshot())
+        if mock_nodes is not None
+        else SLOCollector(settings=cfg.prometheus)
+    )
+    mobility_collector = (
+        MobilityCollector(mock_snapshot=MobilityMetricsSnapshot())
+        if mock_nodes is not None
+        else MobilityCollector(settings=cfg.prometheus)
+    )
 
     capacity_filter = CapacityFilter(thresholds=cfg.thresholds)
     latency_filter = LatencyFilter(enabled=False)
@@ -798,12 +807,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-replicas",
         type=int,
-        default=2,
-        help="Maximum edge replicas allowed across GPU nodes (default: 2)",
+        default=3,
+        help="Maximum edge replicas allowed across GPU nodes (default: 3)",
     )
     parser.add_argument(
         "--prom-url",
-        default="http://10.34.100.93:30990",
+        default=os.getenv("PROM_URL", "http://10.34.211.194:30990"),
         help="Prometheus HTTP endpoint URL",
     )
     parser.add_argument(
@@ -842,8 +851,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--req-gpu",
         type=float,
-        default=1000.0,
-        help="Requested GPU CUDA cores R_gpu(p)",
+        default=0.0,
+        help="Requested GPU CUDA cores R_gpu(p) (default: 0.0)",
     )
     parser.add_argument(
         "--req-vram",

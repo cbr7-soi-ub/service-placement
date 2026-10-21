@@ -19,8 +19,8 @@ spec:
         site: core
       containers:
       - name: coordinator
-        image: lmcache-coordinator:v0.1
-        imagePullPolicy: Never
+        image: 10.34.211.194:30500/lmcache-coordinator:v0.1
+        imagePullPolicy: IfNotPresent
         command: ["python3", "-m", "lmcache.v1.mp_coordinator"]
         args:
           - "--host"

@@ -218,6 +218,34 @@ class TestPolicies(unittest.TestCase):
         )
         self.assertEqual(dec.target_nodes[0], "gnb-2")
 
+    def test_adaptive_guarded_retains_running_placement_during_none_scaling(self) -> None:
+        """When scale_direction is NONE, active traffic on another node must NOT cause flapping/migration."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=3000.0,
+            startup_lag_sec=60.0,
+            max_replicas=2,
+        )
+        # Traffic is 100% on gnb-2, but workload is currently hosted on gnb-3 within SLO
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-2": 5.0, "gnb-3": 0.0},
+            traffic_shares={"gnb-2": 1.0, "gnb-3": 0.0},
+            total_lambda=5.0,
+        )
+        slo = SLOMetricsSnapshot(p90_latency_ms=100.0, active_inflight_requests=1)
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=["gnb-3"],
+        )
+        # Should stay on gnb-3 because scale_direction is NONE (no flapping)
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertEqual(dec.target_nodes, ["gnb-3"])
+
     def test_adaptive_guarded_scale_down_deschedules_worst_node(self) -> None:
         """When scaling down from 2 to 1, the lower-scoring node is marked for descheduling."""
         policy = AdaptiveGuardedPolicy(

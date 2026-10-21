@@ -42,7 +42,7 @@ spec:
           sizeLimit: 4Gi
       - name: model-cache
         hostPath:
-          path: /root/.cache/huggingface
+          path: /home/member/.cache/huggingface
           type: DirectoryOrCreate
 
       containers:
@@ -50,7 +50,7 @@ spec:
       # Container 1: LMCache Peer Server
       # ==========================================
       - name: lmcache-peer
-        image: vllm-lmcache:v0.1
+        image: 10.34.211.194:30500/vllm-lmcache:v0.1
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
@@ -97,6 +97,12 @@ spec:
           name: http
         - containerPort: 8500
           name: p2p-mooncake
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 3
         volumeMounts:
         - name: dshm
           mountPath: /dev/shm
@@ -112,7 +118,7 @@ spec:
       # Container 2: vLLM Engine
       # ==========================================
       - name: vllm-serve
-        image: vllm-lmcache:v0.1
+        image: 10.34.211.194:30500/vllm-lmcache:v0.1
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
@@ -161,9 +167,9 @@ spec:
           name: vllm-api
         readinessProbe:
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
-          initialDelaySeconds: 10
+          initialDelaySeconds: 15
           periodSeconds: 3
         volumeMounts:
         - name: dshm

@@ -126,39 +126,54 @@ class LinkHealthMonitor:
     """Monitors 5G UE link / UERANSIM connectivity.
 
     If UERANSIM drops, disconnects, or hangs, automatically pauses traffic,
-    waits until the link recovers, and then resumes traffic generation smoothly.
+    freezes the stage timer, waits indefinitely until the link recovers,
+    and then resumes traffic generation smoothly.
     """
 
     def __init__(self, check_url: str):
         self.check_url = check_url
         self.is_healthy = asyncio.Event()
         self.is_healthy.set()
+        self._recovery_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
-        self._recovering = False
 
     async def report_failure(self, session: aiohttp.ClientSession, error_str: str) -> None:
         """Handle connection errors. If network/interface dropped, pause workers and wait."""
         network_keywords = [
             "cannot assign", "unreachable", "connection refused",
-            "reset by peer", "connector", "errno 99", "timed out", "timeout"
+            "reset by peer", "connector", "errno 99", "timed out", "timeout",
+            "serverdisconnectederror", "oserror", "clientoserror", "network is unreachable",
         ]
         if not any(k in error_str.lower() for k in network_keywords):
             return
 
         async with self._lock:
-            if self._recovering:
+            if not self.is_healthy.is_set():
                 return
-            self._recovering = True
             self.is_healthy.clear()
+            logger.warning(
+                "[UERANSIM Link Lost] 5G interface / UERANSIM connection issue: %s. Pausing traffic and freezing stage timer...",
+                error_str[:90],
+            )
+            if self._recovery_task is None or self._recovery_task.done():
+                self._recovery_task = asyncio.create_task(self._recovery_loop(session))
 
-        logger.warning(
-            "[UERANSIM Link Lost] 5G interface / UERANSIM connection issue: %s. Pausing traffic...",
-            error_str[:90],
-        )
-
+    async def _recovery_loop(self, session: aiohttp.ClientSession) -> None:
+        """Indefinitely probe target endpoint until link is restored."""
         health_url = self.check_url.rsplit("/v1/", 1)[0] + "/health"
+        pause_start = time.time()
+        last_log = pause_start
+
         while True:
             await asyncio.sleep(2.0)
+            now = time.time()
+            if now - last_log >= 10.0:
+                logger.info(
+                    "  [Link Recovery Probe] Waiting for UERANSIM link restoration... (down for %.1fs)",
+                    now - pause_start,
+                )
+                last_log = now
+
             try:
                 probe_timeout = aiohttp.ClientTimeout(total=4.0, connect=2.0)
                 async with session.get(health_url, timeout=probe_timeout) as resp:
@@ -176,10 +191,30 @@ class LinkHealthMonitor:
                 except Exception:
                     pass
 
-        logger.info("[UERANSIM Link Restored] 5G connection re-established! Resuming load test...")
+        down_time = time.time() - pause_start
+        logger.info(
+            "[UERANSIM Link Restored] 5G connection re-established after %.1fs downtime! Resuming load test...",
+            down_time,
+        )
+        self.is_healthy.set()
+
+    async def wait_healthy(
+        self, session: aiohttp.ClientSession, stop_event: asyncio.Event | None = None
+    ) -> None:
+        """Wait indefinitely until the link is verified healthy."""
+        if self.is_healthy.is_set():
+            return
         async with self._lock:
-            self._recovering = False
-            self.is_healthy.set()
+            if self._recovery_task is None or self._recovery_task.done():
+                self._recovery_task = asyncio.create_task(self._recovery_loop(session))
+
+        while not self.is_healthy.is_set():
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(self.is_healthy.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
 
 
 async def send_streaming_request(
@@ -385,6 +420,8 @@ async def run_closed_loop_worker(
     """Continuous worker issuing requests as soon as the prior one completes."""
     while not stop_event.is_set():
         await link_monitor.is_healthy.wait()
+        if stop_event.is_set():
+            break
         req_counter[0] += 1
         current_req_id = req_counter[0]
         rec = await send_streaming_request(
@@ -410,7 +447,7 @@ async def run_poisson_stage(
     payload: dict[str, Any],
     lambda_rate: float,
     duration_s: float,
-    tail_start_wall: float,
+    tail_ratio: float,
     slo_threshold_ms: float,
     stop_event: asyncio.Event,
     link_monitor: LinkHealthMonitor,
@@ -420,10 +457,42 @@ async def run_poisson_stage(
     active_tasks: set[asyncio.Task] = set()
     req_id = 0
     stage_start_wall = time.time()
-    deadline = stage_start_wall + duration_s
+    active_elapsed = 0.0
+    last_tick = time.time()
+    steady_tail_reached = False
+    tail_cutoff_wall: float | None = None
 
-    while not stop_event.is_set() and time.time() < deadline:
-        await link_monitor.is_healthy.wait()
+    while not stop_event.is_set() and active_elapsed < duration_s:
+        # Check link health & freeze if disconnected
+        if not link_monitor.is_healthy.is_set():
+            logger.warning(
+                "[Timer Frozen] Poisson stage frozen at active progress %.1f/%ds waiting for UERANSIM recovery...",
+                active_elapsed,
+                duration_s,
+            )
+            await link_monitor.wait_healthy(session=session, stop_event=stop_event)
+            if stop_event.is_set():
+                break
+            last_tick = time.time()
+            logger.info(
+                "[Timer Resumed] Resuming Poisson arrivals at active progress %.1f/%ds...",
+                active_elapsed,
+                duration_s,
+            )
+
+        now = time.time()
+        active_elapsed += max(0.0, now - last_tick)
+        last_tick = now
+
+        if not steady_tail_reached and active_elapsed >= (duration_s * (1.0 - tail_ratio)):
+            steady_tail_reached = True
+            tail_cutoff_wall = time.time()
+            logger.info(
+                "  --> [Steady-State Tail] Reached last %d%% of stage (at %.1fs). Isolating steady performance...",
+                int(tail_ratio * 100),
+                active_elapsed,
+            )
+
         req_id += 1
         task = asyncio.create_task(
             send_streaming_request(
@@ -435,7 +504,7 @@ async def run_poisson_stage(
                 mode="poisson",
                 stage_start_wall=stage_start_wall,
                 stage_duration=duration_s,
-                tail_start_wall=tail_start_wall,
+                tail_start_wall=tail_cutoff_wall or (time.time() + 999999),
                 slo_threshold_ms=slo_threshold_ms,
             )
         )
@@ -469,6 +538,14 @@ async def run_poisson_stage(
                 results.append(rec)
                 if rec.http_status == 0 and not stop_event.is_set():
                     await link_monitor.report_failure(session, rec.error_msg)
+
+    # Post-process steady-state flag based on active cutoff
+    if tail_cutoff_wall is not None:
+        for idx, r in enumerate(results):
+            if r.end_time >= tail_cutoff_wall and not r.is_warmup:
+                results[idx] = r._replace(is_steady_state=True)
+            else:
+                results[idx] = r._replace(is_steady_state=False)
 
     return results
 
@@ -529,6 +606,13 @@ async def main_async(args: argparse.Namespace) -> None:
         loop.add_signal_handler(sig, handle_sig)
 
     output_dir = Path(args.output_dir)
+    if not output_dir.is_absolute():
+        repo_root = Path(__file__).resolve().parent.parent
+        if str(output_dir).startswith("5g-placement-controller"):
+            rel_sub = str(output_dir)[len("5g-placement-controller"):].lstrip("/\\")
+            output_dir = (repo_root / rel_sub).resolve()
+        else:
+            output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     jsonl_log_path = output_dir / f"requests_{int(time.time())}.jsonl"
     summary_path = output_dir / f"summary_{int(time.time())}.json"
@@ -567,6 +651,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
     async with aiohttp.ClientSession(connector=connector) as session:
         # 1. Warm-up Phase
+        await link_monitor.wait_healthy(session=session, stop_event=stop_event)
         await run_warmup_phase(
             session=session,
             url=args.url,
@@ -577,6 +662,11 @@ async def main_async(args: argparse.Namespace) -> None:
 
         with open(jsonl_log_path, "a", encoding="utf-8") as jsonl_f:
             for stage_idx, stage_val in enumerate(stages, start=1):
+                if stop_event.is_set():
+                    break
+
+                # Ensure link is confirmed healthy before starting next stage
+                await link_monitor.wait_healthy(session=session, stop_event=stop_event)
                 if stop_event.is_set():
                     break
 
@@ -597,7 +687,10 @@ async def main_async(args: argparse.Namespace) -> None:
 
                 stage_records: list[RequestRecord] = []
                 stage_start_wall = time.time()
-                tail_start_wall = stage_start_wall + (args.duration * (1.0 - args.tail_ratio))
+                active_elapsed = 0.0
+                last_tick = time.time()
+                steady_tail_reached = False
+                tail_cutoff_wall: float | None = None
 
                 if args.mode == "closed_loop":
                     concurrency = int(stage_val)
@@ -617,7 +710,7 @@ async def main_async(args: argparse.Namespace) -> None:
                                 req_counter=req_counter,
                                 stage_start_wall=stage_start_wall,
                                 stage_duration=args.duration,
-                                tail_start_wall=tail_start_wall,
+                                tail_start_wall=stage_start_wall + 999999,
                                 slo_threshold_ms=args.slo_threshold_ms,
                                 link_monitor=link_monitor,
                             )
@@ -625,21 +718,52 @@ async def main_async(args: argparse.Namespace) -> None:
                         for w_id in range(concurrency)
                     ]
 
-                    # Periodic live reporting loop during stage
-                    elapsed = 0.0
-                    while elapsed < args.duration and not stop_event.is_set():
-                        await asyncio.sleep(min(10.0, args.duration - elapsed))
-                        elapsed = time.time() - stage_start_wall
+                    # Active countdown loop with automatic freezing on link drop
+                    while active_elapsed < args.duration and not stop_event.is_set():
+                        # If link is lost, freeze timer and wait indefinitely
+                        if not link_monitor.is_healthy.is_set():
+                            logger.warning(
+                                "[Timer Frozen] UERANSIM link lost at active progress %.1f/%ds. Freezing stage countdown...",
+                                active_elapsed,
+                                args.duration,
+                            )
+                            await link_monitor.wait_healthy(session=session, stop_event=stop_event)
+                            if stop_event.is_set():
+                                break
+                            last_tick = time.time()
+                            logger.info(
+                                "[Timer Resumed] UERANSIM link restored. Resuming stage countdown at %.1f/%ds...",
+                                active_elapsed,
+                                args.duration,
+                            )
+
+                        step = min(5.0, args.duration - active_elapsed)
+                        await asyncio.sleep(step)
+
+                        now = time.time()
+                        if link_monitor.is_healthy.is_set():
+                            active_elapsed += max(0.0, now - last_tick)
+                        last_tick = now
+
+                        if not steady_tail_reached and active_elapsed >= (args.duration * (1.0 - args.tail_ratio)):
+                            steady_tail_reached = True
+                            tail_cutoff_wall = time.time()
+                            logger.info(
+                                "  --> [Steady-State Tail] Reached last %d%% of stage (at %.1fs). Isolating steady performance...",
+                                int(args.tail_ratio * 100),
+                                active_elapsed,
+                            )
+
                         recent_recs = [
                             r for r in stage_records if r.end_time >= time.time() - 10.0
                         ]
-                        if recent_recs:
+                        if recent_recs and link_monitor.is_healthy.is_set():
                             recent_rtts = [r.rtt_ms for r in recent_recs if r.http_status == 200]
                             p90 = np.percentile(recent_rtts, 90) if recent_rtts else 0.0
                             logger.info(
                                 "  [Stage %s @ %3ds] In-Flight Window: Completed=%d | Rate=%.1f req/s | Recent P90=%.1fms",
                                 stage_label,
-                                int(elapsed),
+                                int(active_elapsed),
                                 len(recent_recs),
                                 len(recent_recs) / 10.0,
                                 p90,
@@ -653,6 +777,14 @@ async def main_async(args: argparse.Namespace) -> None:
                             w.cancel()
                         await asyncio.gather(*workers, return_exceptions=True)
 
+                    # Post-process steady-state flag based on active cutoff
+                    if tail_cutoff_wall is not None:
+                        for idx, r in enumerate(stage_records):
+                            if r.end_time >= tail_cutoff_wall and not r.is_warmup:
+                                stage_records[idx] = r._replace(is_steady_state=True)
+                            else:
+                                stage_records[idx] = r._replace(is_steady_state=False)
+
                 else:
                     # Open-loop Poisson
                     stage_records = await run_poisson_stage(
@@ -661,7 +793,7 @@ async def main_async(args: argparse.Namespace) -> None:
                         payload=payload,
                         lambda_rate=stage_val,
                         duration_s=args.duration,
-                        tail_start_wall=tail_start_wall,
+                        tail_ratio=args.tail_ratio,
                         slo_threshold_ms=args.slo_threshold_ms,
                         stop_event=stop_event,
                         link_monitor=link_monitor,
@@ -825,10 +957,11 @@ def parse_arguments() -> argparse.Namespace:
         default=0.7,
         help="Sampling temperature",
     )
+    default_results_dir = str(Path(__file__).resolve().parent / "results")
     parser.add_argument(
         "--output-dir",
-        default="5g-placement-controller/test/results",
-        help="Directory to store JSONL requests log and final JSON summary",
+        default=default_results_dir,
+        help=f"Directory to store JSONL requests log and final JSON summary (default: {default_results_dir})",
     )
     parser.add_argument(
         "--force-close",

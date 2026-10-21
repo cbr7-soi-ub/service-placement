@@ -289,15 +289,29 @@ class AdaptiveGuardedPolicy(BasePolicy):
         # Sort descending by score
         node_scores.sort(key=lambda item: item[1], reverse=True)
 
-        # Placement Locking: If pods are pending or within startup stabilization,
-        # freeze current placement to avoid terminating pods mid-startup.
-        if curr_set and (pending_replicas > 0 or (now - self._last_scale_action_time) < self._startup_lag_sec):
-            chosen_nodes = [node_name for node_name in (current_nodes or []) if any(n.name == node_name for n in gpu_nodes)]
-            for item in node_scores:
-                if len(chosen_nodes) >= target_replicas:
-                    break
-                if item[0].name not in chosen_nodes:
-                    chosen_nodes.append(item[0].name)
+        # Placement Retention & Anti-Flapping:
+        # 1. If scaling UP: Retain current healthy nodes, add highest-scoring new nodes up to target_replicas.
+        # 2. If scaling DOWN: Retain highest-scoring subset of current nodes, mark worst for descheduling.
+        # 3. If NONE: Retain current healthy nodes to prevent disruptive pod destruction during steady-state.
+        # 4. If cold start (no current nodes): Choose top-scoring nodes.
+        if curr_set:
+            valid_curr = [node_name for node_name in (current_nodes or []) if any(n.name == node_name for n in gpu_nodes)]
+            if scale_direction == "NONE" and len(valid_curr) == target_replicas:
+                chosen_nodes = valid_curr
+            elif scale_direction == "DOWN":
+                valid_curr_sorted = sorted(
+                    valid_curr,
+                    key=lambda name: next((s for n, s, _, _ in node_scores if n.name == name), 0.0),
+                    reverse=True,
+                )
+                chosen_nodes = valid_curr_sorted[:target_replicas]
+            else:  # UP or pending/stabilizing
+                chosen_nodes = list(valid_curr)
+                for item in node_scores:
+                    if len(chosen_nodes) >= target_replicas:
+                        break
+                    if item[0].name not in chosen_nodes:
+                        chosen_nodes.append(item[0].name)
         else:
             chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
 

@@ -57,7 +57,7 @@ class KubernetesPlacementClient:
 
         if self._apps_v1 is not None and self._core_v1 is not None:
             self._connected = True
-        elif not self._settings.dry_run:
+        else:
             self._init_k8s_clients()
 
     def _init_k8s_clients(self) -> None:
@@ -82,7 +82,7 @@ class KubernetesPlacementClient:
         self, deployment_name: str, namespace: str | None = None
     ) -> str | None:
         """Inspect K3s to determine which node currently hosts the Deployment, or None on cold start."""
-        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+        if not self._connected or self._apps_v1 is None:
             return None
 
         ns = namespace or self._settings.default_namespace
@@ -96,7 +96,10 @@ class KubernetesPlacementClient:
             node_selector = (
                 getattr(dep.spec.template.spec, "node_selector", None) or {}
             )
-            return node_selector.get(self._settings.node_selector_key)
+            if isinstance(node_selector, dict):
+                val = node_selector.get(self._settings.node_selector_key)
+                return str(val) if val is not None else None
+            return None
         except ApiException as exc:
             if exc.status == 404:
                 return None
@@ -109,7 +112,7 @@ class KubernetesPlacementClient:
         self, deployment_name: str, namespace: str | None = None
     ) -> tuple[int, int, int]:
         """Query Kubernetes for Deployment replica counts: (ready, pending, desired)."""
-        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+        if not self._connected or self._apps_v1 is None:
             return (1, 0, 1)
 
         ns = namespace or self._settings.default_namespace
@@ -133,7 +136,7 @@ class KubernetesPlacementClient:
         self, deployment_name: str, namespace: str | None = None
     ) -> list[str]:
         """Query Kubernetes for node names currently hosting active pods of this Deployment."""
-        if self._settings.dry_run or not self._connected or self._core_v1 is None:
+        if not self._connected or self._core_v1 is None:
             return []
 
         ns = namespace or self._settings.default_namespace
@@ -243,10 +246,9 @@ class KubernetesPlacementClient:
         }
         if target_node:
             affinity["nodeAffinity"] = {
-                "preferredDuringSchedulingIgnoredDuringExecution": [
-                    {
-                        "weight": 100,
-                        "preference": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {
                             "matchExpressions": [
                                 {
                                     "key": self._settings.node_selector_key,
@@ -254,9 +256,9 @@ class KubernetesPlacementClient:
                                     "values": [target_node],
                                 }
                             ]
-                        },
-                    }
-                ]
+                        }
+                    ]
+                }
             }
         pod_spec["affinity"] = affinity
 
@@ -688,12 +690,11 @@ class KubernetesPlacementClient:
         except ApiException as exc:
             if exc.status == 404:
                 first_node = target_nodes[0] if target_nodes else "gnb-2"
-                selector = {self._settings.node_selector_key: first_node}
                 return self._create_deployment_from_manifest(
                     deployment_name=dep_name,
                     namespace=ns,
                     target_node=first_node,
-                    node_selector=selector,
+                    node_selector={"hardware-type": "gpu"},
                 )
             msg = f"Error reading Deployment '{ns}/{dep_name}': status={exc.status}, reason={exc.reason}"
             logger.error(msg)
@@ -708,13 +709,15 @@ class KubernetesPlacementClient:
             )
 
         curr_replicas = getattr(current_dep.spec, "replicas", 0) or 0
+        raw_selector = getattr(getattr(getattr(current_dep, "spec", None), "template", None), "spec", None)
+        raw_node_selector = getattr(raw_selector, "node_selector", None) if raw_selector else None
+        current_selector = raw_node_selector if isinstance(raw_node_selector, dict) else {}
+        has_hostname_pin = bool(current_selector.get(self._settings.node_selector_key))
+
         if curr_replicas == target_replicas and scale_direction == "NONE":
             # If target node has changed (e.g. single-replica migration to a better node), patch nodeSelector
             if target_replicas == 1 and target_nodes:
                 new_target = target_nodes[0]
-                current_selector = (
-                    getattr(current_dep.spec.template.spec, "node_selector", None) or {}
-                )
                 curr_target = current_selector.get(self._settings.node_selector_key)
                 if curr_target != new_target:
                     logger.info(
@@ -738,20 +741,22 @@ class KubernetesPlacementClient:
                     deschedule_nodes=deschedule_nodes,
                 )
 
-            msg = (
-                f"Deployment '{ns}/{dep_name}' already at target replicas={target_replicas}. "
-                f"No scaling mutation needed."
-            )
-            logger.debug(msg)
-            return ActuationResult(
-                success=True,
-                workload_name=dep_name,
-                namespace=ns,
-                target_node=",".join(target_nodes),
-                mechanism="policy-actuation-noop",
-                dry_run=False,
-                message=msg,
-            )
+            # If target_replicas > 1 but template still has single-host pin, proceed to patch template
+            if not (target_replicas > 1 and has_hostname_pin):
+                msg = (
+                    f"Deployment '{ns}/{dep_name}' already at target replicas={target_replicas}. "
+                    f"No scaling mutation needed."
+                )
+                logger.debug(msg)
+                return ActuationResult(
+                    success=True,
+                    workload_name=dep_name,
+                    namespace=ns,
+                    target_node=",".join(target_nodes),
+                    mechanism="policy-actuation-noop",
+                    dry_run=False,
+                    message=msg,
+                )
 
         # Descheduler: When scaling down, identify and destroy the pod on the worst node
         desched_result = None
@@ -764,12 +769,25 @@ class KubernetesPlacementClient:
                 deschedule_nodes=deschedule_nodes,
             )
 
-        # Scale only spec.replicas: template remains untouched, preventing rolling updates
+        # Scale spec.replicas
         patch_body: dict[str, Any] = {
             "spec": {
                 "replicas": target_replicas,
             }
         }
+
+        # ONLY mutate spec.template if an obsolete single-host hostname pin is still present
+        # in nodeSelector (to explicitly purge it via null/None).
+        # We MUST NOT modify spec.template during normal scaling because changing spec.template
+        # triggers a Kubernetes Deployment RollingUpdate, which terminates existing healthy pods mid-traffic!
+        if has_hostname_pin:
+            template_spec: dict[str, Any] = {
+                "nodeSelector": {
+                    "hardware-type": "gpu",
+                    self._settings.node_selector_key: None,
+                }
+            }
+            patch_body["spec"]["template"] = {"spec": template_spec}
 
         try:
             self._apps_v1.patch_namespaced_deployment(

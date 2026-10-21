@@ -19,5 +19,13 @@ ulimit -n 65535 2>/dev/null || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_SCRIPT="${SCRIPT_DIR}/sustained_load_test.py"
 
-python3 "${PYTHON_SCRIPT}" "$@"
+if [[ -f "${SCRIPT_DIR}/../.venv/bin/python3" ]]; then
+  PYTHON_BIN="${SCRIPT_DIR}/../.venv/bin/python3"
+elif command -v python3 &>/dev/null; then
+  PYTHON_BIN="python3"
+else
+  PYTHON_BIN="python"
+fi
+
+"${PYTHON_BIN}" "${PYTHON_SCRIPT}" "$@"
 
