@@ -4,6 +4,7 @@ from engine.policies.base import BasePolicy, PolicyDecision
 from engine.policies.static import StaticPolicy
 from engine.policies.ratio_reactive import PureRatioPolicy
 from engine.policies.adaptive_guarded import AdaptiveGuardedPolicy
+from engine.policies.gpu_hpa import GPUHpaPolicy
 
 __all__ = [
     "BasePolicy",
@@ -11,5 +12,6 @@ __all__ = [
     "StaticPolicy",
     "PureRatioPolicy",
     "AdaptiveGuardedPolicy",
+    "GPUHpaPolicy",
 ]
 

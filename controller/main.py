@@ -22,6 +22,7 @@ from engine.pipeline import DecisionPipeline, TargetSelector
 from engine.policies import (
     AdaptiveGuardedPolicy,
     BasePolicy,
+    GPUHpaPolicy,
     PolicyDecision,
     PureRatioPolicy,
     StaticPolicy,
@@ -382,8 +383,16 @@ def print_policy_decision_summary(
     p90 = m.get("p90_ms", 0.0)
     slo = m.get("slo_target_ms", 3000.0)
     ratio = decision.latency_ratio
-    slo_badge = "[OK]" if ratio <= 1.0 else "[SLO VIOLATION]"
-    slo_str = f"SLO Target : {p90:.1f}/{slo:.0f}ms [{ratio:.2f}x] {slo_badge}"
+
+    if decision.policy_name == "gpu-hpa":
+        avg_gpu = m.get("avg_gpu_util_pct", 0.0)
+        tgt_gpu = m.get("target_gpu_util_pct", 80.0)
+        tol = m.get("tolerance", 0.10)
+        gpu_badge = "[OK]" if ratio <= (1.0 + tol) else "[HPA TRIGGER]"
+        metric_str = f"GPU Target : {avg_gpu:.1f}/{tgt_gpu:.0f}% [{ratio:.2f}x] {gpu_badge}"
+    else:
+        slo_badge = "[OK]" if ratio <= 1.0 else "[SLO VIOLATION]"
+        metric_str = f"SLO Target : {p90:.1f}/{slo:.0f}ms [{ratio:.2f}x] {slo_badge}"
 
     inflight = m.get("inflight_total", 0)
     lam = m.get("total_lambda", 0.0)
@@ -396,7 +405,7 @@ def print_policy_decision_summary(
     pend_suffix = f" ({decision.pending_replicas} Pend)" if decision.pending_replicas > 0 else ""
     rep_str = f"Replica State  : {decision.current_replicas} Ready{pend_suffix} -> {decision.target_replicas} [{decision.scale_direction}]"
 
-    print(_format_row([slo_str, traffic_str], w_stat))
+    print(_format_row([metric_str, traffic_str], w_stat))
     print(_format_row([model_str, rep_str], w_stat))
     print(div_b)
 
@@ -406,7 +415,15 @@ def print_policy_decision_summary(
     w_mob = m.get("mobility_weight", 0.30)
     req = m.get("workload_requests", {})
 
-    print(_box_line("CLUSTER HARDWARE TELEMETRY & BASELINE HEADROOM (Anti Flip-Flop Active)"))
+    if decision.policy_name == "gpu-hpa":
+        print(_box_line("CLUSTER HARDWARE TELEMETRY & GPU UTILIZATION (HPA Target: 80%)"))
+    elif decision.policy_name == "pure-ratio-reactive":
+        print(_box_line("CLUSTER HARDWARE TELEMETRY & VRAM ALLOCATION (Pure Ratio)"))
+    elif decision.policy_name.startswith("static"):
+        print(_box_line("CLUSTER HARDWARE TELEMETRY & STATIC REPLICA ALLOCATION"))
+    else:
+        print(_box_line("CLUSTER HARDWARE TELEMETRY & BASELINE HEADROOM (Anti Flip-Flop Active)"))
+
     if req:
         demand_str = (
             f"Workload Demand R(p): CPU={req.get('cpu', 0.0):.1f}c | RAM={req.get('ram', 0.0):.1f}GB | "
@@ -473,34 +490,95 @@ def print_policy_decision_summary(
 
         print(div_b)
 
-        # 3. Candidate Fitness Scoring Breakdown Table
-        print(_box_line(f"CANDIDATE FITNESS SCORING BREAKDOWN (W_res={w_res:.2f}, W_mob={w_mob:.2f}, Sticky_affinity=+0.15)"))
-        w_t2 = [14, 7, 14, 14, 13, 13, 13]
-        print(_format_divider(w_t2, left="├", mid="┬", right="┤"))
-        print(_format_row(["Node", "Role", "Resource (R)", "Mobility (M)", "Sticky Aff.", "Final Score", "Outcome"], w_t2))
-        print(_format_divider(w_t2))
+        # 3. Candidate Breakdown Table
+        if decision.policy_name == "gpu-hpa":
+            tgt_gpu = m.get("target_gpu_util_pct", 80.0)
+            print(_box_line(f"CANDIDATE GPU ALLOCATION & UTILIZATION (Target={tgt_gpu:.0f}%, Default K8s Scheduler)"))
+            w_t2 = [14, 7, 14, 14, 13, 13, 13]
+            print(_format_divider(w_t2, left="├", mid="┬", right="┤"))
+            print(_format_row(["Node", "Role", "GPU Util (%)", "VRAM Used", "VRAM Avail", "GPU Ready", "Outcome"], w_t2))
+            print(_format_divider(w_t2))
 
-        for name, d in sorted_nodes:
-            is_winner = name in decision.target_nodes
-            is_evicted = name in decision.deschedule_nodes
-            is_host = d.get("is_current_host", False)
+            for name, d in sorted_nodes:
+                is_winner = name in decision.target_nodes
+                is_host = d.get("is_current_host", False)
+                role = "HOST" if is_host else "PEER"
+                outcome = "★ WINNER" if is_winner else "CANDIDATE"
 
-            role = "HOST" if is_host else "PEER"
-            outcome = "★ WINNER" if is_winner else ("EVICTED" if is_evicted else "CANDIDATE")
+                cap = d.get("capacity", {})
+                u_tel = d.get("telemetry_used", {})
+                g_util = d.get("gpu_util_pct", 0.0)
+                v_used = u_tel.get("vram", 0.0)
+                v_tot = cap.get("vram", 0.0)
+                v_avail = max(0.0, v_tot - v_used)
+                has_gpu = "YES" if cap.get("gpu", 0) > 0 else "NO GPU"
 
-            r_val = d.get("resource_score", 0.0)
-            m_val = d.get("mobility_score", 0.0)
-            aff = d.get("affinity_bonus", 0.0)
-            tot = d.get("total_score", 0.0)
+                g_str = f"{g_util:.1f}%"
+                vu_str = f"{v_used:.1f}GB"
+                va_str = f"{v_avail:.1f}GB"
 
-            r_str = f"{r_val:.2f} ({w_res * r_val:.3f})"
-            m_str = f"{m_val:.2f} ({w_mob * m_val:.3f})"
-            aff_str = f"+{aff:.3f}" if aff > 0 else "+0.000"
-            score_str = f"{tot:.3f}"
+                print(_format_row([name, role, g_str, vu_str, va_str, has_gpu, outcome], w_t2))
 
-            print(_format_row([name, role, r_str, m_str, aff_str, score_str, outcome], w_t2))
+            print(div_b)
 
-        print(div_b)
+        elif decision.policy_name == "pure-ratio-reactive" or decision.policy_name.startswith("static"):
+            print(_box_line("CANDIDATE VRAM ALLOCATION RANKING (Ranked by Available VRAM)"))
+            w_t2 = [14, 7, 14, 14, 13, 13, 13]
+            print(_format_divider(w_t2, left="├", mid="┬", right="┤"))
+            print(_format_row(["Node", "Role", "VRAM Avail", "VRAM Used", "GPU Util", "VRAM Total", "Outcome"], w_t2))
+            print(_format_divider(w_t2))
+
+            for name, d in sorted_nodes:
+                is_winner = name in decision.target_nodes
+                is_host = d.get("is_current_host", False)
+                role = "HOST" if is_host else "PEER"
+                outcome = "★ WINNER" if is_winner else "CANDIDATE"
+
+                cap = d.get("capacity", {})
+                u_tel = d.get("telemetry_used", {})
+                v_used = u_tel.get("vram", 0.0)
+                v_tot = cap.get("vram", 0.0)
+                v_avail = max(0.0, v_tot - v_used)
+                g_util = (u_tel.get("gpu", 0.0) / max(1.0, cap.get("gpu", 1.0))) * 100.0
+
+                va_str = f"{v_avail:.1f}GB"
+                vu_str = f"{v_used:.1f}GB"
+                gu_str = f"{g_util:.1f}%"
+                vt_str = f"{v_tot:.1f}GB"
+
+                print(_format_row([name, role, va_str, vu_str, gu_str, vt_str, outcome], w_t2))
+
+            print(div_b)
+
+        else:
+            # Adaptive guarded policy
+            print(_box_line(f"CANDIDATE FITNESS SCORING BREAKDOWN (W_res={w_res:.2f}, W_mob={w_mob:.2f}, Sticky_affinity=+0.15)"))
+            w_t2 = [14, 7, 14, 14, 13, 13, 13]
+            print(_format_divider(w_t2, left="├", mid="┬", right="┤"))
+            print(_format_row(["Node", "Role", "Resource (R)", "Mobility (M)", "Sticky Aff.", "Final Score", "Outcome"], w_t2))
+            print(_format_divider(w_t2))
+
+            for name, d in sorted_nodes:
+                is_winner = name in decision.target_nodes
+                is_evicted = name in decision.deschedule_nodes
+                is_host = d.get("is_current_host", False)
+
+                role = "HOST" if is_host else "PEER"
+                outcome = "★ WINNER" if is_winner else ("EVICTED" if is_evicted else "CANDIDATE")
+
+                r_val = d.get("resource_score", 0.0)
+                m_val = d.get("mobility_score", 0.0)
+                aff = d.get("affinity_bonus", 0.0)
+                tot = d.get("total_score", 0.0)
+
+                r_str = f"{r_val:.2f} ({w_res * r_val:.3f})"
+                m_str = f"{m_val:.2f} ({w_mob * m_val:.3f})"
+                aff_str = f"+{aff:.3f}" if aff > 0 else "+0.000"
+                score_str = f"{tot:.3f}"
+
+                print(_format_row([name, role, r_str, m_str, aff_str, score_str, outcome], w_t2))
+
+            print(div_b)
 
     # 4. Decision & Kubernetes Actuation
     print(_box_line("DECISION & KUBERNETES ACTUATION:"))
@@ -580,9 +658,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--policy",
-        choices=["adaptive", "pure_ratio", "static_1", "static_2", "pipeline_only"],
+        choices=["adaptive", "pure_ratio", "static_1", "static_2", "pipeline_only", "gpu_hpa"],
         default="adaptive",
         help="Scaling & placement policy strategy (default: 'adaptive' per Section 5)",
+    )
+    parser.add_argument(
+        "--gpu-target-util",
+        type=float,
+        default=80.0,
+        help="Target GPU compute utilization for GPU-HPA policy (default: 80.0%%)",
     )
     parser.add_argument(
         "--slo-ms",
@@ -778,6 +862,14 @@ def main() -> None:
         policy = StaticPolicy(target_replicas=1)
     elif args.policy == "static_2":
         policy = StaticPolicy(target_replicas=2)
+    elif args.policy == "gpu_hpa":
+        policy = GPUHpaPolicy(
+            target_gpu_util_pct=args.gpu_target_util,
+            tolerance=0.10,
+            slo_target_ms=args.slo_ms,
+            min_replicas=1,
+            max_replicas=args.max_replicas,
+        )
     elif args.policy == "pipeline_only":
         policy = None
 

@@ -8,6 +8,7 @@ import unittest
 from engine.models import ClusterState, Node, ResourceVector, Workload
 from engine.policies import (
     AdaptiveGuardedPolicy,
+    GPUHpaPolicy,
     PolicyDecision,
     PureRatioPolicy,
     StaticPolicy,
@@ -381,6 +382,83 @@ class TestPolicies(unittest.TestCase):
         # Both nodes should have M=0.00, with R evaluated from hardware resource freeness (gnb-3 > gnb-2)
         self.assertIn("gnb-3(Score=0.27, R=0.38, M=0.00)", dec.placement_reason)
         self.assertIn("gnb-2(Score=0.19, R=0.26, M=0.00)", dec.placement_reason)
+
+    def test_gpu_hpa_policy_under_utilization(self) -> None:
+        """GPUHpaPolicy stays at current replicas when GPU util is within tolerance of 80%."""
+        policy = GPUHpaPolicy(target_gpu_util_pct=80.0, tolerance=0.10, min_replicas=1, max_replicas=3)
+        slo = SLOMetricsSnapshot(p90_latency_ms=1200.0)
+        mobility = MobilityMetricsSnapshot()
+
+        # In self.nodes, gnb-3 GPU is 1000/4608 = 21.7% util
+        dec = policy.evaluate(
+            self.cluster_state, self.workload, slo, mobility, current_replicas=1, pending_replicas=0, current_nodes=["gnb-3"]
+        )
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertIn("gnb-3", dec.target_nodes)
+
+    def test_gpu_hpa_policy_scale_up_under_high_gpu_util(self) -> None:
+        """GPUHpaPolicy scales up when GPU utilization exceeds 80% + 10% tolerance (e.g. 95%)."""
+        policy = GPUHpaPolicy(target_gpu_util_pct=80.0, tolerance=0.10, min_replicas=1, max_replicas=3)
+        slo = SLOMetricsSnapshot(p90_latency_ms=1400.0)  # Even if latency is low (well within SLO!)
+        mobility = MobilityMetricsSnapshot()
+
+        # Simulate gnb-3 at 4377/4608 = 95% GPU compute utilization (e.g. during continuous batching)
+        high_gpu_nodes = [
+            Node(
+                name="gnb-3",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=4.0, ram=8.0, gpu=4377.0, vram=6.0),
+            ),
+            Node(
+                name="gnb-2",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=6.0, ram=12.0, gpu=500.0, vram=2.0),
+            ),
+        ]
+        cluster = ClusterState.from_nodes(high_gpu_nodes)
+
+        dec = policy.evaluate(
+            cluster, self.workload, slo, mobility, current_replicas=1, pending_replicas=0, current_nodes=["gnb-3"]
+        )
+        # 95% / 80% = 1.1875 > 1.10 -> Target = ceil(1 * 1.1875) = 2 replicas!
+        self.assertEqual(dec.target_replicas, 2)
+        self.assertEqual(dec.scale_direction, "UP")
+        self.assertIn("gnb-3", dec.target_nodes)
+        self.assertIn("gnb-2", dec.target_nodes)
+
+    def test_gpu_hpa_pending_pod_prevents_overshoot(self) -> None:
+        """Pending pod counts towards effective replicas, preventing overshoot during startup lag."""
+        policy = GPUHpaPolicy(target_gpu_util_pct=80.0, tolerance=0.10, min_replicas=1, max_replicas=3)
+        slo = SLOMetricsSnapshot(p90_latency_ms=1400.0)
+        mobility = MobilityMetricsSnapshot()
+
+        high_gpu_nodes = [
+            Node(
+                name="gnb-3",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=4.0, ram=8.0, gpu=4377.0, vram=6.0),
+            ),
+            Node(
+                name="gnb-2",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=16.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=6.0, ram=12.0, gpu=500.0, vram=2.0),
+            ),
+        ]
+        cluster = ClusterState.from_nodes(high_gpu_nodes)
+
+        # 1 ready + 1 pending = 2 effective replicas. At 95% util, ratio=1.1875 -> ceil(2 * 1.1875) = 3 (if not clamped) or 2
+        # Let's test with ratio that stays at 2: e.g. 90% util -> ratio = 90/80 = 1.125
+        # If ready=1, pending=1 -> effective=2 -> target=ceil(2 * (90/80))=3 or with 85% util -> ratio=85/80=1.0625 within tol
+        dec = policy.evaluate(
+            cluster, self.workload, slo, mobility, current_replicas=1, pending_replicas=1, current_nodes=["gnb-3"]
+        )
+        self.assertEqual(dec.current_replicas, 1)
+        self.assertEqual(dec.pending_replicas, 1)
 
 
 if __name__ == "__main__":

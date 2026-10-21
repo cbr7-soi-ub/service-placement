@@ -95,6 +95,30 @@ class PureRatioPolicy(BasePolicy):
         if deschedule_candidates:
             placement_reason += f" [DESCHEDULER] Marked worst node(s) {deschedule_candidates} for eviction."
 
+        # Build diagnostic breakdown for verbose terminal dashboard
+        node_breakdowns: dict[str, dict[str, Any]] = {}
+        for n in cluster_state.nodes:
+            is_curr = n.name in curr_set
+            h_c = max(0.0, (n.capacity.cpu - n.used.cpu) / max(1.0, n.capacity.cpu))
+            h_m = max(0.0, (n.capacity.ram - n.used.ram) / max(1.0, n.capacity.ram))
+            h_g = max(0.0, (n.capacity.gpu - n.used.gpu) / max(1.0, n.capacity.gpu))
+            h_v = max(0.0, (n.capacity.vram - n.used.vram) / max(1.0, n.capacity.vram))
+
+            node_breakdowns[n.name] = {
+                "capacity": n.capacity.to_dict(),
+                "telemetry_used": n.used.to_dict(),
+                "is_current_host": is_curr,
+                "dimension_headroom": {
+                    "cpu": round(h_c, 3),
+                    "ram": round(h_m, 3),
+                    "gpu": round(h_g, 3),
+                    "vram": round(h_v, 3),
+                },
+                "resource_score": round(n.available.vram / max(1.0, n.capacity.vram), 3) if n.capacity.vram > 0 else 0.0,
+                "mobility_score": 0.0,
+                "total_score": round(n.available.vram, 2),
+            }
+
         return PolicyDecision(
             policy_name=self.name,
             target_replicas=target_replicas,
@@ -112,6 +136,9 @@ class PureRatioPolicy(BasePolicy):
                 "p90_ms": p90,
                 "ratio": ratio,
                 "slo_target_ms": self._slo_target_ms,
+                "chosen_nodes": chosen_nodes,
+                "node_breakdowns": node_breakdowns,
+                "workload_requests": workload.requests.to_dict(),
             },
         )
 

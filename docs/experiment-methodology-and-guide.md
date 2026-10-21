@@ -71,40 +71,53 @@ To verify whether throughput in tokens/s is invariant across token lengths:
 
 ## 3. Placement & Scaling Controller (`controller/main.py`)
 
-The controller features a **switchable policy interface** allowing identical workloads to be evaluated against four distinct strategies.
+The controller features a **switchable policy interface** allowing identical workloads to be evaluated against five distinct strategies.
 
-### 3.1 Policy 1: Static-1 Baseline
+### 3.1 Policy 1: Default Kubernetes GPU-HPA Baseline (Standard K8s / PPTX Slides 17–22)
+Simulates standard Kubernetes Horizontal Pod Autoscaler driven by GPU compute utilization (`DCGM_FI_DEV_GPU_UTIL > 80%`) paired with native `kube-scheduler` (blind to UE mobility and core backhaul latency):
+$$\text{ratio} = \frac{\overline{\text{GPU\_util}}}{80\%},\quad K_{\text{target}} = \min\left(R_{\max}, \left\lceil (\text{Ready} + \text{Pending}) \times \text{ratio} \right\rceil\right)$$
+
+```bash
+PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
+  --policy gpu_hpa \
+  --gpu-target-util 80.0 \
+  --max-replicas 3 \
+  --prom-url http://10.34.211.194:30990 \
+  --loop --poll-interval 10.0
+```
+
+### 3.2 Policy 2: Static-1 Baseline
 Maintains a fixed single replica pinned to the best available edge node:
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy static_1 \
-  --prom-url http://10.34.100.93:30990 \
+  --prom-url http://10.34.211.194:30990 \
   --loop --poll-interval 10.0
 ```
 
-### 3.2 Policy 2: Static-2 Baseline
+### 3.3 Policy 3: Static-2 Baseline
 Maintains two replicas load-balanced across the edge nodes (`gnb-3` and `gnb-2`):
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy static_2 \
-  --prom-url http://10.34.100.93:30990 \
+  --prom-url http://10.34.211.194:30990 \
   --loop --poll-interval 10.0
 ```
 
-### 3.3 Policy 3: Pure Ratio-Reactive Scaling
-Scales replicas strictly based on latency violation ratio ($P_{90} / \text{SLO}$), tracking pending pods to prevent startup overshoot:
+### 3.4 Policy 4: Pure Ratio-Reactive Scaling (Proposal Formula 3.1)
+Scales replicas strictly based on latency violation ratio ($P_{90} / \text{SLO}$) without Little's Law queueing guards:
 $$\text{ratio} = \frac{P_{90}(\text{observed})}{\text{SLO}},\quad K_{\text{target}} = \lceil (\text{Ready} + \text{Pending}) \times \text{ratio} \rceil$$
 
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy pure_ratio \
   --slo-ms 3000.0 \
-  --max-replicas 2 \
-  --prom-url http://10.34.100.93:30990 \
+  --max-replicas 3 \
+  --prom-url http://10.34.211.194:30990 \
   --loop --poll-interval 10.0
 ```
 
-### 3.4 Policy 4: Adaptive Guarded Scaling & Placement (Recommended)
+### 3.5 Policy 5: Adaptive Guarded Scaling & Placement (Proposed Approach)
 Implements Sections 5.1–5.4:
 1. **Online Capacity Estimator ($\hat{\mu}$)**: Dynamically computes completed req/s and tokens/s per replica during saturated windows via EMA ($\beta = 0.80$). No manual profiling required.
 2. **Queueing Guard**: Suppresses scale-up if in-flight requests per ready replica $< 0.4 \times \hat{N}_{\text{sat}}$. High latency with low concurrency is treated as cold cache or network delay, preventing false scaling.
@@ -118,7 +131,7 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
   --startup-lag 60.0 \
   --cooldown-down 90.0 \
   --max-replicas 2 \
-  --prom-url http://10.34.100.93:30990 \
+  --prom-url http://10.34.211.194:30990 \
   --loop --poll-interval 10.0
 ```
 

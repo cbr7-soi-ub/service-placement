@@ -1,0 +1,183 @@
+"""Kubernetes standard GPU Utilization Horizontal Pod Autoscaler (GPU-Util HPA) baseline.
+
+Simulates standard Kubernetes Horizontal Pod Autoscaler (HPA) using GPU compute utilization
+(DCGM_FI_DEV_GPU_UTIL) collected via Prometheus / dcgm-exporter:
+- Desired replicas:
+    ratio = avg_gpu_util / target_gpu_util
+    target = ceil(effective_replicas * ratio)
+  where effective_replicas = ready + pending (standard HPA pending pod accounting).
+- Standard Kubernetes HPA tolerance band: 10% (0.10).
+- Placement: Simulates native kube-scheduler (allocates across all GPU-capable nodes
+  including core servers, without UE mobility awareness, Little's Law guards, or descheduling).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from engine.models import ClusterState, Workload
+from engine.policies.base import BasePolicy, PolicyDecision
+from telemetry.mobility_collector import MobilityMetricsSnapshot
+from telemetry.slo_collector import SLOMetricsSnapshot
+
+
+class GPUHpaPolicy(BasePolicy):
+    """Standard Kubernetes GPU Utilization Horizontal Pod Autoscaler baseline.
+
+    Implements:
+      ratio = average_gpu_util_pct / target_gpu_util_pct
+      if abs(ratio - 1.0) <= tolerance:
+          target = effective_replicas
+      else:
+          target = ceil(effective_replicas * ratio)
+    """
+
+    def __init__(
+        self,
+        target_gpu_util_pct: float = 80.0,
+        tolerance: float = 0.10,
+        slo_target_ms: float = 3000.0,
+        min_replicas: int = 1,
+        max_replicas: int = 3,
+    ) -> None:
+        self._target_gpu_util_pct = max(1.0, target_gpu_util_pct)
+        self._tolerance = tolerance
+        self._slo_target_ms = slo_target_ms
+        self._min_replicas = min_replicas
+        self._max_replicas = max(min_replicas, max_replicas)
+
+    @property
+    def name(self) -> str:
+        return "gpu-hpa"
+
+    def evaluate(
+        self,
+        cluster_state: ClusterState,
+        workload: Workload,
+        slo_snapshot: SLOMetricsSnapshot,
+        mobility_snapshot: MobilityMetricsSnapshot,
+        current_replicas: int,
+        pending_replicas: int,
+        current_nodes: list[str] | None = None,
+    ) -> PolicyDecision:
+        effective_replicas = max(1, current_replicas + pending_replicas)
+        curr_set = set(current_nodes or [])
+
+        # Filter GPU-capable ready nodes
+        gpu_nodes = [
+            n for n in cluster_state.nodes
+            if n.capacity.gpu > 0 and n.is_ready
+        ]
+
+        # Calculate GPU compute utilization (%) per node
+        node_gpu_utils: dict[str, float] = {}
+        for n in gpu_nodes:
+            cap_gpu = max(1.0, n.capacity.gpu)
+            util_pct = (n.used.gpu / cap_gpu) * 100.0
+            node_gpu_utils[n.name] = round(util_pct, 1)
+
+        # Average GPU utilization across active replica nodes
+        active_gpu_nodes = [n for n in gpu_nodes if n.name in curr_set]
+        if active_gpu_nodes:
+            avg_gpu_util = sum(node_gpu_utils[n.name] for n in active_gpu_nodes) / len(active_gpu_nodes)
+        elif gpu_nodes:
+            avg_gpu_util = max(node_gpu_utils.values()) if node_gpu_utils else 0.0
+        else:
+            avg_gpu_util = 0.0
+
+        # Calculate HPA scaling ratio
+        ratio = avg_gpu_util / self._target_gpu_util_pct
+
+        if abs(ratio - 1.0) <= self._tolerance:
+            raw_target = effective_replicas
+        elif ratio > 1.0 + self._tolerance:
+            raw_target = int(math.ceil(effective_replicas * ratio))
+        elif ratio < 1.0 - self._tolerance and avg_gpu_util > 0.0:
+            raw_target = int(math.ceil(effective_replicas * ratio))
+        else:
+            raw_target = effective_replicas
+
+        target_replicas = max(self._min_replicas, min(self._max_replicas, raw_target))
+
+        scale_direction = "NONE"
+        if target_replicas > (current_replicas + pending_replicas):
+            scale_direction = "UP"
+        elif target_replicas < (current_replicas + pending_replicas):
+            scale_direction = "DOWN"
+
+        # Native kube-scheduler placement simulation:
+        # Prioritize keeping existing pods, then allocate to top GPU nodes
+        # (Standard kube-scheduler schedules without network proximity or mobility awareness)
+        sorted_gpu_nodes = sorted(
+            gpu_nodes,
+            key=lambda n: (1 if n.name in curr_set else 0, n.available.vram, n.available.gpu),
+            reverse=True,
+        )
+        chosen_nodes = [n.name for n in sorted_gpu_nodes[:target_replicas]]
+
+        scale_reason = (
+            f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
+            f"-> ratio={ratio:.2f} (tol=±{int(self._tolerance*100)}%) | effective={effective_replicas} "
+            f"(ready={current_replicas}, pending={pending_replicas}) -> target={target_replicas} replica(s)."
+        )
+        placement_reason = (
+            f"Allocated via simulated default kube-scheduler onto top GPU node(s): {chosen_nodes} "
+            f"(blind to UE mobility & backhaul latency)."
+        )
+
+        # Build diagnostic breakdown for verbose terminal dashboard
+        node_breakdowns: dict[str, dict[str, Any]] = {}
+        for n in cluster_state.nodes:
+            is_curr = n.name in curr_set
+            gpu_cap = max(1.0, n.capacity.gpu)
+            gpu_pct = (n.used.gpu / gpu_cap) * 100.0 if n.capacity.gpu > 0 else 0.0
+
+            # Compute dimension headroom
+            h_c = max(0.0, (n.capacity.cpu - n.used.cpu) / max(1.0, n.capacity.cpu))
+            h_m = max(0.0, (n.capacity.ram - n.used.ram) / max(1.0, n.capacity.ram))
+            h_g = max(0.0, (n.capacity.gpu - n.used.gpu) / max(1.0, n.capacity.gpu))
+            h_v = max(0.0, (n.capacity.vram - n.used.vram) / max(1.0, n.capacity.vram))
+
+            node_breakdowns[n.name] = {
+                "capacity": n.capacity.to_dict(),
+                "telemetry_used": n.used.to_dict(),
+                "is_current_host": is_curr,
+                "gpu_util_pct": round(gpu_pct, 1),
+                "dimension_headroom": {
+                    "cpu": round(h_c, 3),
+                    "ram": round(h_m, 3),
+                    "gpu": round(h_g, 3),
+                    "vram": round(h_v, 3),
+                },
+                "resource_score": round(gpu_pct, 1),
+                "mobility_score": 0.0,
+                "total_score": round(n.available.vram, 2),
+            }
+
+        return PolicyDecision(
+            policy_name=self.name,
+            target_replicas=target_replicas,
+            current_replicas=current_replicas,
+            pending_replicas=pending_replicas,
+            target_nodes=chosen_nodes,
+            scale_direction=scale_direction,
+            scale_reason=scale_reason,
+            placement_reason=placement_reason,
+            latency_ratio=ratio,
+            estimated_mu_rps=17.0,
+            node_scores={n.name: node_gpu_utils.get(n.name, 0.0) for n in gpu_nodes},
+            deschedule_nodes=[],
+            metrics={
+                "policy_type": "gpu-hpa",
+                "avg_gpu_util_pct": round(avg_gpu_util, 1),
+                "target_gpu_util_pct": self._target_gpu_util_pct,
+                "tolerance": self._tolerance,
+                "ratio": round(ratio, 2),
+                "p90_ms": slo_snapshot.p90_latency_ms,
+                "slo_target_ms": self._slo_target_ms,
+                "chosen_nodes": chosen_nodes,
+                "node_breakdowns": node_breakdowns,
+                "workload_requests": workload.requests.to_dict(),
+            },
+        )
