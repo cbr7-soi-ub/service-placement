@@ -6,8 +6,8 @@
 #   ./ueransim/build/nr-binder <UE_IP> 5g-placement-controller/test/run-sustained-load.sh [OPTIONS]
 #
 # Examples:
-#   # Run closed-loop concurrency test with default 90s stage dwell:
-#   ./ueransim/build/nr-binder 10.64.1.3 5g-placement-controller/test/run-sustained-load.sh --mode closed_loop --stages "5 10 20 50 100"
+#   # Run closed-loop concurrency test across 1-, 2-, and 3-replica regimes:
+#   ./ueransim/build/nr-binder 10.63.1.5 test/run-sustained-load.sh --mode closed_loop --stages "10 25 50 75 100 125 150" --duration 180
 #
 #   # Run open-loop Poisson arrival test:
 #   ./ueransim/build/nr-binder 10.64.1.3 5g-placement-controller/test/run-sustained-load.sh --mode poisson --stages "5 10 15 20 25 30"

@@ -141,7 +141,15 @@ class AdaptiveGuardedPolicy(BasePolicy):
         n_knee_per_replica = max(
             10.0, self._mu_hat_rps * (self._slo_target_ms / 1000.0)
         )
+        n_safe_per_replica = max(8.0, n_knee_per_replica * self._target_utilization)
         inflight_per_replica = inflight / float(max(1, current_replicas))
+
+        # Proactive Little's Law queue target based on active in-flight concurrency
+        queue_target = (
+            min(self._max_replicas, int(math.ceil(inflight / n_safe_per_replica)))
+            if inflight > n_safe_per_replica
+            else self._min_replicas
+        )
 
         # Latency ratio
         ratio = (p90 / self._slo_target_ms) if p90 > 0.0 else 0.0
@@ -192,9 +200,12 @@ class AdaptiveGuardedPolicy(BasePolicy):
                     f"SLO violation (P90={p90:.1f}ms), but already at max replicas ({self._max_replicas})."
                 )
             else:
-                # Formula (3.1) Marchese & Tomarchio (2025): r_d = min(R_max, ceil((rt_c / rt_d) * r_c))
+                # Formula (3.1) Marchese & Tomarchio (2025) combined with Little's Law queue target
                 ratio_target = int(math.ceil(ratio * current_replicas))
-                target_replicas = min(self._max_replicas, max(current_replicas + 1, ratio_target))
+                target_replicas = min(
+                    self._max_replicas,
+                    max(current_replicas + 1, ratio_target, queue_target),
+                )
                 scale_direction = "UP"
                 self._last_scale_action_time = now
                 self._last_scale_down_candidate_time = None
@@ -202,18 +213,44 @@ class AdaptiveGuardedPolicy(BasePolicy):
                     f"SLO violation (P90={p90:.1f}ms > {self._slo_target_ms:.1f}ms, ratio={ratio:.2f}) "
                     f"with active queueing ({inflight_per_replica:.1f} inflight/replica > 0.4*N_knee) "
                     f"-> Scaling UP from {current_replicas} to {target_replicas} "
-                    f"(Formula 3.1 target={ratio_target}, R_max={self._max_replicas})."
+                    f"(Formula 3.1 target={ratio_target}, queue_target={queue_target}, R_max={self._max_replicas})."
                 )
+        elif (
+            queue_target > (current_replicas + pending_replicas)
+            and pending_replicas == 0
+            and time_since_last_action >= self._startup_lag_sec
+            and current_replicas < self._max_replicas
+        ):
+            # Proactive Little's Law Feed-Forward Scale-Up:
+            # In-flight concurrency already exceeds safe single/multi-replica knee capacity
+            # (inflight > current_replicas * N_safe), so scale up immediately without waiting
+            # for Prometheus histogram lag.
+            target_replicas = min(self._max_replicas, queue_target)
+            scale_direction = "UP"
+            self._last_scale_action_time = now
+            self._last_scale_down_candidate_time = None
+            scale_reason = (
+                f"Proactive queueing scale-up: in-flight concurrency ({inflight} reqs, "
+                f"{inflight_per_replica:.1f}/replica) exceeds safe Little's Law knee "
+                f"({n_safe_per_replica:.1f}/replica at {self._target_utilization*100:.0f}% util) "
+                f"-> Scaling UP from {current_replicas} to {target_replicas}."
+            )
 
         # 3. Evaluate Scale-Down Conditions (Hysteresis & Stabilization)
-        elif ratio < 0.60 and current_replicas > self._min_replicas and pending_replicas == 0:
+        elif (
+            ratio < 0.60
+            and current_replicas > self._min_replicas
+            and pending_replicas == 0
+            and queue_target < current_replicas
+        ):
             if self._last_scale_down_candidate_time is None:
                 self._last_scale_down_candidate_time = now
                 scale_reason = f"Low load observed (ratio={ratio:.2f}). Beginning scale-down stabilization window."
             elif (now - self._last_scale_down_candidate_time) >= self._cooldown_down_sec:
-                # Check if 1 fewer replica can comfortably absorb current lambda
+                # Check if 1 fewer replica can comfortably absorb current lambda and in-flight queue
                 reduced_capacity = (current_replicas - 1) * self._mu_hat_rps * self._target_utilization
-                if total_lambda < reduced_capacity:
+                reduced_safe_queue = (current_replicas - 1) * n_safe_per_replica
+                if total_lambda < reduced_capacity and inflight <= reduced_safe_queue:
                     target_replicas = current_replicas - 1
                     scale_direction = "DOWN"
                     self._last_scale_action_time = now

@@ -10,8 +10,8 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 0       # Prevents scheduling 2 pods on the same 1-GPU node during rollout
-      maxUnavailable: 1 # Allows graceful pod replacement
+      maxSurge: 1       # Make-before-break: bring up new pod on another GPU node before terminating old
+      maxUnavailable: 0 # Never kill an active serving pod mid-traffic
   selector:
     matchLabels:
       app: vllm-edge-inference

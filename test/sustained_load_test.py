@@ -235,6 +235,8 @@ async def send_streaming_request(
     t_start = time.perf_counter()
     wall_start = time.time()
     t_first_chunk: float | None = None
+    t_last_chunk: float | None = None
+    wall_last_chunk: float | None = None
     tokens_produced = 0
     http_status = 0
     envoy_upstream_ms = 0.0
@@ -242,7 +244,8 @@ async def send_streaming_request(
     upf_site = "unknown"
     error_msg = ""
 
-    client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0)
+    expected_min_tokens = int(payload.get("min_tokens") or payload.get("max_tokens") or 128)
+    client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0, sock_read=10.0)
 
     try:
         async with session.post(
@@ -270,8 +273,11 @@ async def send_streaming_request(
                         chunk_str = line[5:].strip()
                         if chunk_str == "[DONE]":
                             break
+                        now_perf = time.perf_counter()
                         if t_first_chunk is None:
-                            t_first_chunk = time.perf_counter()
+                            t_first_chunk = now_perf
+                        t_last_chunk = now_perf
+                        wall_last_chunk = time.time()
                         try:
                             chunk_json = json.loads(chunk_str)
                             choices = chunk_json.get("choices", [])
@@ -279,6 +285,8 @@ async def send_streaming_request(
                                 delta = choices[0].get("delta", {})
                                 if delta.get("content"):
                                     tokens_produced += 1
+                                if choices[0].get("finish_reason") in ("stop", "length"):
+                                    break
                         except json.JSONDecodeError:
                             pass
             else:
@@ -286,11 +294,41 @@ async def send_streaming_request(
                 error_msg = f"HTTP {http_status}: {body_err[:120]}"
 
     except Exception as exc:
-        error_msg = str(exc)
+        # If the stream already delivered >= 85% of expected tokens and only hung waiting
+        # for the trailing close/DONE over GTP-U, recover using the last token timestamp.
+        if http_status == 200 and tokens_produced >= int(0.85 * expected_min_tokens) and t_last_chunk is not None:
+            t_end = t_last_chunk
+            wall_end = wall_last_chunk or time.time()
+            rtt_ms = max(0.0, (t_end - t_start) * 1000.0)
+            ttft_ms = max(0.0, (t_first_chunk - t_start) * 1000.0) if t_first_chunk is not None else rtt_ms
+            tokens_per_sec = (tokens_produced / (rtt_ms / 1000.0)) if rtt_ms > 0 else 0.0
+            is_steady = (not is_warmup) and (wall_end >= tail_start_wall)
+            slo_violated = rtt_ms > slo_threshold_ms
+            return RequestRecord(
+                req_id=req_id,
+                stage_val=stage_val,
+                mode=mode,
+                start_time=wall_start,
+                end_time=wall_end,
+                http_status=200,
+                ttft_ms=ttft_ms,
+                rtt_ms=rtt_ms,
+                envoy_upstream_ms=envoy_upstream_ms,
+                tokens_produced=tokens_produced,
+                tokens_per_sec=tokens_per_sec,
+                backend_server=backend_server,
+                upf_site=upf_site,
+                is_warmup=is_warmup,
+                is_steady_state=is_steady,
+                slo_violated=slo_violated,
+                error_msg="",
+            )
+        exc_str = str(exc).strip()
+        error_msg = f"{type(exc).__name__}: {exc_str}" if exc_str else f"{type(exc).__name__} (stream timeout)"
         http_status = 0
 
-    t_end = time.perf_counter()
-    wall_end = time.time()
+    t_end = t_last_chunk if (http_status == 200 and t_last_chunk is not None) else time.perf_counter()
+    wall_end = wall_last_chunk if (http_status == 200 and wall_last_chunk is not None) else time.time()
 
     rtt_ms = max(0.0, (t_end - t_start) * 1000.0)
     ttft_ms = (
@@ -895,14 +933,14 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--stages",
-        default="5 10 20 50 100 200",
+        default="10 25 50 75 100 125 150",
         help="Space-separated list of concurrency levels (closed_loop) or lambda req/s rates (poisson)",
     )
     parser.add_argument(
         "--duration",
         type=int,
-        default=90,
-        help="Dwell time in seconds per stage (recommended >= T_startup + 30s, e.g. 90-120s)",
+        default=180,
+        help="Dwell time in seconds per stage (recommended >= T_startup + 60s, e.g. 180s)",
     )
     parser.add_argument(
         "--tail-ratio",

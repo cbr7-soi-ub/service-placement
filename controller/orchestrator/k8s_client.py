@@ -246,9 +246,10 @@ class KubernetesPlacementClient:
         }
         if target_node:
             affinity["nodeAffinity"] = {
-                "requiredDuringSchedulingIgnoredDuringExecution": {
-                    "nodeSelectorTerms": [
-                        {
+                "preferredDuringSchedulingIgnoredDuringExecution": [
+                    {
+                        "weight": 100,
+                        "preference": {
                             "matchExpressions": [
                                 {
                                     "key": self._settings.node_selector_key,
@@ -256,9 +257,9 @@ class KubernetesPlacementClient:
                                     "values": [target_node],
                                 }
                             ]
-                        }
-                    ]
-                }
+                        },
+                    }
+                ]
             }
         pod_spec["affinity"] = affinity
 
@@ -714,12 +715,27 @@ class KubernetesPlacementClient:
         current_selector = raw_node_selector if isinstance(raw_node_selector, dict) else {}
         has_hostname_pin = bool(current_selector.get(self._settings.node_selector_key))
 
+        # Check if nodeAffinity has a restrictive requiredDuringScheduling term that blocks multi-node scaling
+        has_restrictive_node_affinity = False
+        raw_affinity = getattr(raw_selector, "affinity", None) if raw_selector else None
+        raw_node_aff = getattr(raw_affinity, "node_affinity", None) if raw_affinity else None
+        req_aff = getattr(raw_node_aff, "required_during_scheduling_ignored_during_execution", None) if raw_node_aff else None
+        terms = getattr(req_aff, "node_selector_terms", None) if req_aff else None
+        if isinstance(terms, list) and terms and target_replicas > 1:
+            for term in terms:
+                exprs = getattr(term, "match_expressions", None) or []
+                for expr in exprs:
+                    if getattr(expr, "key", None) == self._settings.node_selector_key:
+                        vals = getattr(expr, "values", None) or []
+                        if len(vals) < target_replicas:
+                            has_restrictive_node_affinity = True
+
         if curr_replicas == target_replicas and scale_direction == "NONE":
-            # If target node has changed (e.g. single-replica migration to a better node), patch nodeSelector
+            # If an explicit single-replica hostname pin exists and target node changed, patch nodeSelector
             if target_replicas == 1 and target_nodes:
                 new_target = target_nodes[0]
                 curr_target = current_selector.get(self._settings.node_selector_key)
-                if curr_target != new_target:
+                if curr_target is not None and curr_target != new_target:
                     logger.info(
                         "[MIGRATION] Target node changed from '%s' to '%s'. Patching Deployment nodeSelector...",
                         curr_target,
@@ -741,8 +757,8 @@ class KubernetesPlacementClient:
                     deschedule_nodes=deschedule_nodes,
                 )
 
-            # If target_replicas > 1 but template still has single-host pin, proceed to patch template
-            if not (target_replicas > 1 and has_hostname_pin):
+            # If target_replicas > 1 but template still has single-host pin or restrictive affinity, proceed to patch template
+            if not (target_replicas > 1 and (has_hostname_pin or has_restrictive_node_affinity)):
                 msg = (
                     f"Deployment '{ns}/{dep_name}' already at target replicas={target_replicas}. "
                     f"No scaling mutation needed."
@@ -776,17 +792,23 @@ class KubernetesPlacementClient:
             }
         }
 
-        # ONLY mutate spec.template if an obsolete single-host hostname pin is still present
-        # in nodeSelector (to explicitly purge it via null/None).
+        # ONLY mutate spec.template if an obsolete single-host hostname pin or restrictive nodeAffinity
+        # is still present (to explicitly purge it via null/None).
         # We MUST NOT modify spec.template during normal scaling because changing spec.template
         # triggers a Kubernetes Deployment RollingUpdate, which terminates existing healthy pods mid-traffic!
-        if has_hostname_pin:
-            template_spec: dict[str, Any] = {
-                "nodeSelector": {
+        if has_hostname_pin or has_restrictive_node_affinity:
+            template_spec: dict[str, Any] = {}
+            if has_hostname_pin:
+                template_spec["nodeSelector"] = {
                     "hardware-type": "gpu",
                     self._settings.node_selector_key: None,
                 }
-            }
+            if has_restrictive_node_affinity:
+                template_spec["affinity"] = {
+                    "nodeAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": None,
+                    }
+                }
             patch_body["spec"]["template"] = {"spec": template_spec}
 
         try:

@@ -512,6 +512,37 @@ class TestResourceAwarePlacement(unittest.TestCase):
         )
         self.assertIn("nodeSelector -> {'kubernetes.io/hostname': 'gnb-2'}", result.message)
 
+    def test_actuate_policy_decision_clean_template_does_not_inject_hostname_pin(self) -> None:
+        """When Deployment has clean nodeSelector={'hardware-type': 'gpu'}, scale_direction=NONE is a true noop."""
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+
+        current_dep = MagicMock()
+        current_dep.spec.replicas = 1
+        current_dep.spec.template.spec.node_selector = {"hardware-type": "gpu"}
+        mock_apps_v1.read_namespaced_deployment.return_value = current_dep
+
+        settings = KubernetesSettings(default_namespace="services", dry_run=False)
+        client = KubernetesPlacementClient(
+            settings=settings,
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+        )
+        client._connected = True
+
+        result = client.actuate_policy_decision(
+            workload=self.workload,
+            target_replicas=1,
+            target_nodes=["gnb-2"],
+            scale_direction="NONE",
+            deschedule_nodes=[],
+            node_scores={"gnb-2": 0.78},
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.mechanism, "policy-actuation-noop")
+        mock_apps_v1.patch_namespaced_deployment.assert_not_called()
+
     def test_traffic_locality_scorer_active_traffic(self) -> None:
         """TrafficLocalityScorer computes S_loc = lambda_n / sum(lambda) when traffic is active."""
         scorer = TrafficLocalityScorer()

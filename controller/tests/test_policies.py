@@ -488,6 +488,33 @@ class TestPolicies(unittest.TestCase):
         self.assertEqual(dec.current_replicas, 1)
         self.assertEqual(dec.pending_replicas, 1)
 
+    def test_adaptive_guarded_proactive_queue_scale_up(self) -> None:
+        """AdaptiveGuardedPolicy scales up proactively on Little's Law queue saturation before Prometheus P90 lags."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=3000.0,
+            startup_lag_sec=60.0,
+            min_replicas=1,
+            max_replicas=3,
+            initial_mu_rps=17.0,
+            target_utilization=0.80,
+        )
+        mobility = MobilityMetricsSnapshot(total_lambda=15.0)
+        # Prometheus histogram still reads 2350ms (<= 3000ms SLO), but 50 workers are in flight (> 40.8 safe knee)
+        slo_queue = SLOMetricsSnapshot(p90_latency_ms=2350.0, active_inflight_requests=50)
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_queue,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=["gnb-3"],
+        )
+        self.assertEqual(dec.scale_direction, "UP")
+        self.assertEqual(dec.target_replicas, 2)
+        self.assertIn("Proactive queueing scale-up", dec.scale_reason)
+
 
 if __name__ == "__main__":
     unittest.main()
