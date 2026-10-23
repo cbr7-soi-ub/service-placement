@@ -44,6 +44,9 @@ DEFAULT_PROMPT = "Explain in one concise sentence the role of a 5G User Plane Fu
 NODEPORT_DEFAULT = 30090
 DEFAULT_PROM_URL = "http://10.34.211.194:30990"
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_RESULTS_DIR = SCRIPT_DIR / "results" / "propagation_delay"
+
 DEFAULT_NODE_MAP = {
     "gnb-2": "10.34.211.196",
     "gnb2": "10.34.211.196",
@@ -557,7 +560,7 @@ def main():
 
     # Setup timestamped output folder
     ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = Path(args.output_dir) if args.output_dir else (Path("/home/member/5g-placement-controller/test/results/propagation_delay") / ts_str)
+    out_dir = Path(args.output_dir).resolve() if args.output_dir else (DEFAULT_RESULTS_DIR / ts_str)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("\n" + "=" * 80)
