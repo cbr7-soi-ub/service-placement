@@ -6,7 +6,7 @@ metadata:
   labels:
     app: vllm-edge-inference
 spec:
-  replicas: 0
+  replicas: 3
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -83,10 +83,10 @@ spec:
               --http-port 8080 \
               --l1-size-gb 2 \
               --eviction-policy LRU \
-              --l1-align-bytes 65536 \
               --instance-id "${POD_NAME}" \
               --coordinator-url "http://lmcache-coordinator.services.svc.cluster.local:9300" \
-              --coordinator-advertise-ip "${POD_IP}" \
+              --coordinator-event-reporting \
+              --coordinator-event-flush-interval 1 \
               --p2p-listen-url "${POD_IP}:8500" \
               --p2p-advertise-url "${POD_IP}:8500" \
               --p2p-transfer-engine mooncake_te
