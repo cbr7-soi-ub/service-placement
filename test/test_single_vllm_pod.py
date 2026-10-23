@@ -49,17 +49,44 @@ DEFAULT_PROMPT = "Explain in one concise sentence the role of a 5G User Plane Fu
 DEFAULT_PORT = 8000
 NODEPORT_DEFAULT = 30090
 
+# Static topology map of physical 5G testbed nodes (allows running from UE machines without kubectl)
+DEFAULT_NODE_MAP = {
+    "gnb-2": "10.34.211.196",
+    "gnb2": "10.34.211.196",
+    "gnb-3": "10.34.211.197",
+    "gnb3": "10.34.211.197",
+    "gnb1": "10.34.211.157",
+    "gnb-1": "10.34.211.157",
+    "core-5g": "10.34.211.194",
+    "core": "10.34.211.194",
+    "ueransim": "10.34.7.38",
+}
 
-def get_k8s_vllm_pods(namespace: str = DEFAULT_NAMESPACE, label: str = DEFAULT_POD_LABEL) -> List[Dict[str, Any]]:
-    """Discover running vLLM pods using kubectl."""
-    cmd = [
-        "kubectl", "get", "pods",
+
+def get_k8s_vllm_pods(
+    namespace: str = DEFAULT_NAMESPACE,
+    label: str = DEFAULT_POD_LABEL,
+    kubeconfig: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Discover running vLLM pods using kubectl if available."""
+    cmd = ["kubectl"]
+    if kubeconfig:
+        cmd.extend(["--kubeconfig", kubeconfig])
+    cmd.extend([
+        "get", "pods",
         "-n", namespace,
         "-l", label,
-        "-o", "json"
-    ]
+        "-o", "json",
+    ])
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=True,
+        )
         data = json.loads(proc.stdout)
         pods = []
         for item in data.get("items", []):
@@ -67,11 +94,11 @@ def get_k8s_vllm_pods(namespace: str = DEFAULT_NAMESPACE, label: str = DEFAULT_P
             pod_ip = item.get("status", {}).get("podIP")
             node_name = item.get("spec", {}).get("nodeName")
             phase = item.get("status", {}).get("phase")
-            
+
             # Check readiness
             container_statuses = item.get("status", {}).get("containerStatuses", [])
             ready = all(c.get("ready", False) for c in container_statuses) if container_statuses else False
-            
+
             pods.append({
                 "name": pod_name,
                 "ip": pod_ip,
@@ -80,15 +107,33 @@ def get_k8s_vllm_pods(namespace: str = DEFAULT_NAMESPACE, label: str = DEFAULT_P
                 "ready": ready,
             })
         return pods
-    except Exception as exc:
+    except Exception:
+        # Expected when running from a client/UE machine without cluster credentials
         return []
 
 
-def resolve_node_ip(node_name: str) -> Optional[str]:
-    """Resolve physical internal IP of a Kubernetes node."""
-    cmd = ["kubectl", "get", "node", node_name, "-o", "jsonpath={.status.addresses[?(@.type==\"InternalIP\")].address}"]
+def resolve_node_ip(node_name: str, kubeconfig: Optional[str] = None) -> Optional[str]:
+    """Resolve physical internal IP of a Kubernetes node via static map or kubectl."""
+    normalized = node_name.strip().lower()
+    if normalized in DEFAULT_NODE_MAP:
+        return DEFAULT_NODE_MAP[normalized]
+
+    cmd = ["kubectl"]
+    if kubeconfig:
+        cmd.extend(["--kubeconfig", kubeconfig])
+    cmd.extend([
+        "get", "node", node_name,
+        "-o", "jsonpath={.status.addresses[?(@.type==\"InternalIP\")].address}",
+    ])
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=True,
+        )
         ip = proc.stdout.strip()
         return ip if ip else None
     except Exception:
@@ -101,14 +146,23 @@ def resolve_target(args: argparse.Namespace) -> Tuple[str, Optional[Dict[str, An
         return args.url, {"source": "direct_url", "url": args.url}
 
     if args.ip:
-        port = args.port or (NODEPORT_DEFAULT if args.via_nodeport else DEFAULT_PORT)
+        # Default to NodePort 30090 if IP looks like a node IP, or port 8000 for pod IP
+        default_port = NODEPORT_DEFAULT if args.ip in DEFAULT_NODE_MAP.values() or args.via_nodeport else DEFAULT_PORT
+        port = args.port or default_port
         url = f"http://{args.ip}:{port}/v1/chat/completions"
         return url, {"source": "direct_ip", "ip": args.ip, "port": port}
 
-    # Discover pods from cluster
-    pods = get_k8s_vllm_pods(args.namespace)
+    # Discover pods from cluster if kubectl is present
+    pods = get_k8s_vllm_pods(args.namespace, kubeconfig=args.kubeconfig)
 
     if args.list_pods:
+        if not pods:
+            print(f"\n[!] Unable to query Kubernetes API directly (no pods returned).")
+            print(f"Known testbed nodes accessible via NodePort (:{NODEPORT_DEFAULT}):")
+            for node, ip in DEFAULT_NODE_MAP.items():
+                print(f"  {node:<12} -> http://{ip}:{NODEPORT_DEFAULT}/v1/chat/completions")
+            sys.exit(0)
+
         print(f"\nDiscovered vLLM pods in namespace '{args.namespace}':")
         print(f"{'NAME':<40} {'NODE':<12} {'POD IP':<16} {'READY':<8} {'PHASE'}")
         print("-" * 85)
@@ -116,55 +170,86 @@ def resolve_target(args: argparse.Namespace) -> Tuple[str, Optional[Dict[str, An
             print(f"{p['name']:<40} {str(p['node']):<12} {str(p['ip']):<16} {str(p['ready']):<8} {p['phase']}")
         sys.exit(0)
 
-    target_pod = None
+    # 1. Target by Node (Primary mode for 5G UE testing via NodePort)
+    if args.node:
+        node_ip = resolve_node_ip(args.node, args.kubeconfig)
+        if not node_ip:
+            raise RuntimeError(
+                f"Unknown node '{args.node}'. Known nodes are: {list(DEFAULT_NODE_MAP.keys())}. "
+                f"Or pass --ip or --url directly."
+            )
+
+        # In 5G MEC, external UEs connect via NodePort on the node's physical IP
+        port = args.port or NODEPORT_DEFAULT
+        url = f"http://{node_ip}:{port}/v1/chat/completions"
+        matched_pod = next((p["name"] for p in pods if p.get("node") == args.node and p.get("ready")), None)
+        return url, {
+            "source": "node_endpoint",
+            "node": args.node,
+            "node_ip": node_ip,
+            "port": port,
+            "pod": matched_pod,
+            "mode": "nodeport",
+        }
+
+    # 2. Target by Pod Name
     if args.pod:
+        target_pod = None
         for p in pods:
             if p["name"] == args.pod or args.pod in p["name"]:
                 target_pod = p
                 break
-        if not target_pod:
-            # If not found via k8s, assume direct pod name / hostname
-            url = f"http://{args.pod}:{args.port or DEFAULT_PORT}/v1/chat/completions"
-            return url, {"source": "user_pod_name", "pod": args.pod}
 
-    elif args.node:
-        for p in pods:
-            if p.get("node") == args.node and p.get("ready"):
-                target_pod = p
-                break
-        if not target_pod:
-            # Maybe via NodePort on the node IP
-            node_ip = resolve_node_ip(args.node)
+        if target_pod:
+            # If running with --via-nodeport or if user requested node routing
+            if args.via_nodeport and target_pod.get("node"):
+                node_ip = resolve_node_ip(target_pod["node"], args.kubeconfig)
+                if node_ip:
+                    url = f"http://{node_ip}:{NODEPORT_DEFAULT}/v1/chat/completions"
+                    return url, {"pod": target_pod["name"], "node": target_pod["node"], "ip": node_ip, "mode": "nodeport"}
+
+            pod_ip = target_pod.get("ip")
+            if pod_ip:
+                port = args.port or DEFAULT_PORT
+                url = f"http://{pod_ip}:{port}/v1/chat/completions"
+                return url, {"pod": target_pod["name"], "node": target_pod.get("node"), "pod_ip": pod_ip, "port": port}
+
+        # If kubectl wasn't available or couldn't find the pod
+        if not pods:
+            raise RuntimeError(
+                f"Cannot query pod '{args.pod}' because 'kubectl' is not available on this UE host.\n"
+                f"Hint: Target by edge node instead: --node gnb-2 (or --node gnb-3)\n"
+                f"      Or provide direct URL: --url http://10.34.211.196:30090/v1/chat/completions"
+            )
+        raise RuntimeError(f"No pod matching '{args.pod}' found in namespace '{args.namespace}'.")
+
+    # 3. Default auto-discovery
+    if pods:
+        ready_pods = [p for p in pods if p.get("ready")]
+        target_pod = ready_pods[0] if ready_pods else pods[0]
+        if args.via_nodeport and target_pod.get("node"):
+            node_ip = resolve_node_ip(target_pod["node"], args.kubeconfig)
             if node_ip:
                 url = f"http://{node_ip}:{NODEPORT_DEFAULT}/v1/chat/completions"
-                return url, {"source": "node_nodeport", "node": args.node, "node_ip": node_ip}
-            raise RuntimeError(f"No running/ready vLLM pod found on node '{args.node}' and could not resolve node IP.")
+                return url, {"pod": target_pod["name"], "node": target_pod["node"], "ip": node_ip, "mode": "nodeport"}
 
-    else:
-        # Default: first ready pod
-        ready_pods = [p for p in pods if p.get("ready")]
-        if ready_pods:
-            target_pod = ready_pods[0]
-        elif pods:
-            target_pod = pods[0]
-        else:
-            # Fallback to local default nodeport
-            url = f"http://127.0.0.1:{NODEPORT_DEFAULT}/v1/chat/completions"
-            return url, {"source": "fallback_localhost", "url": url}
+        pod_ip = target_pod.get("ip")
+        if pod_ip:
+            port = args.port or DEFAULT_PORT
+            url = f"http://{pod_ip}:{port}/v1/chat/completions"
+            return url, {"pod": target_pod["name"], "node": target_pod.get("node"), "pod_ip": pod_ip, "port": port}
 
-    if args.via_nodeport and target_pod.get("node"):
-        node_ip = resolve_node_ip(target_pod["node"])
-        if node_ip:
-            url = f"http://{node_ip}:{NODEPORT_DEFAULT}/v1/chat/completions"
-            return url, {"pod": target_pod["name"], "node": target_pod["node"], "ip": node_ip, "mode": "nodeport"}
-
-    pod_ip = target_pod.get("ip")
-    if not pod_ip:
-        raise RuntimeError(f"Pod '{target_pod['name']}' has no assigned podIP.")
-
-    port = args.port or DEFAULT_PORT
-    url = f"http://{pod_ip}:{port}/v1/chat/completions"
-    return url, {"pod": target_pod["name"], "node": target_pod.get("node"), "pod_ip": pod_ip, "port": port}
+    # 4. Fallback for standalone UE machine: default to gnb-2 NodePort
+    fallback_node = "gnb-2"
+    fallback_ip = DEFAULT_NODE_MAP[fallback_node]
+    url = f"http://{fallback_ip}:{NODEPORT_DEFAULT}/v1/chat/completions"
+    return url, {
+        "source": "fallback_edge_node",
+        "node": fallback_node,
+        "node_ip": fallback_ip,
+        "port": NODEPORT_DEFAULT,
+        "mode": "nodeport",
+    }
 
 
 def execute_non_streaming_run(
@@ -362,6 +447,7 @@ def main():
     target_group.add_argument("--port", type=int, help="Target port (default: 8000 for pod IP, 30090 for NodePort)")
     target_group.add_argument("--url", help="Direct full URL (e.g. http://172.16.20.79:8000/v1/chat/completions)")
     target_group.add_argument("--namespace", "-n", default=DEFAULT_NAMESPACE, help="K8s namespace (default: services)")
+    target_group.add_argument("--kubeconfig", help="Path to kubeconfig file (optional, for remote cluster access)")
     target_group.add_argument("--via-nodeport", action="store_true", help="Access via NodePort (30090) instead of pod IP")
     target_group.add_argument("--list-pods", action="store_true", help="List discovered vLLM pods and exit")
 
