@@ -20,6 +20,9 @@ ulimit -n 65535 2>/dev/null || true
 
 COOLDOWN_SEC="${1:-5}"
 VLLM_URL="${2:-http://10.34.211.196:30090/v1/chat/completions}"
+MODELS_URL="${VLLM_URL%/v1/*}/v1/models"
+DETECTED_MODEL=$(curl -s --max-time 3 "${MODELS_URL}" 2>/dev/null | grep -o '"id":"[^"]*"' | head -n1 | cut -d'"' -f4 || true)
+MODEL_NAME="${MODEL:-${DETECTED_MODEL:-/models/Qwen3-4B-Instruct-2507}}"
 
 # Default stepped ramp stages
 STAGES_STR="${STAGES:-5 10 20 50 100 200 300}"
@@ -58,22 +61,22 @@ send_burst_request() {
   response=$(curl -s -i -X POST "${VLLM_URL}" \
     -H "Content-Type: application/json" \
     --max-time 180 \
-    -d '{
-      "model": "Qwen/Qwen3-4B-AWQ",
-      "messages": [
+    -d "{
+      \"model\": \"${MODEL_NAME}\",
+      \"messages\": [
         {
-          "role": "system",
-          "content": "You are a real-time 5G MEC edge intelligence controller."
+          \"role\": \"system\",
+          \"content\": \"You are a real-time 5G MEC edge intelligence controller.\"
         },
         {
-          "role": "user",
-          "content": "An edge sensor telemetry alert indicates high thermal throttling on worker node edge-02. Provide a 4-step immediate mitigation plan in exactly 100 words."
+          \"role\": \"user\",
+          \"content\": \"An edge sensor telemetry alert indicates high thermal throttling on worker node edge-02. Provide a 4-step immediate mitigation plan in exactly 100 words.\"
         }
       ],
-      "max_tokens": 128,
-      "min_tokens": 120,
-      "temperature": 0.7
-    }' 2>/dev/null || true)
+      \"max_tokens\": 128,
+      \"min_tokens\": 120,
+      \"temperature\": 0.7
+    }" 2>/dev/null || true)
   
   local end_ts
   end_ts=$(date +%s%3N)

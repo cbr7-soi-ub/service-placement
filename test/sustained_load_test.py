@@ -968,8 +968,8 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default="Qwen/Qwen3-4B-AWQ",
-        help="Model identifier",
+        default=os.getenv("VLLM_MODEL", "/models/Qwen3-4B-Instruct-2507"),
+        help="Model identifier (default: /models/Qwen3-4B-Instruct-2507)",
     )
     parser.add_argument(
         "--max-tokens",

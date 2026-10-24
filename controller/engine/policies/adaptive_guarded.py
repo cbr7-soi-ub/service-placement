@@ -315,9 +315,19 @@ class AdaptiveGuardedPolicy(BasePolicy):
                 else:
                     mobility_mn = 0.0
 
+            # If an explicit serving gNodeB association is requested on the workload,
+            # prioritize the matching node.
+            explicit_gnb_match = bool(
+                workload.associated_gnb_id and node.matches_gnb(workload.associated_gnb_id)
+            )
+            if explicit_gnb_match and mobility_mn == 0.0:
+                mobility_mn = 1.0
+
             # Locality stickiness: give existing hosting nodes a +0.15 affinity bonus
             # to prevent score ties from causing flapping/churn.
             affinity_bonus = 0.15 if node.name in curr_set else 0.0
+            if explicit_gnb_match:
+                affinity_bonus += 0.35
 
             # Combined score: Resource freeness (R_n) + Mobility locality (M_n) + affinity
             score = (self._resource_weight * resource_rn) + (self._mobility_weight * mobility_mn) + affinity_bonus
@@ -329,12 +339,27 @@ class AdaptiveGuardedPolicy(BasePolicy):
         # Placement Retention & Anti-Flapping:
         # 1. If scaling UP: Retain current healthy nodes, add highest-scoring new nodes up to target_replicas.
         # 2. If scaling DOWN: Retain highest-scoring subset of current nodes, mark worst for descheduling.
-        # 3. If NONE: Retain current healthy nodes to prevent disruptive pod destruction during steady-state.
+        # 3. If NONE: Retain current healthy nodes to prevent disruptive pod destruction during steady-state
+        #    (unless an explicit serving gNodeB handover target is specified via workload.associated_gnb_id).
         # 4. If cold start (no current nodes): Choose top-scoring nodes.
+        has_explicit_gnb = bool(workload.associated_gnb_id) and any(
+            n.matches_gnb(workload.associated_gnb_id) for n in gpu_nodes
+        )
+        allow_single_replica_handover = (
+            has_explicit_gnb
+            or self._max_replicas == 1
+            or self._mobility_weight > 0.35
+        )
         if curr_set:
             valid_curr = [node_name for node_name in (current_nodes or []) if any(n.name == node_name for n in gpu_nodes)]
-            if scale_direction == "NONE" and len(valid_curr) == target_replicas:
+            if (
+                scale_direction == "NONE"
+                and len(valid_curr) == target_replicas
+                and not allow_single_replica_handover
+            ):
                 chosen_nodes = valid_curr
+            elif scale_direction == "NONE" and allow_single_replica_handover:
+                chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
             elif scale_direction == "DOWN":
                 valid_curr_sorted = sorted(
                     valid_curr,

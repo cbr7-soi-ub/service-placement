@@ -6,7 +6,7 @@ metadata:
   labels:
     app: vllm-edge-inference
 spec:
-  replicas: 3
+  replicas: 1
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -33,7 +33,7 @@ spec:
             topologyKey: "kubernetes.io/hostname"
       terminationGracePeriodSeconds: 10
       nodeSelector:
-        hardware-type: gpu
+        site: core
 
       volumes:
       - name: dshm

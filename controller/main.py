@@ -12,6 +12,7 @@ import time
 from config.settings import (
     ControllerSettings,
     KubernetesSettings,
+    LMCacheSettings,
     PrometheusSettings,
     ResourceWeights,
     SaturationThresholds,
@@ -31,6 +32,7 @@ from engine.policies import (
 from engine.scorers.resource_headroom_scorer import ResourceHeadroomScorer
 from engine.scorers.traffic_locality_scorer import TrafficLocalityScorer
 from orchestrator.k8s_client import ActuationResult, KubernetesPlacementClient
+from orchestrator.kv_migrator import LMCacheKVMigrator
 from telemetry.base import MetricCollector
 from telemetry.mobility_collector import MobilityCollector, MobilityMetricsSnapshot
 from telemetry.prometheus_collector import PrometheusNodeCollector
@@ -168,9 +170,23 @@ class MECPlacementController:
             return policy_decision, actuation
 
         # 3. Fallback to Stage 1 (Filtering) -> Stage 2 (Scoring) -> Target Selection
+        try:
+            actual_pod_nodes = self._k8s_client.get_deployment_pod_nodes(
+                deployment_name=workload.name,
+                namespace=workload.namespace,
+            )
+        except Exception:
+            actual_pod_nodes = []
+
+        eval_workload = workload
+        if actual_pod_nodes and not workload.current_node:
+            from dataclasses import replace
+
+            eval_workload = replace(workload, current_node=actual_pod_nodes[0])
+
         decision = self._pipeline.evaluate(
             nodes=nodes,
-            workload=workload,
+            workload=eval_workload,
             slo_metrics=slo_snapshot.raw,
             mobility_metrics=mobility_snapshot.raw,
         )
@@ -436,7 +452,12 @@ def build_default_controller(
         .register_scorer(locality_scorer, weight=cfg.locality_scorer_weight)
     )
 
-    k8s_client = KubernetesPlacementClient(settings=cfg.kubernetes)
+    kv_migrator = (
+        LMCacheKVMigrator(settings=cfg.lmcache) if cfg.lmcache.enabled else None
+    )
+    k8s_client = KubernetesPlacementClient(
+        settings=cfg.kubernetes, kv_migrator=kv_migrator
+    )
 
     return MECPlacementController(
         settings=cfg,
@@ -771,6 +792,7 @@ def print_decision_summary(
 
 def parse_args() -> argparse.Namespace:
     default_k8s = KubernetesSettings()
+    default_lmcache = LMCacheSettings()
     parser = argparse.ArgumentParser(
         description="5G Two-Tier MEC Custom Placement & Scaling Controller"
     )
@@ -921,6 +943,34 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Explicit output path for cluster telemetry JSONL log",
     )
+    parser.add_argument(
+        "--enable-lmcache",
+        action="store_true",
+        default=os.getenv("LMCACHE_ENABLED", "1").lower() not in ("0", "false", "no"),
+        help="Enable proactive LMCache & Mooncake P2P KV-Cache migration during pod relocation (default: True)",
+    )
+    parser.add_argument(
+        "--disable-lmcache",
+        action="store_false",
+        dest="enable_lmcache",
+        help="Disable proactive LMCache KV-Cache migration during pod relocation",
+    )
+    parser.add_argument(
+        "--lmcache-coordinator-url",
+        default=os.getenv("LMCACHE_COORDINATOR_URL", "http://172.16.10.28:9300"),
+        help="LMCache Coordinator URL (default: http://172.16.10.28:9300)",
+    )
+    parser.add_argument(
+        "--lmcache-registry",
+        default=default_lmcache.registry_path,
+        help="Path to KV sessions JSON registry file (default: controller/config/sessions.json)",
+    )
+    parser.add_argument(
+        "--lmcache-verify-timeout",
+        type=float,
+        default=30.0,
+        help="Timeout in seconds for LMCache prefetch and directory verification (default: 30.0)",
+    )
     return parser.parse_args()
 
 
@@ -951,6 +1001,12 @@ def main() -> None:
             default_replicas=args.replicas,
             manifest_path=args.manifest,
             dry_run=args.dry_run,
+        ),
+        lmcache=LMCacheSettings(
+            enabled=args.enable_lmcache,
+            coordinator_url=args.lmcache_coordinator_url,
+            registry_path=args.lmcache_registry,
+            verify_timeout=args.lmcache_verify_timeout,
         ),
         poll_interval_seconds=args.poll_interval,
         resource_scorer_weight=args.resource_weight,

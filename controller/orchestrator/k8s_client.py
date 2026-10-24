@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 from kubernetes import client, config
@@ -14,6 +15,7 @@ import yaml
 
 from config.settings import KubernetesSettings
 from engine.models import Workload
+from orchestrator.kv_migrator import KVMigrationResult, KVSession, LMCacheKVMigrator
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +51,12 @@ class KubernetesPlacementClient:
         settings: KubernetesSettings | None = None,
         apps_v1: client.AppsV1Api | None = None,
         core_v1: client.CoreV1Api | None = None,
+        kv_migrator: LMCacheKVMigrator | None = None,
     ) -> None:
         self._settings = settings or KubernetesSettings()
         self._apps_v1 = apps_v1
         self._core_v1 = core_v1
+        self._kv_migrator = kv_migrator
         self._connected = False
 
         if self._apps_v1 is not None and self._core_v1 is not None:
@@ -413,6 +417,366 @@ class KubernetesPlacementClient:
                 message=msg,
             )
 
+    def migrate_deployment_with_kv(
+        self,
+        deployment_name: str,
+        source_node: str,
+        target_node: str,
+        namespace: str | None = None,
+        sessions: list[KVSession] | None = None,
+        dry_run: bool | None = None,
+        target_ready_timeout: float = 60.0,
+    ) -> ActuationResult:
+        """Execute proactive LMCache KV cache migration followed by node relocation."""
+        ns = namespace or self._settings.default_namespace
+        is_dry = self._settings.dry_run if dry_run is None else dry_run
+
+        if is_dry or not self._connected or self._apps_v1 is None or self._core_v1 is None:
+            mig_result = None
+            if self._kv_migrator is not None:
+                try:
+                    mig_result = self._kv_migrator.migrate_sessions(
+                        source_pod=f"{deployment_name}-source-pod",
+                        target_pod=f"{deployment_name}-target-pod",
+                        sessions=sessions,
+                        execute=False,
+                    )
+                except Exception as exc:
+                    logger.debug("Dry-run KV preflight preview error: %s", exc)
+
+            chunks_info = (
+                f" ({mig_result.total_expected_chunks} chunks previewed)"
+                if mig_result
+                else ""
+            )
+            msg = (
+                f"[DRY-RUN] [LMCACHE-KV-MIGRATION] Migrated '{ns}/{deployment_name}' "
+                f"from '{source_node}' to '{target_node}' with LMCache KV Cache{chunks_info}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="lmcache-kv-migration",
+                dry_run=True,
+                message=msg,
+            )
+
+        if self._kv_migrator is None:
+            logger.warning(
+                "LMCache KV Migrator not configured. Falling back to standard nodeSelector patch."
+            )
+            return self.patch_deployment_node_selector(
+                deployment_name=deployment_name,
+                target_node=target_node,
+                namespace=ns,
+            )
+
+        try:
+            # 1. Discover current active pod on source_node
+            pods = self._core_v1.list_namespaced_pod(
+                namespace=ns,
+                label_selector=f"app={deployment_name}",
+            )
+            source_pod_obj = next(
+                (
+                    p
+                    for p in pods.items
+                    if getattr(getattr(p, "spec", None), "node_name", None) == source_node
+                    and p.metadata.deletion_timestamp is None
+                ),
+                None,
+            )
+            if source_pod_obj is None:
+                source_pod_obj = next(
+                    (
+                        p
+                        for p in pods.items
+                        if getattr(getattr(p, "spec", None), "node_name", None)
+                        not in (None, target_node)
+                        and getattr(getattr(p, "status", None), "phase", None) == "Running"
+                        and p.metadata.deletion_timestamp is None
+                    ),
+                    None,
+                )
+
+            if (
+                source_pod_obj is None
+                or not source_pod_obj.metadata
+                or not source_pod_obj.metadata.name
+            ):
+                logger.warning(
+                    "[LMCACHE-KV-MIGRATION] Could not locate active source pod on '%s'. "
+                    "Falling back to standard RollingUpdate.",
+                    source_node,
+                )
+                return self.patch_deployment_node_selector(
+                    deployment_name=deployment_name,
+                    target_node=target_node,
+                    namespace=ns,
+                )
+
+            source_pod = source_pod_obj.metadata.name
+            source_pod_ip = getattr(getattr(source_pod_obj, "status", None), "pod_ip", None)
+            actual_source_node = (
+                getattr(getattr(source_pod_obj, "spec", None), "node_name", None)
+                or source_node
+            )
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Identified source pod '%s' on node '%s'.",
+                source_pod,
+                actual_source_node,
+            )
+
+            # Ensure source pod has active L1 KV session chunks warmed prior to migration
+            if isinstance(source_pod_ip, str) and source_pod_ip:
+                sessions = self._kv_migrator.ensure_source_sessions_warm(
+                    source_pod=source_pod,
+                    source_pod_ip=source_pod_ip,
+                    sessions=sessions,
+                )
+
+            # 2. Trigger controlled RollingUpdate to target_node with minReadySeconds=120 and maxUnavailable=0.
+            # Because maxUnavailable=0 and minReadySeconds=120, Kubernetes creates the new target pod on
+            # target_node (via maxSurge=1) and is forbidden from terminating source_pod for 120 seconds
+            # after target_pod becomes Ready—giving us a safe parallel window to migrate L1 KV chunks
+            # without needing a second template rollout during cutover.
+            patch_target: dict[str, Any] = {
+                "spec": {
+                    "replicas": 1,
+                    "minReadySeconds": 120,
+                    "strategy": {
+                        "type": "RollingUpdate",
+                        "rollingUpdate": {
+                            "maxSurge": 1,
+                            "maxUnavailable": 0,
+                        },
+                    },
+                    "template": {
+                        "spec": {
+                            "nodeSelector": {
+                                "hardware-type": "gpu",
+                                "site": None,
+                                self._settings.node_selector_key: target_node,
+                            },
+                        }
+                    },
+                }
+            }
+
+            self._apps_v1.patch_namespaced_deployment(
+                name=deployment_name,
+                namespace=ns,
+                body=patch_target,
+            )
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Launching target pod on '%s' (minReadySeconds=120 hold on source pod '%s')...",
+                target_node,
+                source_pod,
+            )
+
+            # 3. Wait for the new pod on target_node to become Ready
+            deadline = time.monotonic() + target_ready_timeout
+            target_pod_name: str | None = None
+            target_pod_ip: str | None = None
+
+            while time.monotonic() < deadline:
+                current_pods = self._core_v1.list_namespaced_pod(
+                    namespace=ns,
+                    label_selector=f"app={deployment_name}",
+                )
+                for p in current_pods.items:
+                    p_node = getattr(getattr(p, "spec", None), "node_name", None)
+                    p_phase = getattr(getattr(p, "status", None), "phase", None)
+                    p_name = getattr(getattr(p, "metadata", None), "name", None)
+                    p_ip = getattr(getattr(p, "status", None), "pod_ip", None)
+                    conditions = (
+                        getattr(getattr(p, "status", None), "conditions", []) or []
+                    )
+                    is_ready = any(
+                        getattr(c, "type", None) == "Ready"
+                        and getattr(c, "status", None) == "True"
+                        for c in conditions
+                    )
+                    if (
+                        p_node == target_node
+                        and p_name != source_pod
+                        and p_phase == "Running"
+                        and is_ready
+                        and p.metadata.deletion_timestamp is None
+                    ):
+                        target_pod_name = p_name
+                        target_pod_ip = p_ip if isinstance(p_ip, str) else None
+                        break
+                if target_pod_name:
+                    break
+                time.sleep(1.0)
+
+            if not target_pod_name:
+                err_msg = (
+                    f"Timed out after {target_ready_timeout:.0f}s waiting for target pod "
+                    f"to become Ready on '{target_node}'."
+                )
+                logger.error(
+                    "[LMCACHE-KV-MIGRATION] %s Reverting to 1 replica on source node.",
+                    err_msg,
+                )
+                # Revert back to 1 replica on source node
+                self._apps_v1.patch_namespaced_deployment(
+                    name=deployment_name,
+                    namespace=ns,
+                    body={
+                        "spec": {
+                            "replicas": 1,
+                            "minReadySeconds": 0,
+                            "template": {
+                                "spec": {
+                                    "nodeSelector": {
+                                        "hardware-type": "gpu",
+                                        "site": None,
+                                        self._settings.node_selector_key: actual_source_node,
+                                    }
+                                }
+                            },
+                        }
+                    },
+                )
+                return ActuationResult(
+                    success=False,
+                    workload_name=deployment_name,
+                    namespace=ns,
+                    target_node=target_node,
+                    mechanism="lmcache-kv-migration",
+                    dry_run=False,
+                    message=err_msg,
+                )
+
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Target pod '%s' is Ready on '%s'. Warming up LMCache heartbeat & checking registration...",
+                target_pod_name,
+                target_node,
+            )
+
+            # 4. Warm up target pod vLLM / LMCache heartbeat and wait for Coordinator registration
+            if target_pod_ip:
+                self._kv_migrator.warmup_pod_heartbeat(target_pod_ip)
+
+            coord_deadline = time.monotonic() + 15.0
+            registered = False
+            while time.monotonic() < coord_deadline:
+                if self._kv_migrator.is_instance_registered(target_pod_name):
+                    registered = True
+                    break
+                time.sleep(0.5)
+
+            if not registered:
+                logger.warning(
+                    "[LMCACHE-KV-MIGRATION] Target pod '%s' not yet in Coordinator /instances. Proceeding anyway...",
+                    target_pod_name,
+                )
+
+            # 5. Execute KV Cache Migration while source_pod is still held alive by minReadySeconds
+            mig_result = self._kv_migrator.migrate_sessions(
+                source_pod=source_pod,
+                target_pod=target_pod_name,
+                sessions=sessions,
+                execute=True,
+            )
+
+            if mig_result.status not in ("cache_verified", "skipped"):
+                err_msg = f"LMCache KV migration failed: {mig_result.error}"
+                logger.error("[LMCACHE-KV-MIGRATION] %s", err_msg)
+                if not self._kv_migrator._settings.fallback_on_failure:
+                    # Abort: revert deployment to source node and clean up target pod
+                    self._apps_v1.patch_namespaced_deployment(
+                        name=deployment_name,
+                        namespace=ns,
+                        body={
+                            "spec": {
+                                "replicas": 1,
+                                "minReadySeconds": 0,
+                                "template": {
+                                    "spec": {
+                                        "nodeSelector": {
+                                            "hardware-type": "gpu",
+                                            "site": None,
+                                            self._settings.node_selector_key: actual_source_node,
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    )
+                    self._core_v1.delete_namespaced_pod(
+                        name=target_pod_name, namespace=ns
+                    )
+                    return ActuationResult(
+                        success=False,
+                        workload_name=deployment_name,
+                        namespace=ns,
+                        target_node=target_node,
+                        mechanism="lmcache-kv-migration",
+                        dry_run=False,
+                        message=err_msg,
+                    )
+                logger.warning(
+                    "[LMCACHE-KV-MIGRATION] Fallback enabled: proceeding with cold cutover to target pod."
+                )
+
+            # 6. Cutover traffic: Clear minReadySeconds=0 (without mutating spec.template!) and delete source_pod
+            cutover_patch = {
+                "spec": {
+                    "replicas": 1,
+                    "minReadySeconds": 0,
+                }
+            }
+            self._apps_v1.patch_namespaced_deployment(
+                name=deployment_name,
+                namespace=ns,
+                body=cutover_patch,
+            )
+
+            try:
+                self._core_v1.delete_namespaced_pod(name=source_pod, namespace=ns)
+                logger.info(
+                    "[LMCACHE-KV-MIGRATION] Deleted source pod '%s' on '%s'.",
+                    source_pod,
+                    actual_source_node,
+                )
+            except Exception as del_exc:
+                logger.debug("Source pod deletion notice: %s", del_exc)
+
+            success_msg = (
+                f"Successfully migrated '{ns}/{deployment_name}' from '{source_node}' to '{target_node}' "
+                f"with LMCache KV Cache ({mig_result.total_verified_chunks} chunks verified, "
+                f"{mig_result.estimated_prefix_mib:.2f} MiB in {mig_result.migration_wall_ms:.1f}ms)."
+            )
+            logger.info("[LMCACHE-KV-MIGRATION] %s", success_msg)
+            return ActuationResult(
+                success=True,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="lmcache-kv-migration",
+                dry_run=False,
+                message=success_msg,
+            )
+
+        except Exception as exc:
+            msg = f"Unexpected error during KV migration of '{ns}/{deployment_name}': {exc}"
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=deployment_name,
+                namespace=ns,
+                target_node=target_node,
+                mechanism="lmcache-kv-migration",
+                dry_run=False,
+                message=msg,
+            )
+
     def bind_pod_to_node(
         self,
         pod_name: str,
@@ -485,6 +849,18 @@ class KubernetesPlacementClient:
                 target_node=target_node,
                 namespace=workload.namespace,
             )
+        if self._kv_migrator and self._kv_migrator.enabled:
+            current_nodes = self.get_deployment_pod_nodes(
+                deployment_name=workload.name,
+                namespace=workload.namespace,
+            )
+            if current_nodes and current_nodes[0] != target_node:
+                return self.migrate_deployment_with_kv(
+                    deployment_name=workload.name,
+                    source_node=current_nodes[0],
+                    target_node=target_node,
+                    namespace=workload.namespace,
+                )
         return self.patch_deployment_node_selector(
             deployment_name=workload.name,
             target_node=target_node,
@@ -713,7 +1089,9 @@ class KubernetesPlacementClient:
         raw_selector = getattr(getattr(getattr(current_dep, "spec", None), "template", None), "spec", None)
         raw_node_selector = getattr(raw_selector, "node_selector", None) if raw_selector else None
         current_selector = raw_node_selector if isinstance(raw_node_selector, dict) else {}
-        has_hostname_pin = bool(current_selector.get(self._settings.node_selector_key))
+        has_hostname_pin = bool(current_selector.get(self._settings.node_selector_key)) or bool(
+            current_selector.get("site")
+        )
 
         # Check if nodeAffinity has a restrictive requiredDuringScheduling term that blocks multi-node scaling
         has_restrictive_node_affinity = False
@@ -731,11 +1109,35 @@ class KubernetesPlacementClient:
                             has_restrictive_node_affinity = True
 
         if curr_replicas == target_replicas and scale_direction == "NONE":
-            # If an explicit single-replica hostname pin exists and target node changed, patch nodeSelector
+            # If an explicit single-replica hostname pin exists (or KV migrator is enabled) and target node changed
             if target_replicas == 1 and target_nodes:
                 new_target = target_nodes[0]
                 curr_target = current_selector.get(self._settings.node_selector_key)
+                if curr_target is None and self._kv_migrator and self._kv_migrator.enabled:
+                    site_val = current_selector.get("site")
+                    if site_val == "core":
+                        curr_target = "core-5g"
+                    elif site_val:
+                        curr_target = site_val
+                    elif deschedule_nodes:
+                        curr_target = deschedule_nodes[0]
+                    else:
+                        active_nodes = self.get_deployment_pod_nodes(dep_name, ns)
+                        if active_nodes:
+                            curr_target = active_nodes[0]
                 if curr_target is not None and curr_target != new_target:
+                    if self._kv_migrator and self._kv_migrator.enabled:
+                        logger.info(
+                            "[MIGRATION] Target node changed from '%s' to '%s' with LMCache KV Migration enabled...",
+                            curr_target,
+                            new_target,
+                        )
+                        return self.migrate_deployment_with_kv(
+                            deployment_name=dep_name,
+                            source_node=curr_target,
+                            target_node=new_target,
+                            namespace=ns,
+                        )
                     logger.info(
                         "[MIGRATION] Target node changed from '%s' to '%s'. Patching Deployment nodeSelector...",
                         curr_target,
@@ -803,6 +1205,8 @@ class KubernetesPlacementClient:
                     "hardware-type": "gpu",
                     self._settings.node_selector_key: None,
                 }
+                if "site" in current_selector:
+                    template_spec["nodeSelector"]["site"] = None
             if has_restrictive_node_affinity:
                 template_spec["affinity"] = {
                     "nodeAffinity": {
