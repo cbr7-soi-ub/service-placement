@@ -559,6 +559,50 @@ class TestK8sKVOrchestration(unittest.TestCase):
             namespace="services",
         )
 
+    def test_migrate_deployment_with_kv_timeout_reverts_original_selector(self) -> None:
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+
+        current_dep = MagicMock()
+        current_dep.spec.replicas = 1
+        current_dep.spec.template.spec.node_selector = {"hardware-type": "gpu", "site": "core"}
+        mock_apps_v1.read_namespaced_deployment.return_value = current_dep
+
+        src_pod = MagicMock()
+        src_pod.metadata.name = "vllm-pod-src"
+        src_pod.metadata.deletion_timestamp = None
+        src_pod.spec.node_name = "core-5g"
+        src_pod.status.phase = "Running"
+        mock_core_v1.list_namespaced_pod.return_value.items = [src_pod]
+
+        settings = KubernetesSettings(default_namespace="services", dry_run=False)
+        migrator = LMCacheKVMigrator(settings=LMCacheSettings(enabled=True))
+        client = KubernetesPlacementClient(
+            settings=settings,
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+            kv_migrator=migrator,
+        )
+        client._connected = True
+
+        res = client.migrate_deployment_with_kv(
+            deployment_name="vllm-edge-inference",
+            source_node="core-5g",
+            target_node="gnb-2",
+            namespace="services",
+            target_ready_timeout=0.01,
+        )
+
+        self.assertFalse(res.success)
+        self.assertIn("Timed out after 0s waiting for target pod", res.message)
+        # Verify it reverted with original node_selector
+        last_patch = mock_apps_v1.patch_namespaced_deployment.call_args_list[-1]
+        reverted_body = last_patch.kwargs["body"]
+        self.assertEqual(
+            reverted_body["spec"]["template"]["spec"]["nodeSelector"],
+            {"hardware-type": "gpu", "site": "core"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

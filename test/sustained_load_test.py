@@ -253,7 +253,7 @@ async def send_streaming_request(
     upf_site = "unknown"
     error_msg = ""
 
-    expected_min_tokens = int(payload.get("min_tokens") or payload.get("max_tokens") or 128)
+    expected_min_tokens = int(payload.get("min_tokens") or payload.get("max_tokens") or 256)
     client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0, sock_read=10.0)
 
     try:

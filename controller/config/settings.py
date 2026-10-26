@@ -150,6 +150,7 @@ class LMCacheSettings:
     cache_salt: str = ""
     world_size: int = 1
     fallback_on_failure: bool = True
+    target_ready_timeout: float = 180.0
 
 
 @dataclass(frozen=True)

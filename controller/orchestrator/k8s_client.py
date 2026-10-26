@@ -425,7 +425,7 @@ class KubernetesPlacementClient:
         namespace: str | None = None,
         sessions: list[KVSession] | None = None,
         dry_run: bool | None = None,
-        target_ready_timeout: float = 60.0,
+        target_ready_timeout: float = 180.0,
     ) -> ActuationResult:
         """Execute proactive LMCache KV cache migration followed by node relocation."""
         ns = namespace or self._settings.default_namespace
@@ -540,6 +540,24 @@ class KubernetesPlacementClient:
                         sessions=sessions,
                     )
 
+            original_node_selector: dict[str, Any] | None = None
+            try:
+                curr_dep = self._apps_v1.read_namespaced_deployment(
+                    name=deployment_name, namespace=ns
+                )
+                raw_spec = getattr(curr_dep, "spec", None)
+                raw_tmpl = getattr(raw_spec, "template", None) if raw_spec else None
+                raw_tmpl_spec = getattr(raw_tmpl, "spec", None) if raw_tmpl else None
+                raw_sel = (
+                    getattr(raw_tmpl_spec, "node_selector", None)
+                    if raw_tmpl_spec
+                    else None
+                )
+                if isinstance(raw_sel, dict):
+                    original_node_selector = dict(raw_sel)
+            except Exception as read_exc:
+                logger.debug("Could not read original nodeSelector before migration: %s", read_exc)
+
             # 2. Trigger controlled RollingUpdate to target_node with minReadySeconds=120 and maxUnavailable=0.
             # Because maxUnavailable=0 and minReadySeconds=120, Kubernetes creates the new target pod on
             # target_node (via maxSurge=1) and is forbidden from terminating source_pod for 120 seconds
@@ -580,7 +598,16 @@ class KubernetesPlacementClient:
             )
 
             # 3. Wait for the new pod on target_node to become Ready
-            deadline = time.monotonic() + target_ready_timeout
+            ready_timeout = (
+                target_ready_timeout
+                if target_ready_timeout is not None
+                else getattr(
+                    getattr(self._kv_migrator, "_settings", None),
+                    "target_ready_timeout",
+                    180.0,
+                )
+            )
+            deadline = time.monotonic() + ready_timeout
             target_pod_name: str | None = None
             target_pod_ip: str | None = None
 
@@ -618,7 +645,7 @@ class KubernetesPlacementClient:
 
             if not target_pod_name:
                 err_msg = (
-                    f"Timed out after {target_ready_timeout:.0f}s waiting for target pod "
+                    f"Timed out after {ready_timeout:.0f}s waiting for target pod "
                     f"to become Ready on '{target_node}'."
                 )
                 logger.error(
@@ -626,6 +653,15 @@ class KubernetesPlacementClient:
                     err_msg,
                 )
                 # Revert back to 1 replica on source node
+                revert_selector = (
+                    original_node_selector
+                    if original_node_selector is not None
+                    else {
+                        "hardware-type": "gpu",
+                        "site": None,
+                        self._settings.node_selector_key: actual_source_node,
+                    }
+                )
                 self._apps_v1.patch_namespaced_deployment(
                     name=deployment_name,
                     namespace=ns,
@@ -635,16 +671,28 @@ class KubernetesPlacementClient:
                             "minReadySeconds": 0,
                             "template": {
                                 "spec": {
-                                    "nodeSelector": {
-                                        "hardware-type": "gpu",
-                                        "site": None,
-                                        self._settings.node_selector_key: actual_source_node,
-                                    }
+                                    "nodeSelector": revert_selector,
                                 }
                             },
                         }
                     },
                 )
+                # Clean up any lingering target or pending pod on target_node
+                try:
+                    lingering_pods = self._core_v1.list_namespaced_pod(
+                        namespace=ns,
+                        label_selector=f"app={deployment_name}",
+                    )
+                    for lp in lingering_pods.items:
+                        lp_node = getattr(getattr(lp, "spec", None), "node_name", None)
+                        lp_name = getattr(getattr(lp, "metadata", None), "name", None)
+                        lp_phase = getattr(getattr(lp, "status", None), "phase", None)
+                        if lp_name and lp_name != source_pod:
+                            if lp_node == target_node or lp_phase == "Pending":
+                                self._core_v1.delete_namespaced_pod(name=lp_name, namespace=ns)
+                except Exception as clean_exc:
+                    logger.debug("Error cleaning up pods on revert: %s", clean_exc)
+
                 return ActuationResult(
                     success=False,
                     workload_name=deployment_name,
@@ -692,6 +740,15 @@ class KubernetesPlacementClient:
                 logger.error("[LMCACHE-KV-MIGRATION] %s", err_msg)
                 if not self._kv_migrator._settings.fallback_on_failure:
                     # Abort: revert deployment to source node and clean up target pod
+                    revert_selector = (
+                        original_node_selector
+                        if original_node_selector is not None
+                        else {
+                            "hardware-type": "gpu",
+                            "site": None,
+                            self._settings.node_selector_key: actual_source_node,
+                        }
+                    )
                     self._apps_v1.patch_namespaced_deployment(
                         name=deployment_name,
                         namespace=ns,
@@ -701,11 +758,7 @@ class KubernetesPlacementClient:
                                 "minReadySeconds": 0,
                                 "template": {
                                     "spec": {
-                                        "nodeSelector": {
-                                            "hardware-type": "gpu",
-                                            "site": None,
-                                            self._settings.node_selector_key: actual_source_node,
-                                        }
+                                        "nodeSelector": revert_selector,
                                     }
                                 },
                             }

@@ -141,7 +141,7 @@ results.sort(key=lambda x: x[0])
 n = len(results)
 
 print("\n" + "="*65)
-print("              LOAD TESTING SUMMARY REPORT (128 TOKENS)           ")
+print("              LOAD TESTING SUMMARY REPORT (256 TOKENS)           ")
 print("="*65)
 print(f"Total Requests Sent     : {success + failed}")
 print(f"Successful (HTTP 200)   : {success}")
