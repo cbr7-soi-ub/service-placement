@@ -65,7 +65,11 @@ class MECPlacementController:
         )
 
     def reconcile_once(
-        self, workload: Workload
+        self,
+        workload: Workload,
+        iteration: int | None = None,
+        poll_interval: float | None = None,
+        print_summary: bool = False,
     ) -> tuple[PolicyDecision | PlacementResult, ActuationResult | None]:
         """Run one closed-loop placement & scaling evaluation and actuate if required."""
         # 1. Collect infrastructure, SLO, and mobility telemetry
@@ -112,8 +116,26 @@ class MECPlacementController:
                 and set(actual_pod_nodes) != set(policy_decision.target_nodes)
             )
             deschedule_needed = bool(policy_decision.deschedule_nodes)
+            mutation_needed = (
+                scale_needed
+                or cold_start
+                or replicas_mismatched
+                or placement_needed
+                or deschedule_needed
+            )
 
-            if scale_needed or cold_start or replicas_mismatched or placement_needed or deschedule_needed:
+            # Print decision dashboard table BEFORE actuation begins so the operator
+            # immediately sees why a migration, scaling, or placement decision was made.
+            if print_summary:
+                print_policy_decision_summary(
+                    decision=policy_decision,
+                    actuation=None,
+                    iteration=iteration,
+                    poll_interval=poll_interval,
+                    is_pending_actuation=mutation_needed,
+                )
+
+            if mutation_needed:
                 actuation = self._k8s_client.actuate_policy_decision(
                     workload=workload,
                     target_replicas=policy_decision.target_replicas,
@@ -122,6 +144,8 @@ class MECPlacementController:
                     deschedule_nodes=policy_decision.deschedule_nodes,
                     node_scores=policy_decision.node_scores,
                 )
+                if print_summary and actuation is not None:
+                    print_actuation_outcome(actuation)
             else:
                 actuation = None
 
@@ -199,6 +223,8 @@ class MECPlacementController:
                 decision.reason,
             )
             actuation = None
+            if print_summary:
+                print_decision_summary(decision, actuation=None)
         elif not decision.rescheduled:
             logger.info(
                 "No placement mutation needed for '%s/%s': %s",
@@ -207,11 +233,17 @@ class MECPlacementController:
                 decision.reason,
             )
             actuation = None
+            if print_summary:
+                print_decision_summary(decision, actuation=None)
         else:
+            if print_summary:
+                print_decision_summary(decision, actuation=None)
             actuation = self._k8s_client.place_workload(
                 workload=workload,
                 target_node=decision.selected_node.name,
             )
+            if print_summary and actuation is not None:
+                print_actuation_outcome(actuation)
 
         # Record pipeline snapshot
         try:
@@ -367,7 +399,12 @@ class MECPlacementController:
         while max_iterations is None or iteration < max_iterations:
             iteration += 1
             logger.info("=== Control Loop Iteration #%d ===", iteration)
-            decision, actuation = self.reconcile_once(current_workload)
+            decision, actuation = self.reconcile_once(
+                current_workload,
+                iteration=iteration,
+                poll_interval=self._settings.poll_interval_seconds,
+                print_summary=True,
+            )
 
             # Persist cluster telemetry and pod placement to JSONL
             if telemetry_path and getattr(self, "_last_snapshot", None):
@@ -378,7 +415,6 @@ class MECPlacementController:
                     tf.write(json.dumps(snapshot) + "\n")
 
             if isinstance(decision, PolicyDecision):
-                print_policy_decision_summary(decision, actuation)
                 if (
                     decision.target_nodes
                     and (actuation is None or actuation.success)
@@ -391,7 +427,6 @@ class MECPlacementController:
                         target_kind=current_workload.target_kind,
                     )
             else:
-                print_decision_summary(decision, actuation)
                 if (
                     decision.feasible
                     and decision.selected_node is not None
@@ -499,6 +534,7 @@ def print_policy_decision_summary(
     actuation: ActuationResult | None = None,
     iteration: int | None = None,
     poll_interval: float | None = None,
+    is_pending_actuation: bool = False,
 ) -> None:
     """Render a structured, dashboard-styled terminal report for policy decisions."""
     W = 94  # Inner width between borders (Total width = 96)
@@ -725,12 +761,34 @@ def print_policy_decision_summary(
     print(_box_line(scale_summary))
     target_summary = f"  • Placement Target : {decision.target_nodes} ({decision.placement_reason})"
     print(_box_line(target_summary))
-    if actuation is not None:
+    if is_pending_actuation:
+        act_summary = f"  • Actuation Status : ⏳ Initiating Kubernetes mutation / LMCache KV migration to {decision.target_nodes}..."
+    elif actuation is not None:
         status_sym = "✓" if actuation.success else "✗"
         act_summary = f"  • Actuation Result : {status_sym} {actuation.message}"
     else:
         act_summary = "  • Actuation Result : ✓ No mutation needed (current deployment state matches optimal target)"
     print(_box_line(act_summary))
+    print(bot_b + "\n")
+
+
+def print_actuation_outcome(actuation: ActuationResult) -> None:
+    """Render a structured terminal card showing the outcome of Kubernetes actuation."""
+    W = 94
+    top_b = "┌" + ("─" * W) + "┐"
+    div_b = "├" + ("─" * W) + "┤"
+    bot_b = "└" + ("─" * W) + "┘"
+    status_sym = "✓ SUCCESS" if actuation.success else "✗ FAILED"
+    title = f"KUBERNETES ACTUATION EXECUTION OUTCOME  •  [{status_sym}]"
+    print("\n" + top_b)
+    print(_box_line(f"{title:^{W-2}}"))
+    print(div_b)
+    target_info = (
+        f"  • Workload / Target : {actuation.namespace}/{actuation.workload_name} -> "
+        f"'{actuation.target_node}' (Mechanism: {actuation.mechanism})"
+    )
+    print(_box_line(target_info))
+    print(_box_line(f"  • Execution Details : {actuation.message}"))
     print(bot_b + "\n")
 
 
