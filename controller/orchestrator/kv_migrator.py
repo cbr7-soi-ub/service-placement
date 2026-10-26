@@ -495,57 +495,73 @@ class LMCacheKVMigrator:
                     except Exception as l_err:
                         logger.debug("[KV Migrator] Root chunk check error for %s: %s", h, l_err)
 
-                # Step B: For each root, iteratively chain remaining matching chunks
+                # Step B: For each root, find all branches extending from that root
                 for root in roots:
                     chain_tokens = list(root["token_ids"])
                     chain_hashes = [root["key"]["chunk_hash_hex"]]
-                    extended = True
-                    while extended and unmatched:
-                        extended = False
-                        for cand_h, cand_r in list(unmatched.items()):
-                            test_tokens = chain_tokens + cand_r["token_ids"]
-                            try:
-                                l = self.lookup(
-                                    model_name, test_tokens, cache_salt=self._settings.cache_salt
+                    branches_found = 0
+
+                    for cand_h, cand_r in list(unmatched.items()):
+                        cand_tokens = cand_r.get("token_ids", [])
+                        test_tokens = chain_tokens + cand_tokens
+                        try:
+                            l = self.lookup(
+                                model_name, test_tokens, cache_salt=self._settings.cache_salt
+                            )
+                            if (
+                                l.get("chunks", 0) >= 2
+                                and l.get("results", [{}])[-1].get("key", {}).get("chunk_hash_hex") == cand_h
+                            ):
+                                idx += 1
+                                sessions.append(
+                                    KVSession(
+                                        ue_id=f"live-cache-{idx}",
+                                        cache_model=model_name,
+                                        tokens=test_tokens,
+                                        chunk_size=self._settings.chunk_size,
+                                        expected_chunks=len(test_tokens) // self._settings.chunk_size,
+                                    )
                                 )
-                                expected_chunks = len(chain_hashes) + 1
-                                if (
-                                    l.get("chunks", 0) == expected_chunks
-                                    and l.get("results", [{}])[-1].get("key", {}).get("chunk_hash_hex") == cand_h
-                                ):
-                                    chain_tokens = test_tokens
-                                    chain_hashes.append(cand_h)
-                                    del unmatched[cand_h]
-                                    extended = True
-                                    break
-                            except Exception:
-                                pass
+                                del unmatched[cand_h]
+                                branches_found += 1
+                        except Exception:
+                            pass
 
-                    idx += 1
-                    sessions.append(
-                        KVSession(
-                            ue_id=f"live-cache-{idx}",
-                            cache_model=model_name,
-                            tokens=chain_tokens,
-                            chunk_size=self._settings.chunk_size,
-                            expected_chunks=max(1, len(chain_tokens) // self._settings.chunk_size),
-                        )
-                    )
-
-                # Step C: Any orphan chunks that could not be chained
-                for orphan_h, orphan_r in unmatched.items():
-                    toks = orphan_r.get("token_ids", [])
-                    if toks:
+                    # If no child branches attached to this root, or root itself is standalone, add root session
+                    if branches_found == 0:
                         idx += 1
                         sessions.append(
                             KVSession(
                                 ue_id=f"live-cache-{idx}",
                                 cache_model=model_name,
-                                tokens=toks,
+                                tokens=chain_tokens,
                                 chunk_size=self._settings.chunk_size,
-                                expected_chunks=max(1, len(toks) // self._settings.chunk_size),
+                                expected_chunks=max(1, len(chain_tokens) // self._settings.chunk_size),
                             )
                         )
+
+                # Step C: Any orphan chunks that could not be chained
+                # Only include if they actually resolve to at least 1 valid chunk on source_pod
+                for orphan_h, orphan_r in list(unmatched.items()):
+                    toks = orphan_r.get("token_ids", [])
+                    if toks:
+                        try:
+                            src_chk = self.count_pod_l1_chunks(
+                                source_pod, model_name, toks, self._settings.cache_salt
+                            )
+                        except Exception:
+                            src_chk = 0
+                        if src_chk >= 1:
+                            idx += 1
+                            sessions.append(
+                                KVSession(
+                                    ue_id=f"live-cache-{idx}",
+                                    cache_model=model_name,
+                                    tokens=toks,
+                                    chunk_size=self._settings.chunk_size,
+                                    expected_chunks=max(1, len(toks) // self._settings.chunk_size),
+                                )
+                            )
 
             logger.info(
                 "[KV Migrator] Discovered %d live session prefix(es) on source pod '%s'.",
@@ -709,6 +725,8 @@ class LMCacheKVMigrator:
 
         # 2. Inspect chunk counts on source and target
         session_reports: list[dict[str, Any]] = []
+        valid_count = 0
+        last_failure = ""
         for s in sessions:
             expected = s.expected_chunks
             src_count = self.count_pod_l1_chunks(
@@ -733,13 +751,20 @@ class LMCacheKVMigrator:
             }
             session_reports.append(report)
 
-            if src_count < expected:
-                return (
-                    False,
+            if src_count >= expected:
+                valid_count += 1
+            else:
+                last_failure = (
                     f"Session '{s.ue_id}': source pod only has {src_count}/{expected} chunks. "
-                    "Cache may have been evicted or source pod restarted.",
-                    session_reports,
+                    "Cache may have been evicted or source pod restarted."
                 )
+
+        if valid_count == 0:
+            return (
+                False,
+                last_failure or "Preflight failed: 0 sessions have complete chunks on source pod.",
+                session_reports,
+            )
 
         return True, "Preflight successful: all source chunks verified.", session_reports
 
@@ -811,8 +836,12 @@ class LMCacheKVMigrator:
                 source_pod, target_pod, sess_list
             )
             res.sessions = reports
-            res.total_expected_chunks = sum(s.expected_chunks for s in sess_list)
-            if not ok:
+            res.total_expected_chunks = sum(
+                s.expected_chunks
+                for s, r in zip(sess_list, res.sessions)
+                if r.get("source_before", 0) >= s.expected_chunks
+            )
+            if not ok or res.total_expected_chunks == 0:
                 res.status = "failed"
                 res.error = preflight_msg
                 logger.warning("[KV Migrator] Preflight failed: %s", preflight_msg)
@@ -832,6 +861,17 @@ class LMCacheKVMigrator:
         start_time = time.perf_counter()
 
         for s, report in zip(sess_list, res.sessions):
+            # Skip any session that was incomplete on source pod
+            if report.get("source_before", 0) < s.expected_chunks:
+                report.update(
+                    {
+                        "action": "skipped_source_incomplete",
+                        "prefetch_ms": 0.0,
+                        "target_after": report.get("target_before", 0),
+                    }
+                )
+                continue
+
             # Idempotency check: if target already has all chunks, skip transfer
             if report["target_before"] == s.expected_chunks:
                 report.update(
@@ -895,7 +935,9 @@ class LMCacheKVMigrator:
 
         res.migration_wall_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
         res.total_verified_chunks = sum(
-            r.get("target_after", 0) for r in res.sessions
+            r.get("target_after", 0)
+            for s, r in zip(sess_list, res.sessions)
+            if r.get("source_before", 0) >= s.expected_chunks
         )
 
         if res.total_verified_chunks < res.total_expected_chunks:
