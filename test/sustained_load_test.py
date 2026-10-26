@@ -88,28 +88,37 @@ def build_chat_payload(
     temperature: float = 0.7,
 ) -> dict[str, Any]:
     """Construct a standardized chat completions payload."""
-    if prompt_type == "long":
-        user_content = (
-            "You are an edge AI analytics supervisor evaluating system telemetry across "
-            "five distributed 5G Radio Access Network sites. Site gnb-1 reports 42 active UEs "
-            "with CQI averaging 12 and PDU session latency of 8.2ms. Site gnb-2 reports 88 active UEs "
-            "with CQI averaging 7 and PDU session latency of 22.4ms with packet drops on N3. "
-            "Site gnb-3 reports thermal throttling on the edge GPU server with ambient temp 38C. "
-            "Provide an in-depth 5-stage root-cause analysis, traffic offload plan, and GPU re-balancing "
-            "schedule with concrete migration milestones."
-        )
-    else:
-        user_content = (
-            "An edge sensor telemetry alert indicates high thermal throttling on worker node "
-            "edge-02. Provide a 4-step immediate mitigation plan in exactly 100 words."
-        )
+    user_content = (
+        "CRITICAL 5G MEC INCIDENT TELEMETRY REPORT:\n"
+        "- Node edge-02 (Site gnb-2): Thermal throttling threshold reached at 88C; GPU temperature is critical. "
+        "PCIe bus saturation at 94%, NVLink peer memory bandwidth throttled to 12 GB/s, and vLLM token generation "
+        "latency P99 degraded to 420ms (SLO violation target < 200ms). Active PDU sessions: 88 connected UEs, "
+        "CQI averaging 7.1, with 3.8% packet loss across the N3 interface.\n"
+        "- Node edge-01 (Site gnb-1): Available headroom - CPU 28% utilized, GPU VRAM 35% utilized (8.4 GB free), "
+        "ambient temperature 24C, active PDU sessions: 42 UEs with CQI averaging 12.4 and N3 latency 8.2ms.\n"
+        "- Node edge-03 (Site gnb-3): Available headroom - CPU 41% utilized, GPU VRAM 52% utilized (6.1 GB free), "
+        "ambient temperature 27C, active PDU sessions: 35 UEs with CQI averaging 11.8.\n"
+        "- Core UPF Router: Backhaul aggregate throughput saturated at 9.4 Gbps across N6 data network. "
+        "Jitter spikes exceeding 18ms detected on ultra-reliable low-latency communication (URLLC) slices serving "
+        "autonomous automated guided vehicles (AGVs).\n\n"
+        "OPERATIONAL DIRECTIVE:\n"
+        "Provide an immediate, actionable 5-stage emergency response and mitigation plan:\n"
+        "1. Proactive traffic steering and UE handover triggers across gNB cells.\n"
+        "2. Workload migration sequence using LMCache P2P KV-cache transfer to preserve LLM session context without recomputation.\n"
+        "3. GPU and CPU resource headroom re-balancing to ensure zero packet drop.\n"
+        "4. URLLC queue priority and QoS flow enforcement rules on UPF N3/N6 interfaces.\n"
+        "5. Automated health check verification and post-incident recovery criteria."
+    )
 
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {
                 "role": "system",
-                "content": "You are a real-time 5G MEC edge intelligence controller.",
+                "content": (
+                    "You are a real-time 5G MEC edge intelligence controller supervising multi-access edge computing nodes, "
+                    "UPF user plane function offloading, and autonomous workload orchestration."
+                ),
             },
             {"role": "user", "content": user_content},
         ],
@@ -974,14 +983,14 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=128,
-        help="Max output tokens generated per request (default: 128)",
+        default=256,
+        help="Max output tokens generated per request (default: 256)",
     )
     parser.add_argument(
         "--min-tokens",
         type=int,
-        default=120,
-        help="Min output tokens generated per request (default: 120)",
+        default=240,
+        help="Min output tokens generated per request (default: 240)",
     )
     parser.add_argument(
         "--prompt-type",

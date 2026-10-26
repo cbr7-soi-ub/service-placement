@@ -131,15 +131,6 @@ class KubernetesSettings:
     dry_run: bool = False
 
 
-def _resolve_default_lmcache_registry() -> str:
-    """Resolve default LMCache sessions registry path inside controller/config/sessions.json."""
-    env_path = os.getenv("LMCACHE_REGISTRY_PATH")
-    if env_path:
-        return env_path
-    base_dir = os.path.dirname(__file__)
-    return os.path.abspath(os.path.join(base_dir, "sessions.json"))
-
-
 @dataclass(frozen=True)
 class LMCacheSettings:
     """LMCache & Mooncake P2P KV-Cache migration settings."""
@@ -147,11 +138,11 @@ class LMCacheSettings:
     enabled: bool = True
     coordinator_url: str = field(
         default_factory=lambda: os.getenv(
-            "LMCACHE_COORDINATOR_URL", "http://172.16.10.28:9300"
+            "LMCACHE_COORDINATOR_URL", "http://10.34.211.194:30930"
         )
     )
     registry_path: str | None = field(
-        default_factory=_resolve_default_lmcache_registry
+        default_factory=lambda: os.getenv("LMCACHE_REGISTRY_PATH", None)
     )
     chunk_size: int = 256
     kv_bytes_per_token: int = 147456

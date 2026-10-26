@@ -42,6 +42,7 @@ spec:
   ports:
   - port: 9300
     targetPort: 9300
+    nodePort: 30930
     name: coord
-  type: ClusterIP
+  type: NodePort
 

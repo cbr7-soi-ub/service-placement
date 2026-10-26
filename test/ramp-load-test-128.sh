@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 5G AI Edge: Stepped Ramping Load Test (128 Tokens)
+# 5G AI Edge: Stepped Ramping Load Test (256 Tokens)
 # Fires concurrent bursts in increasing stages: 5 -> 10 -> 20 -> 50 -> 100 -> 200 -> 300
 #
 # Usage via nr-binder:
@@ -40,7 +40,7 @@ cleanup() {
 trap cleanup SIGINT SIGTERM EXIT
 
 echo "================================================================="
-echo "   5G AI EDGE STEPPED RAMPING STRESS TEST (128 TOKENS)           "
+echo "   5G AI EDGE STEPPED RAMPING STRESS TEST (256 TOKENS)           "
 echo "================================================================="
 echo "   Target URL    : ${VLLM_URL}"
 echo "   Ramp Stages   : ${STAGES_STR} concurrent requests"
@@ -66,15 +66,15 @@ send_burst_request() {
       \"messages\": [
         {
           \"role\": \"system\",
-          \"content\": \"You are a real-time 5G MEC edge intelligence controller.\"
+          \"content\": \"You are a real-time 5G MEC edge intelligence controller supervising multi-access edge computing nodes, UPF user plane function offloading, and autonomous workload orchestration.\"
         },
         {
           \"role\": \"user\",
-          \"content\": \"An edge sensor telemetry alert indicates high thermal throttling on worker node edge-02. Provide a 4-step immediate mitigation plan in exactly 100 words.\"
+          \"content\": \"CRITICAL 5G MEC INCIDENT TELEMETRY REPORT:\n- Node edge-02 (Site gnb-2): Thermal throttling threshold reached at 88C; GPU temperature is critical. PCIe bus saturation at 94%, NVLink peer memory bandwidth throttled to 12 GB/s, and vLLM token generation latency P99 degraded to 420ms (SLO violation target < 200ms). Active PDU sessions: 88 connected UEs, CQI averaging 7.1, with 3.8% packet loss across the N3 interface.\n- Node edge-01 (Site gnb-1): Available headroom - CPU 28% utilized, GPU VRAM 35% utilized (8.4 GB free), ambient temperature 24C, active PDU sessions: 42 UEs with CQI averaging 12.4 and N3 latency 8.2ms.\n- Node edge-03 (Site gnb-3): Available headroom - CPU 41% utilized, GPU VRAM 52% utilized (6.1 GB free), ambient temperature 27C, active PDU sessions: 35 UEs with CQI averaging 11.8.\n- Core UPF Router: Backhaul aggregate throughput saturated at 9.4 Gbps across N6 data network. Jitter spikes exceeding 18ms detected on ultra-reliable low-latency communication (URLLC) slices serving autonomous automated guided vehicles (AGVs).\n\nOPERATIONAL DIRECTIVE:\nProvide an immediate, actionable 5-stage emergency response and mitigation plan in at least 200 words:\n1. Proactive traffic steering and UE handover triggers across gNB cells.\n2. Workload migration sequence using LMCache P2P KV-cache transfer to preserve LLM session context without recomputation.\n3. GPU and CPU resource headroom re-balancing to ensure zero packet drop.\n4. URLLC queue priority and QoS flow enforcement rules on UPF N3/N6 interfaces.\n5. Automated health check verification and post-incident recovery criteria.\"
         }
       ],
-      \"max_tokens\": 128,
-      \"min_tokens\": 120,
+      \"max_tokens\": 256,
+      \"min_tokens\": 240,
       \"temperature\": 0.7
     }" 2>/dev/null || true)
   

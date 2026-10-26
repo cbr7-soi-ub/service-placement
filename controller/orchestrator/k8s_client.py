@@ -531,12 +531,14 @@ class KubernetesPlacementClient:
             )
 
             # Ensure source pod has active L1 KV session chunks warmed prior to migration
+            # Only run if registry_path is explicitly configured or explicit sessions passed
             if isinstance(source_pod_ip, str) and source_pod_ip:
-                sessions = self._kv_migrator.ensure_source_sessions_warm(
-                    source_pod=source_pod,
-                    source_pod_ip=source_pod_ip,
-                    sessions=sessions,
-                )
+                if sessions is not None or (self._kv_migrator and self._kv_migrator._settings.registry_path):
+                    sessions = self._kv_migrator.ensure_source_sessions_warm(
+                        source_pod=source_pod,
+                        source_pod_ip=source_pod_ip,
+                        sessions=sessions,
+                    )
 
             # 2. Trigger controlled RollingUpdate to target_node with minReadySeconds=120 and maxUnavailable=0.
             # Because maxUnavailable=0 and minReadySeconds=120, Kubernetes creates the new target pod on

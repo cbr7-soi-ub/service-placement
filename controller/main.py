@@ -957,13 +957,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--lmcache-coordinator-url",
-        default=os.getenv("LMCACHE_COORDINATOR_URL", "http://172.16.10.28:9300"),
-        help="LMCache Coordinator URL (default: http://172.16.10.28:9300)",
+        default=os.getenv("LMCACHE_COORDINATOR_URL", "http://10.34.211.194:30930"),
+        help="LMCache Coordinator URL (default: http://10.34.211.194:30930)",
     )
     parser.add_argument(
         "--lmcache-registry",
         default=default_lmcache.registry_path,
-        help="Path to KV sessions JSON registry file (default: controller/config/sessions.json)",
+        help="Path to KV sessions JSON registry file (default: None)",
     )
     parser.add_argument(
         "--lmcache-verify-timeout",

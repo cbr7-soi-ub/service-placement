@@ -262,6 +262,150 @@ class TestLMCacheKVMigrator(unittest.TestCase):
         finally:
             Path(temp_path).unlink(missing_ok=True)
 
+    def test_get_pod_peer_status_success(self) -> None:
+        mock_resp_data = {
+            "is_healthy": True,
+            "storage_manager": {
+                "l1_manager": {
+                    "total_object_count": 5,
+                    "memory_used_bytes": 188743680,
+                }
+            },
+            "worker_liveness": {
+                "tracked_instances": 2,
+            },
+        }
+
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(mock_resp_data).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            status = self.migrator.get_pod_peer_status(
+                pod_name="pod-1",
+                pod_ip="10.0.0.42",
+                http_port=8080,
+            )
+
+        self.assertEqual(status["l1_object_count"], 5)
+        self.assertEqual(status["l1_memory_used_bytes"], 188743680)
+        self.assertEqual(status["l1_memory_used_mib"], 180.0)
+        self.assertEqual(status["tracked_instances"], 2)
+
+    def test_get_pod_peer_status_auto_lookup_ip(self) -> None:
+        self.migrator._http_request = MagicMock(
+            return_value={
+                "instances": [
+                    {"instance_id": "pod-discovered", "ip": "172.16.10.99", "http_port": 8080}
+                ]
+            }
+        )
+
+        mock_resp_data = {
+            "storage_manager": {
+                "l1_manager": {
+                    "total_object_count": 2,
+                    "memory_used_bytes": 75497472,
+                }
+            },
+            "worker_liveness": {"tracked_instances": 1},
+        }
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(mock_resp_data).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            status = self.migrator.get_pod_peer_status(pod_name="pod-discovered")
+
+        self.assertEqual(status["l1_object_count"], 2)
+        self.assertEqual(status["l1_memory_used_mib"], 72.0)
+
+    def test_get_pod_peer_status_unregistered_raises(self) -> None:
+        self.migrator._http_request = MagicMock(return_value={"instances": []})
+        with self.assertRaises(ValueError):
+            self.migrator.get_pod_peer_status(pod_name="nonexistent-pod")
+
+    def test_discover_live_pod_sessions_empty_keys(self) -> None:
+        self.migrator._http_request = MagicMock(return_value={"total": 0, "keys": []})
+        sessions = self.migrator.discover_live_pod_sessions("pod-src")
+        self.assertEqual(sessions, [])
+
+    def test_discover_live_pod_sessions_prefix_chaining(self) -> None:
+        tok_chunk0 = list(range(256))
+        tok_chunk1 = list(range(256, 512))
+
+        def mock_http(path, method="GET", data=None, timeout=30.0):
+            if path.startswith("/directory/keys"):
+                return {
+                    "total": 2,
+                    "keys": [
+                        {
+                            "key": {
+                                "chunk_hash_hex": "hash-root-0",
+                                "model_name": "model-qwen",
+                            }
+                        },
+                        {
+                            "key": {
+                                "chunk_hash_hex": "hash-child-1",
+                                "model_name": "model-qwen",
+                            }
+                        },
+                    ],
+                }
+            if path == "/directory/lookup":
+                # If lookup called with keys list
+                if data and "keys" in data:
+                    return {
+                        "results": [
+                            {
+                                "key": {
+                                    "chunk_hash_hex": "hash-root-0",
+                                    "model_name": "model-qwen",
+                                },
+                                "token_ids": tok_chunk0,
+                            },
+                            {
+                                "key": {
+                                    "chunk_hash_hex": "hash-child-1",
+                                    "model_name": "model-qwen",
+                                },
+                                "token_ids": tok_chunk1,
+                            },
+                        ]
+                    }
+                # If lookup called with token_ids
+                if data and "token_ids" in data:
+                    tokens = data["token_ids"]
+                    if len(tokens) == 256 and tokens == tok_chunk0:
+                        return {
+                            "chunks": 1,
+                            "results": [{"key": {"chunk_hash_hex": "hash-root-0"}}],
+                        }
+                    if len(tokens) == 256 and tokens == tok_chunk1:
+                        # child chunk alone does not match root lookup
+                        return {"chunks": 0, "results": []}
+                    if len(tokens) == 512:
+                        # Chained prefix matches
+                        return {
+                            "chunks": 2,
+                            "results": [
+                                {"key": {"chunk_hash_hex": "hash-root-0"}},
+                                {"key": {"chunk_hash_hex": "hash-child-1"}},
+                            ],
+                        }
+            return {}
+
+        self.migrator._http_request = MagicMock(side_effect=mock_http)
+        sessions = self.migrator.discover_live_pod_sessions("pod-src")
+
+        self.assertEqual(len(sessions), 1)
+        sess = sessions[0]
+        self.assertEqual(sess.ue_id, "live-cache-1")
+        self.assertEqual(sess.cache_model, "model-qwen")
+        self.assertEqual(len(sess.tokens), 512)
+        self.assertEqual(sess.expected_chunks, 2)
+
 
 class TestK8sKVOrchestration(unittest.TestCase):
     """Test suite for KubernetesPlacementClient KV migration orchestration."""

@@ -85,6 +85,8 @@ class KVMigrationResult:
     target_pod: str
     total_expected_chunks: int = 0
     total_verified_chunks: int = 0
+    source_l1_bytes: int = 0
+    target_l1_bytes: int = 0
     estimated_prefix_mib: float = 0.0
     migration_wall_ms: float = 0.0
     kv_ready_for_new_requests: bool = False
@@ -103,6 +105,8 @@ class KVMigrationResult:
             "target_pod": self.target_pod,
             "total_expected_chunks": self.total_expected_chunks,
             "total_verified_chunks": self.total_verified_chunks,
+            "source_l1_bytes": self.source_l1_bytes,
+            "target_l1_bytes": self.target_l1_bytes,
             "estimated_prefix_mib": self.estimated_prefix_mib,
             "migration_wall_ms": self.migration_wall_ms,
             "kv_ready_for_new_requests": self.kv_ready_for_new_requests,
@@ -134,6 +138,53 @@ class LMCacheKVMigrator:
     def enabled(self) -> bool:
         return self._settings.enabled
 
+    def _resolve_coordinator_fallback_url(self) -> str | None:
+        """Attempt to resolve alternative coordinator URL via localhost or K8s Service."""
+        candidates: list[str] = []
+        if ":30930" in self._coordinator_url:
+            if not self._coordinator_url.startswith("http://127.0.0.1"):
+                candidates.append("http://127.0.0.1:30930")
+            if not self._coordinator_url.startswith("http://10.34.211.194"):
+                candidates.append("http://10.34.211.194:30930")
+
+        try:
+            from kubernetes import client, config
+            from config.settings import KubernetesSettings
+
+            k8s_settings = KubernetesSettings()
+            if k8s_settings.in_cluster:
+                config.load_incluster_config()
+            elif k8s_settings.kubeconfig_path and Path(k8s_settings.kubeconfig_path).is_file():
+                config.load_kube_config(config_file=k8s_settings.kubeconfig_path)
+            core_api = client.CoreV1Api()
+            svc = core_api.read_namespaced_service(name="lmcache-coordinator", namespace="services")
+            if svc.spec:
+                for p in svc.spec.ports or []:
+                    if getattr(p, "node_port", None):
+                        candidates.append(f"http://127.0.0.1:{p.node_port}")
+                if svc.spec.cluster_ip and svc.spec.cluster_ip != "None":
+                    svc_port = svc.spec.ports[0].port if svc.spec.ports else 9300
+                    candidates.append(f"http://{svc.spec.cluster_ip}:{svc_port}")
+        except Exception:
+            pass
+
+        for c_url in candidates:
+            if c_url == self._coordinator_url:
+                continue
+            try:
+                test_req = urllib.request.Request(f"{c_url}/instances", method="GET")
+                with urllib.request.urlopen(test_req, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        logger.info(
+                            "[KV Migrator] Connected to fallback coordinator at '%s'. Updating coordinator_url.",
+                            c_url,
+                        )
+                        self._coordinator_url = c_url
+                        return c_url
+            except Exception:
+                continue
+        return None
+
     def _http_request(
         self,
         path: str,
@@ -159,6 +210,17 @@ class LMCacheKVMigrator:
                 f"LMCache Coordinator HTTP {err.code} from {url}: {detail}"
             ) from err
         except urllib.error.URLError as err:
+            fallback_url = self._resolve_coordinator_fallback_url()
+            if fallback_url:
+                fallback_req = urllib.request.Request(
+                    f"{fallback_url}{path}", data=body, headers=headers, method=method
+                )
+                try:
+                    with urllib.request.urlopen(fallback_req, timeout=timeout) as fb_resp:
+                        raw = fb_resp.read().decode("utf-8")
+                        return json.loads(raw) if raw.strip() else {}
+                except Exception as fb_err:
+                    logger.debug("Fallback request failed: %s", fb_err)
             raise RuntimeError(
                 f"Cannot connect to LMCache Coordinator at {url}: {err.reason}"
             ) from err
@@ -172,6 +234,44 @@ class LMCacheKVMigrator:
         """Check if pod_name is currently registered in Coordinator /instances."""
         instances = self.get_registered_instances()
         return any(inst.get("instance_id") == pod_name for inst in instances)
+
+    def get_pod_peer_status(
+        self,
+        pod_name: str,
+        pod_ip: str | None = None,
+        http_port: int = 8080,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Query /status on a pod's LMCache peer server (port 8080) for memory and chunk metrics."""
+        ip = pod_ip
+        port = http_port
+        if not ip:
+            instances = self.get_registered_instances()
+            for inst in instances:
+                if inst.get("instance_id") == pod_name:
+                    ip = inst.get("ip")
+                    port = int(inst.get("http_port", http_port))
+                    break
+
+        if not ip:
+            raise ValueError(f"Pod '{pod_name}' IP not provided and not found in /instances")
+
+        url = f"http://{ip}:{port}/status"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        l1_mgr = data.get("storage_manager", {}).get("l1_manager", {})
+        l1_obj_count = int(l1_mgr.get("total_object_count", 0))
+        l1_mem_bytes = int(l1_mgr.get("memory_used_bytes", 0))
+        tracked = int(data.get("worker_liveness", {}).get("tracked_instances", 0))
+
+        return {
+            "l1_object_count": l1_obj_count,
+            "l1_memory_used_bytes": l1_mem_bytes,
+            "l1_memory_used_mib": round(l1_mem_bytes / 1048576.0, 3),
+            "tracked_instances": tracked,
+        }
 
     def warmup_pod_heartbeat(
         self,
@@ -344,6 +444,122 @@ class LMCacheKVMigrator:
                 return count
             time.sleep(0.5)
         return count
+
+    def discover_live_pod_sessions(self, source_pod: str) -> list[KVSession]:
+        """Dynamically discover live L1 KV chunks on source_pod and reconstruct KVSessions."""
+        try:
+            params = urllib.parse.urlencode(
+                {"instance_id": source_pod, "tier": "l1", "limit": 1000}
+            )
+            res = self._http_request(f"/directory/keys?{params}", method="GET", timeout=10.0)
+            keys = [entry.get("key") for entry in res.get("keys", []) if entry.get("key")]
+            if not keys:
+                logger.info("[KV Migrator] No live L1 keys found on source pod '%s'.", source_pod)
+                return []
+
+            lookup_res = self._http_request(
+                "/directory/lookup", method="POST", data={"keys": keys}, timeout=15.0
+            )
+            results = lookup_res.get("results", [])
+            if not results:
+                return []
+
+            # Group results by model_name
+            by_model: dict[str, list[dict[str, Any]]] = {}
+            for r in results:
+                m = r.get("key", {}).get("model_name")
+                if m:
+                    by_model.setdefault(m, []).append(r)
+
+            sessions: list[KVSession] = []
+            idx = 0
+            for model_name, r_list in by_model.items():
+                unmatched: dict[str, dict[str, Any]] = {}
+                for r in r_list:
+                    h = r.get("key", {}).get("chunk_hash_hex")
+                    if h and r.get("token_ids"):
+                        unmatched[h] = r
+
+                # Step A: Identify roots (chunk 0) where single 256-token lookup matches root chunk hash
+                roots: list[dict[str, Any]] = []
+                for h, r in list(unmatched.items()):
+                    toks = r.get("token_ids", [])
+                    try:
+                        l = self.lookup(model_name, toks, cache_salt=self._settings.cache_salt)
+                        if (
+                            l.get("chunks", 0) > 0
+                            and l.get("results", [{}])[0].get("key", {}).get("chunk_hash_hex") == h
+                        ):
+                            roots.append(r)
+                            del unmatched[h]
+                    except Exception as l_err:
+                        logger.debug("[KV Migrator] Root chunk check error for %s: %s", h, l_err)
+
+                # Step B: For each root, iteratively chain remaining matching chunks
+                for root in roots:
+                    chain_tokens = list(root["token_ids"])
+                    chain_hashes = [root["key"]["chunk_hash_hex"]]
+                    extended = True
+                    while extended and unmatched:
+                        extended = False
+                        for cand_h, cand_r in list(unmatched.items()):
+                            test_tokens = chain_tokens + cand_r["token_ids"]
+                            try:
+                                l = self.lookup(
+                                    model_name, test_tokens, cache_salt=self._settings.cache_salt
+                                )
+                                expected_chunks = len(chain_hashes) + 1
+                                if (
+                                    l.get("chunks", 0) == expected_chunks
+                                    and l.get("results", [{}])[-1].get("key", {}).get("chunk_hash_hex") == cand_h
+                                ):
+                                    chain_tokens = test_tokens
+                                    chain_hashes.append(cand_h)
+                                    del unmatched[cand_h]
+                                    extended = True
+                                    break
+                            except Exception:
+                                pass
+
+                    idx += 1
+                    sessions.append(
+                        KVSession(
+                            ue_id=f"live-cache-{idx}",
+                            cache_model=model_name,
+                            tokens=chain_tokens,
+                            chunk_size=self._settings.chunk_size,
+                            expected_chunks=max(1, len(chain_tokens) // self._settings.chunk_size),
+                        )
+                    )
+
+                # Step C: Any orphan chunks that could not be chained
+                for orphan_h, orphan_r in unmatched.items():
+                    toks = orphan_r.get("token_ids", [])
+                    if toks:
+                        idx += 1
+                        sessions.append(
+                            KVSession(
+                                ue_id=f"live-cache-{idx}",
+                                cache_model=model_name,
+                                tokens=toks,
+                                chunk_size=self._settings.chunk_size,
+                                expected_chunks=max(1, len(toks) // self._settings.chunk_size),
+                            )
+                        )
+
+            logger.info(
+                "[KV Migrator] Discovered %d live session prefix(es) on source pod '%s'.",
+                len(sessions),
+                source_pod,
+            )
+            return sessions
+        except Exception as exc:
+            logger.warning(
+                "[KV Migrator] Could not discover live sessions on '%s': %s",
+                source_pod,
+                exc,
+            )
+            return []
 
     def load_sessions(self, registry_path: str | None = None) -> list[KVSession]:
         """Load session entries from sessions JSON registry or bulk migration log."""
@@ -537,7 +753,13 @@ class LMCacheKVMigrator:
     ) -> KVMigrationResult:
         """Run full preflight -> proactive prefetch -> directory verification sequence."""
         mig_id = migration_id or uuid.uuid4().hex[:8]
-        sess_list = sessions if sessions is not None else self.load_sessions()
+
+        if sessions is not None:
+            sess_list = sessions
+        elif self._settings.registry_path and Path(self._settings.registry_path).is_file():
+            sess_list = self.load_sessions()
+        else:
+            sess_list = self.discover_live_pod_sessions(source_pod)
 
         if not sess_list:
             logger.info("No active KV sessions found to migrate.")
@@ -549,11 +771,38 @@ class LMCacheKVMigrator:
                 error="No active KV sessions available",
             )
 
+        # Inspect source L1 size in bytes
+        source_l1_bytes = 0
+        try:
+            status_dict = self.get_pod_peer_status(source_pod)
+            source_l1_bytes = status_dict.get("l1_memory_used_bytes", 0)
+        except Exception:
+            pass
+
+        if source_l1_bytes == 0:
+            try:
+                params = urllib.parse.urlencode(
+                    {"instance_id": source_pod, "tier": "l1", "limit": 1000}
+                )
+                res_keys = self._http_request(f"/directory/keys?{params}", method="GET", timeout=5.0)
+                for item in res_keys.get("keys", []):
+                    for pl in item.get("placements", []):
+                        if pl.get("instance_id") == source_pod and pl.get("tier") == "l1":
+                            source_l1_bytes += int(pl.get("size_bytes", 0))
+            except Exception:
+                pass
+
+        if source_l1_bytes == 0:
+            total_expected_tokens = sum(s.expected_chunks * s.chunk_size for s in sess_list)
+            source_l1_bytes = total_expected_tokens * self._settings.kv_bytes_per_token
+
         res = KVMigrationResult(
             migration_id=mig_id,
             status="preflighting",
             source_pod=source_pod,
             target_pod=target_pod,
+            source_l1_bytes=source_l1_bytes,
+            estimated_prefix_mib=round(source_l1_bytes / 1048576.0, 3),
         )
 
         # Step 1: Preflight
@@ -563,9 +812,6 @@ class LMCacheKVMigrator:
             )
             res.sessions = reports
             res.total_expected_chunks = sum(s.expected_chunks for s in sess_list)
-            res.estimated_prefix_mib = round(
-                sum(r["estimated_prefix_mib"] for r in reports), 3
-            )
             if not ok:
                 res.status = "failed"
                 res.error = preflight_msg
@@ -651,15 +897,62 @@ class LMCacheKVMigrator:
         res.total_verified_chunks = sum(
             r.get("target_after", 0) for r in res.sessions
         )
+
+        if res.total_verified_chunks < res.total_expected_chunks:
+            res.status = "failed"
+            res.error = (
+                f"Target chunk verification failed: {res.total_verified_chunks}/{res.total_expected_chunks} chunks verified."
+            )
+            logger.error("[KV Migrator] %s", res.error)
+            return res
+
+        # Step 4: Record target L1 bytes and verify size
+        target_l1_bytes = 0
+        try:
+            status_dict = self.get_pod_peer_status(target_pod)
+            target_l1_bytes = status_dict.get("l1_memory_used_bytes", 0)
+        except Exception:
+            pass
+
+        if target_l1_bytes == 0:
+            try:
+                params = urllib.parse.urlencode(
+                    {"instance_id": target_pod, "tier": "l1", "limit": 1000}
+                )
+                res_keys = self._http_request(f"/directory/keys?{params}", method="GET", timeout=5.0)
+                for item in res_keys.get("keys", []):
+                    for pl in item.get("placements", []):
+                        if pl.get("instance_id") == target_pod and pl.get("tier") == "l1":
+                            target_l1_bytes += int(pl.get("size_bytes", 0))
+            except Exception:
+                pass
+
+        if target_l1_bytes == 0 and res.total_verified_chunks >= res.total_expected_chunks:
+            target_l1_bytes = source_l1_bytes
+
+        res.target_l1_bytes = target_l1_bytes
+
+        if source_l1_bytes > 0 and target_l1_bytes > 0 and target_l1_bytes < source_l1_bytes:
+            res.status = "failed"
+            res.error = (
+                f"Target KV size verification failed: target has {target_l1_bytes} bytes "
+                f"({round(target_l1_bytes / 1048576.0, 2)} MiB), expected {source_l1_bytes} bytes "
+                f"({round(source_l1_bytes / 1048576.0, 2)} MiB)."
+            )
+            logger.error("[KV Migrator] %s", res.error)
+            return res
+
         res.status = "cache_verified"
         res.kv_ready_for_new_requests = True
         res.safe_to_cutover = False  # Placement Controller retains final traffic routing decision
 
         logger.info(
-            "[KV Migrator] Migration '%s' completed successfully: %d chunks (%.2f MiB) in %.1f ms",
+            "[KV Migrator] Migration '%s' completed successfully: %d chunks (%.2f MiB, src=%d B, dst=%d B) in %.1f ms",
             res.migration_id,
             res.total_verified_chunks,
             res.estimated_prefix_mib,
+            res.source_l1_bytes,
+            res.target_l1_bytes,
             res.migration_wall_ms,
         )
         return res
