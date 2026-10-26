@@ -7,7 +7,7 @@ spec:
   selector:
     app: amf
   externalIPs:
-  - 10.34.100.93
+  - 10.34.211.140
   ports:
   - name: sbi
     port: 7777
@@ -58,8 +58,8 @@ spec:
             done
       containers:
       - name: amf
-        image: open5gs-amf:latest
-        imagePullPolicy: Never
+        image: 10.34.211.140:30500/open5gs-amf:latest
+        imagePullPolicy: IfNotPresent
         ports:
         - name: sbi
           containerPort: 7777

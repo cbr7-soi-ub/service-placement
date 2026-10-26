@@ -29,7 +29,7 @@ data:
       gtpu:
         server:
           - address: 172.16.10.7
-            advertise: 10.34.100.93
+            advertise: 10.34.211.140
             port: 2152
       
       session:

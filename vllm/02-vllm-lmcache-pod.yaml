@@ -50,7 +50,7 @@ spec:
       # Container 1: LMCache Peer Server
       # ==========================================
       - name: lmcache-peer
-        image: 10.34.211.194:30500/vllm-lmcache:v0.1
+        image: 10.34.211.140:30500/vllm-lmcache:v0.1
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
@@ -118,7 +118,7 @@ spec:
       # Container 2: vLLM Engine
       # ==========================================
       - name: vllm-serve
-        image: 10.34.211.194:30500/vllm-lmcache:v0.1
+        image: 10.34.211.140:30500/vllm-lmcache:v0.1
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true

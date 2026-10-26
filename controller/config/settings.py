@@ -69,7 +69,7 @@ class PrometheusSettings:
     """Prometheus telemetry configuration for 30s moving-average node queries."""
 
     base_url: str = field(
-        default_factory=lambda: os.getenv("PROM_URL", "http://10.34.211.194:30990")
+        default_factory=lambda: os.getenv("PROM_URL", "http://10.34.211.140:30990")
     )
     timeout_seconds: float = 5.0
     moving_average_window: str = "30s"
@@ -138,7 +138,7 @@ class LMCacheSettings:
     enabled: bool = True
     coordinator_url: str = field(
         default_factory=lambda: os.getenv(
-            "LMCACHE_COORDINATOR_URL", "http://10.34.211.194:30930"
+            "LMCACHE_COORDINATOR_URL", "http://10.34.211.140:30930"
         )
     )
     registry_path: str | None = field(

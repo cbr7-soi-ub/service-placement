@@ -28,7 +28,7 @@ spec:
         - env:
             - name: DB_URI
               value: mongodb://mongodb.open5gs.svc.cluster.local:27017/open5gs
-          image: 10.34.100.93:30500/open5gs-upf:latest
+          image: 10.34.211.140:30500/open5gs-upf:latest
           imagePullPolicy: IfNotPresent
           lifecycle:
             postStart:
@@ -171,7 +171,7 @@ spec:
               value: gnb-2
             - name: TC_MAPPINGS
               value: downlink|ogstun2s|1:11|embb,downlink|ogstun2s|1:12|urllc,downlink|ogstun2s|1:13|mmtc,uplink|ifbdns2|2:11|embb,uplink|ifbdns2|2:12|urllc,uplink|ifbdns2|2:13|mmtc
-          image: 10.34.100.93:30500/dns-tc-exporter@sha256:71ce50517282c0955902f5e6ccee346356678651c4b4daf951d321eab74ecec6
+          image: 10.34.211.140:30500/dns-tc-exporter@sha256:71ce50517282c0955902f5e6ccee346356678651c4b4daf951d321eab74ecec6
           imagePullPolicy: IfNotPresent
           livenessProbe:
             failureThreshold: 3

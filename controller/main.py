@@ -892,7 +892,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--prom-url",
-        default=os.getenv("PROM_URL", "http://10.34.211.194:30990"),
+        default=os.getenv("PROM_URL", "http://10.34.211.140:30990"),
         help="Prometheus HTTP endpoint URL",
     )
     parser.add_argument(
@@ -1015,8 +1015,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--lmcache-coordinator-url",
-        default=os.getenv("LMCACHE_COORDINATOR_URL", "http://10.34.211.194:30930"),
-        help="LMCache Coordinator URL (default: http://10.34.211.194:30930)",
+        default=os.getenv("LMCACHE_COORDINATOR_URL", "http://10.34.211.140:30930"),
+        help="LMCache Coordinator URL (default: http://10.34.211.140:30930)",
     )
     parser.add_argument(
         "--lmcache-registry",

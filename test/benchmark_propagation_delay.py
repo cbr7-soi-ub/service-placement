@@ -42,7 +42,7 @@ DEFAULT_NAMESPACE = "services"
 DEFAULT_MODEL = "Qwen/Qwen3-4B-AWQ"
 DEFAULT_PROMPT = "Explain in one concise sentence the role of a 5G User Plane Function at the network edge."
 NODEPORT_DEFAULT = 30090
-DEFAULT_PROM_URL = "http://10.34.211.194:30990"
+DEFAULT_PROM_URL = "http://10.34.211.140:30990"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_RESULTS_DIR = SCRIPT_DIR / "results" / "propagation_delay"
@@ -50,12 +50,12 @@ DEFAULT_RESULTS_DIR = SCRIPT_DIR / "results" / "propagation_delay"
 DEFAULT_NODE_MAP = {
     "gnb-2": "10.34.211.196",
     "gnb2": "10.34.211.196",
-    "gnb-3": "10.34.211.197",
-    "gnb3": "10.34.211.197",
+    "gnb-3": "10.34.210.3",
+    "gnb3": "10.34.210.3",
     "gnb1": "10.34.211.157",
     "gnb-1": "10.34.211.157",
-    "core-5g": "10.34.211.194",
-    "core": "10.34.211.194",
+    "core-5g": "10.34.211.140",
+    "core": "10.34.211.140",
 }
 
 # Known UPF gateway IPs for 5G tunnels

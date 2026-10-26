@@ -144,8 +144,8 @@ class LMCacheKVMigrator:
         if ":30930" in self._coordinator_url:
             if not self._coordinator_url.startswith("http://127.0.0.1"):
                 candidates.append("http://127.0.0.1:30930")
-            if not self._coordinator_url.startswith("http://10.34.211.194"):
-                candidates.append("http://10.34.211.194:30930")
+            if not self._coordinator_url.startswith("http://10.34.211.140"):
+                candidates.append("http://10.34.211.140:30930")
 
         try:
             from kubernetes import client, config

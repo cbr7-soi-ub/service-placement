@@ -137,7 +137,7 @@ data:
                                     {
                                       [":method"] = "GET",
                                       [":path"] = "/ue-info",
-                                      [":authority"] = "10.34.100.93:9005"
+                                      [":authority"] = "10.34.211.140:9005"
                                     },
                                     "",
                                     1000
@@ -186,7 +186,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: 10.34.100.93
+                          address: 10.34.211.140
                           port_value: 9005
 
     admin:

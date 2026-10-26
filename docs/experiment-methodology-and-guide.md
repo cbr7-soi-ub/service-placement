@@ -82,7 +82,7 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
   --policy gpu_hpa \
   --gpu-target-util 80.0 \
   --max-replicas 3 \
-  --prom-url http://10.34.211.194:30990 \
+  --prom-url http://10.34.211.140:30990 \
   --loop --poll-interval 10.0
 ```
 
@@ -91,7 +91,7 @@ Maintains a fixed single replica pinned to the best available edge node:
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy static_1 \
-  --prom-url http://10.34.211.194:30990 \
+  --prom-url http://10.34.211.140:30990 \
   --loop --poll-interval 10.0
 ```
 
@@ -100,7 +100,7 @@ Maintains two replicas load-balanced across the edge nodes (`gnb-3` and `gnb-2`)
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
   --policy static_2 \
-  --prom-url http://10.34.211.194:30990 \
+  --prom-url http://10.34.211.140:30990 \
   --loop --poll-interval 10.0
 ```
 
@@ -113,7 +113,7 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
   --policy pure_ratio \
   --slo-ms 3000.0 \
   --max-replicas 3 \
-  --prom-url http://10.34.211.194:30990 \
+  --prom-url http://10.34.211.140:30990 \
   --loop --poll-interval 10.0
 ```
 
@@ -131,7 +131,7 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
   --startup-lag 60.0 \
   --cooldown-down 90.0 \
   --max-replicas 2 \
-  --prom-url http://10.34.211.194:30990 \
+  --prom-url http://10.34.211.140:30990 \
   --loop --poll-interval 10.0
 ```
 

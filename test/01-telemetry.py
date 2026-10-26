@@ -1,6 +1,6 @@
 import requests
 
-PROM_URL = "http://10.34.100.93:30990"  # Placement Prometheus NodePort
+PROM_URL = "http://10.34.211.140:30990"  # Placement Prometheus NodePort
 
 METRIC_RULES = {
     "cpu_used": "node:cpu_cores:used",

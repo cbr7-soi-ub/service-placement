@@ -18,7 +18,7 @@ from kubernetes import client, config
 from orchestrator.kv_migrator import KVSession, LMCacheKVMigrator
 from config.settings import KubernetesSettings, LMCacheSettings
 
-DEFAULT_COORDINATOR_URL = "http://10.34.211.194:30930"
+DEFAULT_COORDINATOR_URL = "http://10.34.211.140:30930"
 
 DEFAULT_5G_MEC_PROMPT = (
     "CRITICAL 5G MEC INCIDENT TELEMETRY REPORT:\n"

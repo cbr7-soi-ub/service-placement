@@ -170,7 +170,7 @@ Your placement algorithm or AI orchestrator can query the Prometheus HTTP API di
 ```python
 import requests
 
-PROM_URL = "http://10.34.100.93:30990"  # Placement Prometheus NodePort
+PROM_URL = "http://10.34.211.140:30990"  # Placement Prometheus NodePort
 
 def get_node_metric(recording_rule):
     resp = requests.get(f"{PROM_URL}/api/v1/query", params={"query": recording_rule})
