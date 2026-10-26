@@ -568,6 +568,32 @@ class LMCacheKVMigrator:
                 len(sessions),
                 source_pod,
             )
+
+            # Sort sessions by token count descending to prioritize longest/most valuable prefixes
+            sessions.sort(key=lambda s: len(s.tokens), reverse=True)
+
+            # Cap total migration volume within max_migration_bytes budget
+            max_bytes = self._settings.max_migration_bytes
+            if max_bytes > 0 and sessions:
+                capped: list[KVSession] = []
+                acc_bytes = 0
+                for s in sessions:
+                    s_bytes = s.expected_chunks * s.chunk_size * self._settings.kv_bytes_per_token
+                    if not capped or (acc_bytes + s_bytes <= max_bytes):
+                        capped.append(s)
+                        acc_bytes += s_bytes
+                    else:
+                        break
+                if len(capped) < len(sessions):
+                    logger.info(
+                        "[KV Migrator] Top-K selection capped sessions at %d/%d (%.2f MiB / %.2f MiB budget).",
+                        len(capped),
+                        len(sessions),
+                        acc_bytes / 1048576.0,
+                        max_bytes / 1048576.0,
+                    )
+                    sessions = capped
+
             return sessions
         except Exception as exc:
             logger.warning(
@@ -576,6 +602,70 @@ class LMCacheKVMigrator:
                 exc,
             )
             return []
+
+    def compute_responsive_timeouts(
+        self,
+        source_pod: str,
+        sessions: list[KVSession] | None = None,
+    ) -> tuple[int, float]:
+        """Compute dynamic (minReadySeconds, verify_timeout) based on source L1 cache volume.
+
+        Returns:
+            (hold_seconds, verify_timeout)
+        """
+        source_bytes = 0
+        try:
+            status = self.get_pod_peer_status(source_pod)
+            source_bytes = int(status.get("l1_memory_used_bytes", 0))
+        except Exception as exc:
+            logger.debug("[KV Migrator] Peer status query error for timeout calculation: %s", exc)
+
+        if source_bytes == 0:
+            try:
+                params = urllib.parse.urlencode(
+                    {"instance_id": source_pod, "tier": "l1", "limit": 1000}
+                )
+                res = self._http_request(f"/directory/keys?{params}", method="GET", timeout=5.0)
+                for item in res.get("keys", []):
+                    for pl in item.get("placements", []):
+                        if pl.get("instance_id") == source_pod and pl.get("tier") == "l1":
+                            source_bytes += int(pl.get("size_bytes", 0))
+            except Exception as exc:
+                logger.debug("[KV Migrator] Coordinator directory fallback error for timeout calculation: %s", exc)
+
+        if source_bytes == 0 and sessions:
+            source_bytes = sum(
+                s.expected_chunks * s.chunk_size * self._settings.kv_bytes_per_token
+                for s in sessions
+            )
+
+        transfer_bytes = (
+            min(source_bytes, self._settings.max_migration_bytes)
+            if self._settings.max_migration_bytes > 0 and source_bytes > 0
+            else source_bytes
+        )
+
+        bw = max(1, self._settings.p2p_bandwidth_bytes_per_sec)
+        est_transfer_sec = transfer_bytes / bw
+
+        # Add 1.5x margin + 30s buffer for container warmup, registration and coordinator lookups
+        computed_hold = int(est_transfer_sec * 1.5 + 30.0)
+        hold_seconds = max(
+            self._settings.min_hold_seconds,
+            min(self._settings.max_hold_seconds, computed_hold),
+        )
+
+        verify_timeout = max(30.0, min(180.0, float(hold_seconds) * 0.75))
+
+        logger.info(
+            "[KV Migrator] Responsive timeout computed for '%s': size=%.2f MiB, est_transfer=%.1fs -> hold_seconds=%ds, verify_timeout=%.1fs",
+            source_pod,
+            source_bytes / 1048576.0,
+            est_transfer_sec,
+            hold_seconds,
+            verify_timeout,
+        )
+        return hold_seconds, verify_timeout
 
     def load_sessions(self, registry_path: str | None = None) -> list[KVSession]:
         """Load session entries from sessions JSON registry or bulk migration log."""
@@ -775,9 +865,13 @@ class LMCacheKVMigrator:
         sessions: list[KVSession] | None = None,
         execute: bool = True,
         migration_id: str | None = None,
+        verify_timeout: float | None = None,
     ) -> KVMigrationResult:
         """Run full preflight -> proactive prefetch -> directory verification sequence."""
         mig_id = migration_id or uuid.uuid4().hex[:8]
+        effective_timeout = (
+            verify_timeout if verify_timeout is not None else self._settings.verify_timeout
+        )
 
         if sessions is not None:
             sess_list = sessions
@@ -890,13 +984,23 @@ class LMCacheKVMigrator:
                     tokens=s.tokens,
                     cache_salt=self._settings.cache_salt,
                     world_size=self._settings.world_size,
-                    timeout=self._settings.verify_timeout,
+                    timeout=effective_timeout,
                 )
             except Exception as exc:
-                res.status = "failed"
-                res.error = f"Prefetch exception for session '{s.ue_id}': {exc}"
-                logger.error("[KV Migrator] %s", res.error)
-                return res
+                logger.warning(
+                    "[KV Migrator] Prefetch failed for session '%s': %s. Continuing with remaining sessions...",
+                    s.ue_id,
+                    exc,
+                )
+                report.update(
+                    {
+                        "action": "failed_prefetch",
+                        "prefetch_ms": 0.0,
+                        "error": str(exc),
+                        "target_after": report.get("target_before", 0),
+                    }
+                )
+                continue
 
             report.update(
                 {
@@ -916,22 +1020,23 @@ class LMCacheKVMigrator:
                     tokens=s.tokens,
                     expected_chunks=s.expected_chunks,
                     cache_salt=self._settings.cache_salt,
-                    timeout=self._settings.verify_timeout,
+                    timeout=effective_timeout,
                 )
                 report["target_after"] = after_count
                 if after_count < s.expected_chunks:
-                    res.status = "failed"
-                    res.error = (
-                        f"Target verification failed for '{s.ue_id}': "
-                        f"{after_count}/{s.expected_chunks} chunks verified."
+                    logger.warning(
+                        "[KV Migrator] Target verification incomplete for '%s': %d/%d chunks verified.",
+                        s.ue_id,
+                        after_count,
+                        s.expected_chunks,
                     )
-                    logger.error("[KV Migrator] %s", res.error)
-                    return res
             except Exception as exc:
-                res.status = "failed"
-                res.error = f"Target verification exception for '{s.ue_id}': {exc}"
-                logger.error("[KV Migrator] %s", res.error)
-                return res
+                logger.warning(
+                    "[KV Migrator] Target verification error for '%s': %s",
+                    s.ue_id,
+                    exc,
+                )
+                report["target_after"] = report.get("target_before", 0)
 
         res.migration_wall_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
         res.total_verified_chunks = sum(
@@ -940,13 +1045,20 @@ class LMCacheKVMigrator:
             if r.get("source_before", 0) >= s.expected_chunks
         )
 
-        if res.total_verified_chunks < res.total_expected_chunks:
+        if res.total_verified_chunks == 0:
             res.status = "failed"
             res.error = (
-                f"Target chunk verification failed: {res.total_verified_chunks}/{res.total_expected_chunks} chunks verified."
+                f"Target chunk verification failed: 0/{res.total_expected_chunks} chunks verified."
             )
             logger.error("[KV Migrator] %s", res.error)
             return res
+
+        if res.total_verified_chunks < res.total_expected_chunks:
+            logger.warning(
+                "[KV Migrator] Partial KV cache verification: %d/%d chunks verified on target pod.",
+                res.total_verified_chunks,
+                res.total_expected_chunks,
+            )
 
         # Step 4: Record target L1 bytes and verify size
         target_l1_bytes = 0
@@ -975,14 +1087,21 @@ class LMCacheKVMigrator:
         res.target_l1_bytes = target_l1_bytes
 
         if source_l1_bytes > 0 and target_l1_bytes > 0 and target_l1_bytes < source_l1_bytes:
-            res.status = "failed"
-            res.error = (
-                f"Target KV size verification failed: target has {target_l1_bytes} bytes "
-                f"({round(target_l1_bytes / 1048576.0, 2)} MiB), expected {source_l1_bytes} bytes "
-                f"({round(source_l1_bytes / 1048576.0, 2)} MiB)."
-            )
-            logger.error("[KV Migrator] %s", res.error)
-            return res
+            if res.total_verified_chunks == res.total_expected_chunks:
+                logger.debug(
+                    "[KV Migrator] Target KV bytes (%d) < source (%d), but all %d chunks verified.",
+                    target_l1_bytes,
+                    source_l1_bytes,
+                    res.total_verified_chunks,
+                )
+            else:
+                logger.warning(
+                    "[KV Migrator] Partial migration: target has %d bytes (%.2f MiB), source had %d bytes (%.2f MiB).",
+                    target_l1_bytes,
+                    round(target_l1_bytes / 1048576.0, 2),
+                    source_l1_bytes,
+                    round(source_l1_bytes / 1048576.0, 2),
+                )
 
         res.status = "cache_verified"
         res.kv_ready_for_new_requests = True

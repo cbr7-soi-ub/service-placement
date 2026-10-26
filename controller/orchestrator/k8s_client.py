@@ -558,15 +558,20 @@ class KubernetesPlacementClient:
             except Exception as read_exc:
                 logger.debug("Could not read original nodeSelector before migration: %s", read_exc)
 
-            # 2. Trigger controlled RollingUpdate to target_node with minReadySeconds=120 and maxUnavailable=0.
-            # Because maxUnavailable=0 and minReadySeconds=120, Kubernetes creates the new target pod on
-            # target_node (via maxSurge=1) and is forbidden from terminating source_pod for 120 seconds
+            # Compute dynamic responsive timeouts based on source pod L1 cache size
+            hold_seconds, verify_timeout = self._kv_migrator.compute_responsive_timeouts(
+                source_pod=source_pod, sessions=sessions
+            )
+
+            # 2. Trigger controlled RollingUpdate to target_node with responsive minReadySeconds and maxUnavailable=0.
+            # Because maxUnavailable=0 and minReadySeconds=hold_seconds, Kubernetes creates the new target pod on
+            # target_node (via maxSurge=1) and is forbidden from terminating source_pod for hold_seconds
             # after target_pod becomes Ready—giving us a safe parallel window to migrate L1 KV chunks
             # without needing a second template rollout during cutover.
             patch_target: dict[str, Any] = {
                 "spec": {
                     "replicas": 1,
-                    "minReadySeconds": 120,
+                    "minReadySeconds": hold_seconds,
                     "strategy": {
                         "type": "RollingUpdate",
                         "rollingUpdate": {
@@ -592,9 +597,11 @@ class KubernetesPlacementClient:
                 body=patch_target,
             )
             logger.info(
-                "[LMCACHE-KV-MIGRATION] Launching target pod on '%s' (minReadySeconds=120 hold on source pod '%s')...",
+                "[LMCACHE-KV-MIGRATION] Launching target pod on '%s' (responsive minReadySeconds=%ds hold on source pod '%s', verify_timeout=%.1fs)...",
                 target_node,
+                hold_seconds,
                 source_pod,
+                verify_timeout,
             )
 
             # 3. Wait for the new pod on target_node to become Ready
@@ -733,6 +740,7 @@ class KubernetesPlacementClient:
                 target_pod=target_pod_name,
                 sessions=sessions,
                 execute=True,
+                verify_timeout=verify_timeout,
             )
 
             if mig_result.status not in ("cache_verified", "skipped"):

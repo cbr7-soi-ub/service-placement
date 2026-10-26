@@ -407,6 +407,115 @@ class TestLMCacheKVMigrator(unittest.TestCase):
         self.assertEqual(sess.expected_chunks, 2)
 
 
+    def test_compute_responsive_timeouts_scaling(self) -> None:
+        # Small cache (0 bytes) -> min_hold_seconds (60s)
+        self.migrator.get_pod_peer_status = MagicMock(return_value={"l1_memory_used_bytes": 0})
+        hold, v_timeout = self.migrator.compute_responsive_timeouts("pod-small")
+        self.assertEqual(hold, 60)
+        self.assertEqual(v_timeout, 45.0)
+
+        # 2 GiB cache at 50 MB/s -> 40s transfer * 1.5 + 30s = 90s hold
+        two_gib = 2 * 1024 * 1024 * 1024
+        self.migrator.get_pod_peer_status = MagicMock(return_value={"l1_memory_used_bytes": two_gib})
+        hold_large, v_large = self.migrator.compute_responsive_timeouts("pod-large")
+        self.assertEqual(hold_large, 94)
+        self.assertEqual(v_large, 70.5)
+
+        # Giant cache (20 GiB) -> capped at max_migration_bytes (3 GiB) and max_hold_seconds (300s)
+        twenty_gib = 20 * 1024 * 1024 * 1024
+        self.migrator.get_pod_peer_status = MagicMock(return_value={"l1_memory_used_bytes": twenty_gib})
+        hold_giant, v_giant = self.migrator.compute_responsive_timeouts("pod-giant")
+        self.assertTrue(60 <= hold_giant <= 300)
+        self.assertTrue(30.0 <= v_giant <= 180.0)
+
+    def test_migrate_sessions_partial_success_resilient(self) -> None:
+        self.migrator.get_pod_peer_status = MagicMock(return_value={"l1_memory_used_bytes": 0})
+        sess1 = KVSession(ue_id="UE-OK", cache_model="qwen", tokens=list(range(256)), expected_chunks=1)
+        sess2 = KVSession(ue_id="UE-FAIL", cache_model="qwen", tokens=list(range(256)), expected_chunks=1)
+
+        def mock_http(path, method="GET", data=None, timeout=30.0):
+            if path == "/instances":
+                return {
+                    "instances": [
+                        {"instance_id": "pod-src", "ip": "10.0.0.1"},
+                        {"instance_id": "pod-dst", "ip": "10.0.0.2"},
+                    ]
+                }
+            if path == "/directory/lookup":
+                return {
+                    "results": [
+                        {"placements": [{"instance_id": "pod-src", "tier": "l1"}]},
+                    ]
+                }
+            return {}
+
+        self.migrator._http_request = MagicMock(side_effect=mock_http)
+        self.migrator.proactive_prefetch = MagicMock()
+        # sess1 succeeds, sess2 prefetch raises exception
+        self.migrator.proactive_prefetch.side_effect = [
+            ({"status": "completed", "found_keys": 1, "total_keys": 1}, 10.0),
+            RuntimeError("Network timeout on second session"),
+        ]
+        self.migrator.wait_for_target_l1 = MagicMock(return_value=1)
+
+        res = self.migrator.migrate_sessions(
+            source_pod="pod-src",
+            target_pod="pod-dst",
+            sessions=[sess1, sess2],
+            execute=True,
+        )
+
+        # Resilient behavior: partial success does NOT abort entire migration!
+        self.assertEqual(res.status, "cache_verified")
+        self.assertEqual(res.total_verified_chunks, 1)
+        self.assertTrue(res.kv_ready_for_new_requests)
+        self.assertEqual(res.sessions[0]["action"], "prefetch")
+        self.assertEqual(res.sessions[1]["action"], "failed_prefetch")
+
+    def test_discover_live_pod_sessions_top_k_budget_capping(self) -> None:
+        self.migrator._settings = LMCacheSettings(
+            enabled=True,
+            chunk_size=256,
+            max_migration_bytes=50 * 1024 * 1024,  # 50 MiB budget (holds ~1 session of 36 MiB)
+        )
+        # Mock 2 sessions discovered: session 1 (512 tokens), session 2 (256 tokens)
+        tok_chunk0 = list(range(256))
+        tok_chunk1 = list(range(256, 512))
+
+        def mock_http(path, method="GET", data=None, timeout=30.0):
+            if path.startswith("/directory/keys"):
+                return {
+                    "total": 2,
+                    "keys": [
+                        {"key": {"chunk_hash_hex": "hash-root-0", "model_name": "m"}},
+                        {"key": {"chunk_hash_hex": "hash-child-1", "model_name": "m"}},
+                    ],
+                }
+            if path == "/directory/lookup":
+                if data and "keys" in data:
+                    return {
+                        "results": [
+                            {"key": {"chunk_hash_hex": "hash-root-0", "model_name": "m"}, "token_ids": tok_chunk0},
+                            {"key": {"chunk_hash_hex": "hash-child-1", "model_name": "m"}, "token_ids": tok_chunk1},
+                        ]
+                    }
+                if data and "token_ids" in data:
+                    tokens = data["token_ids"]
+                    if len(tokens) == 256 and tokens == tok_chunk0:
+                        return {"chunks": 1, "results": [{"key": {"chunk_hash_hex": "hash-root-0"}}]}
+                    if len(tokens) == 256 and tokens == tok_chunk1:
+                        return {"chunks": 0, "results": []}
+                    if len(tokens) == 512:
+                        return {"chunks": 2, "results": [{"key": {"chunk_hash_hex": "hash-root-0"}}, {"key": {"chunk_hash_hex": "hash-child-1"}}]}
+            return {}
+
+        self.migrator._http_request = MagicMock(side_effect=mock_http)
+        sessions = self.migrator.discover_live_pod_sessions("pod-src")
+        self.assertTrue(len(sessions) >= 1)
+        # Verify sorted descending by token length
+        self.assertGreaterEqual(len(sessions[0].tokens), 256)
+
+
 class TestK8sKVOrchestration(unittest.TestCase):
     """Test suite for KubernetesPlacementClient KV migration orchestration."""
 

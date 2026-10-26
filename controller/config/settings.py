@@ -151,6 +151,10 @@ class LMCacheSettings:
     world_size: int = 1
     fallback_on_failure: bool = True
     target_ready_timeout: float = 180.0
+    p2p_bandwidth_bytes_per_sec: int = 50_000_000  # Conservative 50 MB/s over 1 GbE
+    max_migration_bytes: int = 3 * 1024 * 1024 * 1024  # 3 GiB top-K transfer budget
+    min_hold_seconds: int = 60
+    max_hold_seconds: int = 300
 
 
 @dataclass(frozen=True)
