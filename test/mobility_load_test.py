@@ -147,10 +147,11 @@ def switch_ueransim_split(
         return False
 
     split_str = p_info["split_str"]
-    cmd = ["sudo", str(run_multi_ue), "start", str(workload), "--split", split_str]
+    prefix = [] if os.geteuid() == 0 else ["sudo"]
+    cmd = [*prefix, str(run_multi_ue), "start", str(workload), "--split", split_str]
     logger.info("Executing UE auto-switch: %s", " ".join(cmd))
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             logger.error("Failed to switch UEs (exit %d):\n%s", res.returncode, res.stderr or res.stdout)
             return False
@@ -167,6 +168,8 @@ def create_bound_connector(
     limit: int = 500,
 ) -> aiohttp.TCPConnector:
     """Create TCPConnector optionally bound to a local IP and/or interface (SO_BINDTODEVICE)."""
+    import inspect
+
     kwargs: dict[str, Any] = {
         "limit": limit,
         "limit_per_host": limit,
@@ -175,7 +178,7 @@ def create_bound_connector(
     if bind_ip:
         kwargs["local_addr"] = (bind_ip, 0)
 
-    if bind_iface:
+    if bind_iface and "socket_factory" in inspect.signature(aiohttp.TCPConnector.__init__).parameters:
         def sock_factory(addr_info: Any) -> socket.socket:
             family, type_, proto = addr_info[0], addr_info[1], addr_info[2]
             s = socket.socket(family, type_, proto)

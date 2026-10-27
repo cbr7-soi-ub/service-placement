@@ -54,7 +54,11 @@ fi
 MODE="${1:-static}"
 WORKLOADS="${2:-10,20,50}"
 DURATION="${3:-60}"
-shift 3 2>/dev/null || true
+if [[ $# -ge 3 ]]; then
+  shift 3
+else
+  shift $#
+fi
 
 RESULTS_DIR="${SCRIPT_DIR}/results/mobility_hypothesis"
 SUMMARY_CSV="${RESULTS_DIR}/hypothesis_summary.csv"
@@ -77,6 +81,7 @@ echo ""
 
 run_mode() {
   local target_mode=$1
+  shift
   echo "[*] Launching hypothesis test in '${target_mode}' mode..."
   "${PYTHON_BIN}" "${SCRIPT_DIR}/mobility_load_test.py" \
     --mode "${target_mode}" \
