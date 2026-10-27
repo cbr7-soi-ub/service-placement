@@ -139,8 +139,87 @@ integrityMaxRate:
 EOF
 }
 
+setup_routes() {
+  check_root
+  echo "[*] Configuring Linux policy routing for active 'uesimtun*' interfaces..."
+
+  local count=0
+  while read -r line; do
+    if [[ -z "${line}" ]]; then
+      continue
+    fi
+    local ifname
+    ifname=$(echo "${line}" | awk '{print $2}' | tr -d ':')
+    local ip_cidr
+    ip_cidr=$(ip -o -4 addr show "${ifname}" 2>/dev/null | awk '{print $4}' || true)
+    local ip
+    ip="${ip_cidr%%/*}"
+
+    if [[ -z "${ip}" || "${ip}" == "no-ip" ]]; then
+      continue
+    fi
+
+    # Only configure policy routes for testbed subnets
+    if [[ "${ip}" != 10.63.1.* && "${ip}" != 10.64.1.* && "${ip}" != 172.16.45.* ]]; then
+      continue
+    fi
+
+    # Extract last octet as table index (e.g. 10.63.1.101 -> 101, table_id = 1101)
+    local last_octet
+    last_octet="${ip##*.}"
+    local table_id=$(( 1000 + last_octet ))
+
+    # 1. Enable loose reverse-path filtering (rp_filter=2) so return packets are accepted
+    sysctl -w "net.ipv4.conf.${ifname}.rp_filter=2" >/dev/null 2>&1 || true
+
+    # 2. Add default route out this TUN device in dedicated routing table
+    ip route replace default dev "${ifname}" proto static table "${table_id}"
+
+    # 3. Add ip rule directing traffic originating from this UE IP into table_id
+    ip rule del from "${ip}" lookup "${table_id}" 2>/dev/null || true
+    ip rule add from "${ip}" lookup "${table_id}" priority 1000
+
+    # 4. Add ip rule directing traffic explicitly bound to this interface into table_id
+    ip rule del oif "${ifname}" lookup "${table_id}" 2>/dev/null || true
+    ip rule add oif "${ifname}" lookup "${table_id}" priority 1001 2>/dev/null || true
+
+    echo "    [✓] ${ifname} (${ip}) -> Table ${table_id} (default dev ${ifname})"
+    count=$(( count + 1 ))
+  done < <(ip -o link show | grep 'uesimtun' || true)
+
+  if [[ "${count}" -gt 0 ]]; then
+    sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
+    echo "[*] Policy routing active for ${count} UE interface(s)."
+  else
+    echo "    (No matching uesimtun interfaces found to configure)"
+  fi
+}
+
+clean_routes() {
+  check_root
+  echo "[*] Cleaning up policy routing rules and tables for uesimtun..."
+  while read -r rule_ip; do
+    if [[ -n "${rule_ip}" ]]; then
+      ip rule del from "${rule_ip}" 2>/dev/null || true
+    fi
+  done < <(ip rule show 2>/dev/null | grep -E "from (10\.63\.1\.|10\.64\.1\.|172\.16\.45\.)" | awk '{print $2}' || true)
+
+  while read -r oif_dev; do
+    if [[ -n "${oif_dev}" ]]; then
+      ip rule del oif "${oif_dev}" 2>/dev/null || true
+    fi
+  done < <(ip rule show 2>/dev/null | grep "oif uesimtun" | awk '{for(i=1;i<=NF;i++) if($i=="oif") print $(i+1)}' || true)
+
+  for tid in $(seq 1100 1250); do
+    ip route flush table "${tid}" 2>/dev/null || true
+  done
+  echo "    [✓] Cleared policy routing rules."
+}
+
 stop_all_ues() {
   echo "[*] Stopping active UERANSIM UE instances..."
+  clean_routes >/dev/null 2>&1 || true
   local stopped=0
 
   if [[ -f "${PIDS_FILE}" ]]; then
@@ -219,7 +298,12 @@ show_status() {
         elif [[ "${ipinfo}" == 172.16.45.* ]]; then
           site_tag="core (Core Site)"
         fi
-        echo "  - ${ifname}: ${ipinfo}  [${site_tag}]"
+        local ip_clean="${ipinfo%%/*}"
+        local has_rule="NO"
+        if ip rule show 2>/dev/null | grep -q "from ${ip_clean}"; then
+          has_rule="YES (Table $(( 1000 + ${ip_clean##*.} )))"
+        fi
+        echo "  - ${ifname}: ${ipinfo}  [${site_tag}]  Policy Route: ${has_rule}"
       fi
     done < <(ip -o link show | grep 'uesimtun' || true)
 
@@ -328,6 +412,7 @@ start_multi_ue() {
   echo ""
   echo "[*] Waiting 5 seconds for 5G NAS registration and PDU session setup..."
   sleep 5
+  setup_routes
   show_status
 }
 
@@ -440,6 +525,14 @@ case "${COMMAND}" in
     stop_all_ues
     ;;
 
+  routes|setup-routes)
+    setup_routes
+    ;;
+
+  clean-routes)
+    clean_routes
+    ;;
+
   status)
     show_status
     ;;
@@ -456,6 +549,8 @@ case "${COMMAND}" in
     echo "Usage:"
     echo "  sudo $0 start [TOTAL_UES] [--split GNB2:GNB3]     Start multi-UE with given ratio"
     echo "  sudo $0 start --gnb2 [COUNT] --gnb3 [COUNT]       Start explicit UE counts per site"
+    echo "  sudo $0 setup-routes                              Configure Linux policy routing for active TUNs"
+    echo "  sudo $0 clean-routes                              Clear custom policy routing rules & tables"
     echo "  sudo $0 status                                    Display active UEs & uesimtun devices"
     echo "  sudo $0 stop                                      Stop all running UEs & teardown TUNs"
     echo "  sudo $0 mobility [TOTAL_UES] [PHASE_DURATION]     Run automated 4-phase mobility"
@@ -463,6 +558,7 @@ case "${COMMAND}" in
     echo "Examples:"
     echo "  sudo $0 start 20 --split 80:20"
     echo "  sudo $0 start --gnb2 16 --gnb3 4"
+    echo "  sudo $0 setup-routes"
     echo "  sudo $0 status"
     echo "  sudo $0 mobility 20 60"
     echo "  sudo $0 stop"

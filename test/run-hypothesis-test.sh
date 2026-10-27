@@ -15,19 +15,22 @@
 #   # 1. Run Single Static Replica test (No Controller needed!) across 20 UE:
 #   ./run-hypothesis-test.sh static "20" 60
 #
-#   # 2. Run Single Static Replica test across all 3 workloads (10, 20, 50 UE):
+#   # 2. Run Single Static Replica with automatic UERANSIM phase switching (t1->t4):
+#   ./run-hypothesis-test.sh static "20" 60 --auto-switch-ues
+#
+#   # 3. Run Single Static Replica test across all 3 workloads (10, 20, 50 UE):
 #   ./run-hypothesis-test.sh static "10,20,50" 60
 #
-#   # 3. Run Proposed Approach (Mobility + SLO-Aware) across 10, 20, 50 UE:
+#   # 4. Run Proposed Approach (Mobility + SLO-Aware) across 10, 20, 50 UE:
 #   ./run-hypothesis-test.sh proposed "10,20,50" 60
 #
-#   # 4. Run Default K3s Baseline across 10, 20, 50 UE:
+#   # 5. Run Default K3s Baseline across 10, 20, 50 UE:
 #   ./run-hypothesis-test.sh baseline "10,20,50" 60
 #
-#   # 5. Point directly to a custom vLLM URL:
+#   # 6. Point directly to a custom vLLM URL:
 #   ./run-hypothesis-test.sh static "20" 60 --vllm-url http://10.34.211.196:30090/v1/chat/completions
 #
-#   # 6. Generate chart from existing results:
+#   # 7. Generate chart from existing results:
 #   ./run-hypothesis-test.sh plot
 # ==============================================================================
 set -euo pipefail

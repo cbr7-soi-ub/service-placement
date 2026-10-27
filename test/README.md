@@ -93,7 +93,33 @@ sudo ./run-multi-ue.sh start 20 --split 80:20
 sudo ./run-multi-ue.sh start --gnb2 16 --gnb3 4
 ```
 
-#### B. Check Active UEs & TUN Interfaces:
+#### B. Configure Linux Policy Routing (Required for Data Plane & nr-binder):
+To ensure that traffic from each UE's static IP (`10.63.1.x` and `10.64.1.x`) is directed into its corresponding `uesimtun*` interface instead of the laptop's default Wi-Fi interface (`wlp1s0`), policy routing must be active:
+```bash
+# Automatically sets up dedicated routing tables & ip rules for all active uesimtun devices:
+sudo ./run-multi-ue.sh setup-routes
+```
+*(Note: `run-multi-ue.sh start` automatically executes `setup-routes` upon launching UEs).*
+
+#### C. Verify 5G Data Plane & nr-binder Connectivity:
+Use the dedicated connectivity verification tool to verify that all spawned UEs can reach the vLLM server:
+```bash
+./test_ue_connectivity.sh
+```
+*Sample Output:*
+```text
+Discovered 20 active uesimtun interface(s):
+  INTERFACE   UE IP           SITE     POLICY ROUTE   PING GW      HTTP STATUS    
+  ----------- --------------- -------- -------------- ------------ ---------------
+  uesimtun0   10.63.1.101     gnb-2    YES            PASS         200 OK ✓       
+  uesimtun1   10.63.1.102     gnb-2    YES            PASS         200 OK ✓       
+  ...
+  uesimtun16  10.64.1.117     gnb-3    YES            PASS         200 OK ✓       
+  ...
+  uesimtun19  10.64.1.120     gnb-3    YES            PASS         200 OK ✓       
+```
+
+#### D. Check Active UEs & TUN Interfaces:
 ```bash
 sudo ./run-multi-ue.sh status
 ```
@@ -126,47 +152,54 @@ sudo ./run-multi-ue.sh stop
 
 ---
 
-## 4. Running the Mobility Load Test
+## 4. Running the Mobility Load Test (Using All 20 Spawned UEs)
 
-The load testing harness is implemented in `test/mobility_load_test.py` and wrapped by `test/run-hypothesis-test.sh`.
+### Understanding `nr-binder` vs. Multi-UE Concurrent Testing
+- In UERANSIM, `nr-binder <UE_IP> <cmd>` uses `LD_PRELOAD=libdevbnd.so` to intercept `socket()` and `connect()` calls, binding the **entire process** to a single `<UE_IP>`. It is ideal for single-UE tools (such as `curl`, `iperf3`, or a single client).
+- In multi-UE load testing (`mobility_load_test.py`), we have **20 simultaneous UEs** across `gnb-2` and `gnb-3`. Wrapping Python with `nr-binder <UE_IP>` would force all 20 workers to share that single UE IP!
+- Instead, `mobility_load_test.py` implements **native per-worker socket binding**:
+  - Each worker $i$ gets its own `aiohttp.ClientSession` and `TCPConnector`.
+  - The connector binds each socket directly to that specific UE's static IP (`local_addr=(ue_ip, 0)`) and interface (`SO_BINDTODEVICE(uesimtunX)`).
+  - Combined with the policy routes configured by `run-multi-ue.sh setup-routes`, **all 20 `uesimtun0`..`uesimtun19` interfaces and 5G PDU sessions are exercised simultaneously and independently**.
 
-### Key Features:
-- **Default Endpoint**: All UEs hit `http://10.34.211.196:30090/v1/chat/completions` on `gnb-2`.
-- **Auto-Detect TUNs**: Detects `uesimtun*` devices on the machine, binding `gnb-2` workers to `10.63.1.x` interfaces and `gnb-3` workers to `10.64.1.x` interfaces using `SO_BINDTODEVICE`.
-- **Graceful Virtual Fallback**: If run without root or without active TUNs, it seamlessly runs in virtual simulation mode, tagging requests with `X-Serving-GNB` and `X-UE-IP` headers.
-- **Strictly Relative Paths**: All inputs, outputs, CSVs, and figures are stored relative to `test/results/mobility_hypothesis`.
+---
 
 ### Execution Options:
 
-#### Option 1: Automated Test Runner (Recommended)
+#### Approach 1: Fully Automated Phase Switching (Recommended)
+Before each mobility split phase ($t_1 \to t_4$), this automatically calls `run-multi-ue.sh start 20 --split <ratio>` so the physical UERANSIM UEs re-attach to match each phase's exact ratio (80:20 $\to$ 50:50 $\to$ 20:80 $\to$ 10:90):
 ```bash
-# Run Single Static Replica test with 20 UEs, 60 seconds per phase:
-./run-hypothesis-test.sh static "20" 60
-
-# Run across all three standard workloads (10, 20, 50 UEs):
-./run-hypothesis-test.sh static "10,20,50" 60
-
-# Quick smoke test (15 seconds per phase):
-./run-hypothesis-test.sh static "20" 15
+sudo ./run-hypothesis-test.sh static "20" 60 --auto-switch-ues
 ```
 
-#### Option 2: Direct Python Command
+#### Approach 2: Pre-Spawned Max Pool (Zero Downtime Between Phases)
+Spawn 20 UEs on `gnb-2` and 20 UEs on `gnb-3` upfront. The load generator will dynamically activate the required number of workers per site in each phase without needing any UERANSIM restarts:
+```bash
+# 1. Spawn 20 UEs on gnb-2 and 20 UEs on gnb-3:
+sudo ./run-multi-ue.sh start --gnb2 20 --gnb3 20
+
+# 2. Run the load test:
+./run-hypothesis-test.sh static "20" 60
+```
+
+#### Approach 3: Immediate Run with Currently Active UEs
+If you already spawned 20 UEs with `start 20 --split 80:20` (16 on gnb-2, 4 on gnb-3), you can run Phase $t_1$ directly:
+```bash
+# Verify policy routes first:
+sudo ./run-multi-ue.sh setup-routes
+
+# Run the test:
+./run-hypothesis-test.sh static "20" 60
+```
+
+#### Direct Python Invocation:
 ```bash
 python3 mobility_load_test.py \
   --mode static \
   --workloads 20 \
   --phase-duration 60 \
-  --slo-threshold-ms 3000.0
-```
-
-#### Option 3: Manual Source IP or Interface Binding
-```bash
-python3 mobility_load_test.py \
-  --mode static \
-  --workloads 20 \
-  --gnb2-bind-iface uesimtun0 \
-  --gnb3-bind-iface uesimtun1 \
-  --vllm-url http://10.34.211.196:30090/v1/chat/completions
+  --slo-threshold-ms 3000.0 \
+  --auto-switch-ues
 ```
 
 ---

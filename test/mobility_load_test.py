@@ -113,7 +113,52 @@ def discover_tun_interfaces() -> tuple[list[dict[str, str]], list[dict[str, str]
         elif not gnb3_tuns:
             gnb3_tuns.extend(other_tuns)
 
+    def _tun_sort_key(item: dict[str, str]) -> tuple[int, int]:
+        ip = item.get("ip", "")
+        last_oct = 0
+        if ip:
+            try:
+                last_oct = int(ip.split(".")[-1])
+            except ValueError:
+                pass
+        iface = item.get("iface", "")
+        tun_num = 0
+        if iface.startswith("uesimtun"):
+            try:
+                tun_num = int(iface[len("uesimtun"):])
+            except ValueError:
+                pass
+        return (last_oct, tun_num)
+
+    gnb2_tuns.sort(key=_tun_sort_key)
+    gnb3_tuns.sort(key=_tun_sort_key)
     return gnb2_tuns, gnb3_tuns
+
+
+def switch_ueransim_split(
+    workload: int,
+    p_info: dict[str, Any],
+    script_dir: Path,
+) -> bool:
+    """Invoke run-multi-ue.sh start to reconfigure UERANSIM UEs for current phase split."""
+    run_multi_ue = script_dir / "run-multi-ue.sh"
+    if not run_multi_ue.is_file():
+        logger.warning("run-multi-ue.sh not found at %s; skipping auto-switch", run_multi_ue)
+        return False
+
+    split_str = p_info["split_str"]
+    cmd = ["sudo", str(run_multi_ue), "start", str(workload), "--split", split_str]
+    logger.info("Executing UE auto-switch: %s", " ".join(cmd))
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        if res.returncode != 0:
+            logger.error("Failed to switch UEs (exit %d):\n%s", res.returncode, res.stderr or res.stdout)
+            return False
+        logger.info("UEs successfully switched to split %s for %d UEs", split_str, workload)
+        return True
+    except Exception as exc:
+        logger.error("Exception during UE auto-switch: %s", exc)
+        return False
 
 
 def create_bound_connector(
@@ -678,46 +723,63 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
     all_raw_records: list[RequestRecord] = []
     req_counter = [0]
 
-    async with AsyncExitStack() as stack:
-        session_gnb2_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
-        if gnb2_tuns:
-            for t in gnb2_tuns:
-                conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
-                sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                session_gnb2_pool.append((sess, t))
-        else:
-            conn = create_bound_connector(None, None)
-            sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-            session_gnb2_pool.append((sess, None))
+    for wl in workloads:
+        for p_info in MOBILITY_PHASES:
+            print_banner(wl, p_info, args.mode)
 
-        session_gnb3_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
-        if gnb3_tuns:
-            for t in gnb3_tuns:
-                conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
-                sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                session_gnb3_pool.append((sess, t))
-        else:
-            conn = create_bound_connector(None, None)
-            sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-            session_gnb3_pool.append((sess, None))
+            # Auto-switch UERANSIM UEs if requested
+            if args.auto_switch_ues:
+                logger.info("Auto-switch enabled: reconfiguring UERANSIM UE split to %s for %d UEs...", p_info["split_str"], wl)
+                if switch_ueransim_split(wl, p_info, script_dir):
+                    await asyncio.sleep(4.0)
+                    if args.auto_detect_tuns:
+                        detected_gnb2, detected_gnb3 = discover_tun_interfaces()
+                        gnb2_tuns = detected_gnb2
+                        gnb3_tuns = detected_gnb3
 
-        for wl in workloads:
-            for p_info in MOBILITY_PHASES:
-                print_banner(wl, p_info, args.mode)
+            # Partition UEs between gnb-2 and gnb-3 according to split ratio
+            gnb2_ratio = p_info["gnb2_pct"] / 100.0
+            gnb2_ues = max(1, round(wl * gnb2_ratio)) if wl > 1 else (1 if p_info["gnb2_pct"] >= 50 else 0)
+            gnb3_ues = wl - gnb2_ues
+            if gnb3_ues < 0:
+                gnb3_ues = 0
 
-                # Partition UEs between gnb-2 and gnb-3 according to split ratio
-                gnb2_ratio = p_info["gnb2_pct"] / 100.0
-                gnb2_ues = max(1, round(wl * gnb2_ratio)) if wl > 1 else (1 if p_info["gnb2_pct"] >= 50 else 0)
-                gnb3_ues = wl - gnb2_ues
-                if gnb3_ues < 0:
-                    gnb3_ues = 0
+            logger.info(
+                "Deploying %d UEs: %d assigned to gnb-2, %d assigned to gnb-3",
+                wl,
+                gnb2_ues,
+                gnb3_ues,
+            )
 
-                logger.info(
-                    "Deploying %d UEs: %d assigned to gnb-2, %d assigned to gnb-3",
-                    wl,
-                    gnb2_ues,
-                    gnb3_ues,
-                )
+            async with AsyncExitStack() as phase_stack:
+                session_gnb2_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
+                if gnb2_tuns:
+                    for t in gnb2_tuns:
+                        conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
+                        sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                        session_gnb2_pool.append((sess, t))
+                else:
+                    conn = create_bound_connector(None, None)
+                    sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                    session_gnb2_pool.append((sess, None))
+
+                session_gnb3_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
+                if gnb3_tuns:
+                    for t in gnb3_tuns:
+                        conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
+                        sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                        session_gnb3_pool.append((sess, t))
+                else:
+                    conn = create_bound_connector(None, None)
+                    sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                    session_gnb3_pool.append((sess, None))
+
+                if gnb2_tuns:
+                    mapping_type2 = "1:1 dedicated" if gnb2_ues <= len(session_gnb2_pool) else f"shared round-robin ({gnb2_ues} workers on {len(session_gnb2_pool)} TUNs)"
+                    logger.info("  gnb-2 TUN bindings: %s (Available: %s)", mapping_type2, [t['iface'] for _, t in session_gnb2_pool if t])
+                if gnb3_tuns:
+                    mapping_type3 = "1:1 dedicated" if gnb3_ues <= len(session_gnb3_pool) else f"shared round-robin ({gnb3_ues} workers on {len(session_gnb3_pool)} TUNs)"
+                    logger.info("  gnb-3 TUN bindings: %s (Available: %s)", mapping_type3, [t['iface'] for _, t in session_gnb3_pool if t])
 
                 phase_records: list[RequestRecord] = []
                 stop_event = asyncio.Event()
@@ -806,10 +868,10 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
                 # Save incremental results after each phase
                 save_summary_csv(csv_path, [stats], append=True)
 
-                # Cooldown between phases if requested
-                if args.cooldown > 0:
-                    logger.info("Phase cooldown: resting %.1fs before next phase...", args.cooldown)
-                    await asyncio.sleep(args.cooldown)
+            # Cooldown between phases if requested
+            if args.cooldown > 0:
+                logger.info("Phase cooldown: resting %.1fs before next phase...", args.cooldown)
+                await asyncio.sleep(args.cooldown)
 
     # Write full JSON summary
     summary_data = {
@@ -915,6 +977,12 @@ def parse_args() -> argparse.Namespace:
         dest="auto_detect_tuns",
         action="store_false",
         help="Disable auto-detection of uesimtun* interfaces",
+    )
+    parser.add_argument(
+        "--auto-switch-ues",
+        action="store_true",
+        default=False,
+        help="Automatically invoke 'sudo ./run-multi-ue.sh start <count> --split <ratio>' before each mobility split phase",
     )
     parser.add_argument(
         "--url",
