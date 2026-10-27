@@ -57,6 +57,7 @@ find_nr_ue() {
   local candidates=(
     "${UERANSIM_BIN:-}"
     "${SCRIPT_DIR}/build/nr-ue"
+    "${SCRIPT_DIR}/../../5g-ai-edge/ueransim/build/nr-ue"
     "${SCRIPT_DIR}/../Open5GS-Testbed/ueransim/build/nr-ue"
     "/home/member/Open5GS-Testbed/ueransim/build/nr-ue"
     "$HOME/projects/lab/5g-ai-edge/ueransim/build/nr-ue"
