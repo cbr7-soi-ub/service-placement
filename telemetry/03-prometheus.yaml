@@ -273,28 +273,56 @@ data:
           # Cumulative UE requests originating from serving gNB-2
           - record: gnb:requests:total
             expr: |
-              sum by (node, upf, pod) (envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_2"})
+              (
+                sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*", upf="upf-gnb-2"})
+              )
+              or
+              (
+                sum by (node, upf, pod) (envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_2"})
+              )
             labels:
               gnb: gnb-2
 
           # Cumulative UE requests originating from serving gNB-3
           - record: gnb:requests:total
             expr: |
-              sum by (node, upf, pod) (envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_3"})
+              (
+                sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*", upf="upf-gnb-3"})
+              )
+              or
+              (
+                sum by (node, upf, pod) (envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_3"})
+              )
             labels:
               gnb: gnb-3
 
           # UE Request Arrival Rate lambda_gnb (req/s) from serving gNB-2 (15s sliding window)
           - record: gnb:request_rate:lambda
             expr: |
-              sum by (node, upf, pod) (rate(envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_2"}[15s]))
+              (
+                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*", upf="upf-gnb-2"}[15s]))
+              )
+              or
+              (
+                sum by (node, upf, pod) (rate(envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_2"}[15s]))
+              )
+              or
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*", upf="upf-gnb-2"}))
             labels:
               gnb: gnb-2
 
           # UE Request Arrival Rate lambda_gnb (req/s) from serving gNB-3 (15s sliding window)
           - record: gnb:request_rate:lambda
             expr: |
-              sum by (node, upf, pod) (rate(envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_3"}[15s]))
+              (
+                sum by (node, upf, pod) (rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*", upf="upf-gnb-3"}[15s]))
+              )
+              or
+              (
+                sum by (node, upf, pod) (rate(envoy_vhost_vcluster_upstream_rq_total{envoy_virtual_cluster="from_gnb_3"}[15s]))
+              )
+              or
+              (0 * sum by (node, upf, pod) (envoy_cluster_upstream_rq_total{envoy_cluster_name=~"vllm.*", upf="upf-gnb-3"}))
             labels:
               gnb: gnb-3
 
@@ -341,8 +369,8 @@ data:
             expr: |
               (
                 sum by (gnb) (gnb:request_rate:lambda)
-                /
-                scalar(sum(gnb:request_rate:lambda) > 0)
+                / on() group_left
+                sum(gnb:request_rate:lambda > 0)
               )
               or
               (0 * count by (gnb) (gnb:request_rate:lambda))
