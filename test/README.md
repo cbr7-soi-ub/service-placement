@@ -204,7 +204,97 @@ python3 mobility_load_test.py \
 
 ---
 
-## 5. Visualizing & Plotting the Hypothesis
+## 5. Advanced Configuration & Load Harness Capabilities
+
+The load generator (`mobility_load_test.py`) includes advanced traffic shaping, health monitoring, path latency probing, and metric telemetry:
+
+### 1. Breaking Lockstep & Realistic Traffic Shaping
+- `--think-time-dist {none,exp,uniform}`: Think-time distribution between consecutive requests per worker. Default is `none` (maintaining 10 ms gap for backward compatibility). `exp` samples exponentially with the given mean; `uniform` samples in `[0, 2 * mean]`.
+- `--think-time-mean-ms <float>`: Mean think time in milliseconds (default: `0.0`).
+- `--start-jitter-ms <float>`: Maximum random start delay in milliseconds uniformly distributed across workers to prevent synthetic synchronized burst arrivals at $t=0$ (default: `0.0`).
+- `--output-len-range MIN:MAX`: Dynamically sample completion token output lengths uniformly in `[MIN, MAX]` for each request (sets `max_tokens = min_tokens = sampled_tokens`). Prevents identical inference completion times across workers.
+
+### 2. TTFT (Time-to-First-Token) SLO Evaluation
+- `--ttft-slo-ms <float>`: Target Time-to-First-Token threshold in milliseconds. When specified, reports overall `ttft_slo_violation_pct` as well as per-origin violations (`gnb2_ttft_slo_violation_pct` and `gnb3_ttft_slo_violation_pct`).
+
+### 3. Pre-Phase UE Health Checking & Prewarm
+- `--health-check` (default: ON) / `--no-health-check`: Issues `GET <base>/v1/models` across each candidate UE TUN before starting phase load generation.
+- `--health-retries <int>`: Retries per TUN before declaring a UE unreachable (default: `5`, with 2.0 s backoff and 3.0 s timeout).
+- `--fail-on-unreachable`: If specified, halts the benchmark if any UE is unreachable. By default, unreachable TUNs are logged in a warning table, dropped from the active pool, and worker concurrency is balanced across remaining healthy interfaces.
+- `--prewarm` (default: ON) / `--no-prewarm`: Issues one non-recorded 1-token completion request across every active worker TUN before the phase timer starts, ensuring TCP connections and vLLM KV-caches are primed.
+
+### 4. Network-Path Latency Probes
+- `--probe-count <int>`: Number of sequential lightweight `GET /v1/models` probe requests sent per TUN before phase load generation (default: `10`, `0` disables).
+- Probe samples are logged to `probes_<mode>_<ts>.jsonl` in the output directory.
+- Aggregated phase metrics include `gnb2_probe_p50_ms`, `gnb2_probe_p90_ms`, `gnb3_probe_p50_ms`, and `gnb3_probe_p90_ms`.
+
+### 5. Server-Side vLLM Prometheus Telemetry
+- `--vllm-metrics-url <url>`: Target Prometheus metrics endpoint (e.g., `http://10.34.211.196:30090/metrics`).
+- Scrapes metrics immediately before and after each phase load window. Computes rate deltas to decompose:
+  - `server_ttft_mean_ms` (`vllm:time_to_first_token_seconds`)
+  - `server_queue_mean_ms` (`vllm:request_queue_time_seconds`)
+  - `server_e2e_mean_ms` (`vllm:e2e_request_latency_seconds`)
+  - `server_itl_mean_ms` (`vllm:inter_token_latency_seconds` with fallback to `vllm:time_per_output_token_seconds`)
+
+### 6. Run Labelling & Result Isolation
+- `--network-label <str>`: Label identifying network medium (e.g., `lan`, `wifi`, `5g-direct`; default: `unknown`).
+- `--run-name <str>`: Experiment run identifier (e.g. `run_20_lan_01`). When set, all outputs (CSV, JSON, JSONL traces, probes, plots) are saved inside `<output-dir>/<run-name>/` with a fresh CSV generated for that specific run.
+
+Example LAN Run Command:
+```bash
+./run-hypothesis-test.sh static "20" 60 \
+  --auto-switch-ues \
+  --network-label lan \
+  --run-name run_20_3 \
+  --think-time-dist exp \
+  --think-time-mean-ms 500 \
+  --output-len-range 64:128 \
+  --ttft-slo-ms 500
+```
+
+---
+
+## 6. Output Schemas & Artifacts
+
+### A. Probes Trace Schema (`probes_<mode>_<ts>.jsonl`)
+Each line represents an individual HTTP probe sent through a specific UE interface:
+
+| Field | Type | Description |
+|---|---|---|
+| `phase` | string | Mobility phase (`t1`, `t2`, `t3`, `t4`) |
+| `split_str` | string | Traffic ratio split (e.g., `80:20`, `50:50`, `20:80`, `10:90`) |
+| `workload_ue` | integer | Total configured concurrent UE workload |
+| `target_gnb` | string | Target cell origin (`gnb-2` or `gnb-3`) |
+| `ue_ip` | string | Bound source IP address of the UE interface |
+| `iface` | string | Local network interface name (e.g. `uesimtun0`) |
+| `probe_idx` | integer | Sequential probe sequence index (0 to N-1) |
+| `ok` | boolean | Probe outcome (`true` on HTTP 200, `false` otherwise) |
+| `latency_ms` | float | Round-trip request latency in milliseconds |
+| `error_msg` | string | Error description if `ok` is `false`, otherwise empty |
+| `timestamp` | float | Unix epoch timestamp of probe completion |
+
+### B. Raw Request Trace Schema (`requests_<mode>_<ts>.jsonl`)
+Per-request SSE streaming records contain the following fields:
+- `req_id`, `workload_ue`, `phase`, `split_str`, `mode`, `target_gnb`, `ue_ip`
+- `start_time`, `end_time`, `http_status`, `ttft_ms`, `rtt_ms`, `envoy_upstream_ms`
+- `tokens_produced`, `tokens_per_sec`, `backend_server`, `upf_site`, `is_warmup`, `slo_violated`, `error_msg`
+- `think_time_ms`: Sleep duration in milliseconds applied before/after this request
+- `max_tokens_req`: Max output tokens requested for this completion
+- `origin_iface`: Local TUN interface name used to route the request
+
+### C. Phase Summary CSV Schema (`hypothesis_summary.csv`)
+The CSV summary retains all 19 standard columns for compatibility and appends new metrics:
+1. Standard Columns: `mode`, `workload_ue`, `phase`, `split_str`, `total_count`, `success_count`, `failed_count`, `duration_s`, `rate_rps`, `rate_tok_per_sec`, `rtt_mean`, `rtt_p50`, `rtt_p90`, `rtt_p99`, `ttft_p90`, `slo_violations`, `slo_violation_pct`, `gnb2_requests`, `gnb3_requests`
+2. Origin Breakdowns: `gnb2_success`, `gnb2_failed`, `gnb2_rtt_p50`, `gnb2_rtt_p90`, `gnb2_rtt_p99`, `gnb2_ttft_p50`, `gnb2_ttft_p90`, `gnb2_slo_violation_pct`, `gnb2_unique_ues`, `gnb3_success`, `gnb3_failed`, `gnb3_rtt_p50`, `gnb3_rtt_p90`, `gnb3_rtt_p99`, `gnb3_ttft_p50`, `gnb3_ttft_p90`, `gnb3_slo_violation_pct`, `gnb3_unique_ues`
+3. TTFT SLO Violations: `ttft_slo_violation_pct`, `gnb2_ttft_slo_violation_pct`, `gnb3_ttft_slo_violation_pct`
+4. Health Checking: `gnb2_unreachable_ues`, `gnb3_unreachable_ues`, `unreachable_ue_ips` (semicolon-separated)
+5. Probes: `gnb2_probe_p50_ms`, `gnb2_probe_p90_ms`, `gnb3_probe_p50_ms`, `gnb3_probe_p90_ms`
+6. Server Metrics: `server_ttft_mean_ms`, `server_queue_mean_ms`, `server_e2e_mean_ms`, `server_itl_mean_ms`
+7. Metadata: `network_label`, `run_name`
+
+---
+
+## 7. Visualizing & Plotting the Hypothesis
 
 `run-hypothesis-test.sh` automatically runs the plotter upon test completion. You can also re-plot at any time:
 
@@ -214,8 +304,32 @@ python3 plot_hypothesis.py \
   --output results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png
 ```
 
+If `--run-name` was specified during the test, point directly to the run folder:
+```bash
+python3 plot_hypothesis.py \
+  --results results/mobility_hypothesis/run_20_3/hypothesis_summary.csv \
+  --output results/mobility_hypothesis/run_20_3/end_to_end_p90_slo_mobility_split.png
+```
+
 ### Chart Layout:
 - **Top Panel**: End-to-End P90 Response Time (ms) curve plotted against the red dashed **Target SLO threshold (3,000 ms)**.
 - **Bottom Panel**: SLO Violation Rate (%) bar chart showing violation rates climbing from 0% at $t_1$ up to 25–40% at $t_4$ under high workload.
 - The high-resolution (300 DPI) publication figure is saved to:
-  `test/results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png`
+  `test/results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png` (or inside the run subfolder).
+
+### Deep-Dive Multi-Run & Cross-Network Analysis (`visualize_mobility_runs.py`)
+
+To compare multiple runs (e.g., Wi-Fi vs. LAN runs), inspect per-origin (`gnb-2` vs. `gnb-3`) RTT/TTFT distributions, bootstrap confidence intervals, lockstep wave diagnostics, UE health heatmaps, and probe latencies:
+
+```bash
+# Compare existing Wi-Fi runs (run_20_1, run_20_2) with new LAN runs (run_20_3, run_20_4):
+python3 visualize_mobility_runs.py \
+  results/mobility_hypothesis/run_20_1 \
+  results/mobility_hypothesis/run_20_2 \
+  results/mobility_hypothesis/run_20_3 \
+  results/mobility_hypothesis/run_20_4 \
+  --label run_20_1=wifi run_20_2=wifi run_20_3=lan run_20_4=lan \
+  --out results/mobility_hypothesis/figures
+```
+
+This generates up to 11 diagnostic & publication figures (`01_phase_p90_ci.png` through `11_probe_latency.png`), `summary_stats.csv`, and an automated markdown evaluation report (`summary_report.md`) inside the `--out` directory.

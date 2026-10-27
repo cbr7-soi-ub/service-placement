@@ -32,6 +32,9 @@
 #
 #   # 7. Generate chart from existing results:
 #   ./run-hypothesis-test.sh plot
+#
+#   # 8. Run LAN experiment with run labelling, think time distribution, and custom run name:
+#   ./run-hypothesis-test.sh static "20" 60 --auto-switch-ues --network-label lan --run-name run_20_3 --think-time-dist exp --think-time-mean-ms 500
 # ==============================================================================
 set -euo pipefail
 
@@ -51,17 +54,42 @@ else
   PYTHON_BIN="python"
 fi
 
+ORIG_ARGS=("$@")
 MODE="${1:-static}"
-WORKLOADS="${2:-10,20,50}"
-DURATION="${3:-60}"
-if [[ $# -ge 3 ]]; then
-  shift 3
+
+if [[ "${MODE}" == "plot" ]]; then
+  WORKLOADS="10,20,50"
+  DURATION="60"
+  shift 1
 else
-  shift $#
+  WORKLOADS="${2:-10,20,50}"
+  DURATION="${3:-60}"
+  if [[ $# -ge 3 ]]; then
+    shift 3
+  else
+    shift $#
+  fi
 fi
 
+# Detect --run-name from any supplied argument
+RUN_NAME=""
+for ((i=0; i<${#ORIG_ARGS[@]}; i++)); do
+  arg="${ORIG_ARGS[i]}"
+  if [[ "${arg}" == "--run-name" ]] && (( i + 1 < ${#ORIG_ARGS[@]} )); then
+    RUN_NAME="${ORIG_ARGS[i+1]}"
+  elif [[ "${arg}" == --run-name=* ]]; then
+    RUN_NAME="${arg#--run-name=}"
+  fi
+done
+
 RESULTS_DIR="${SCRIPT_DIR}/results/mobility_hypothesis"
-SUMMARY_CSV="${RESULTS_DIR}/hypothesis_summary.csv"
+if [[ -n "${RUN_NAME}" ]]; then
+  TARGET_DIR="${RESULTS_DIR}/${RUN_NAME}"
+else
+  TARGET_DIR="${RESULTS_DIR}"
+fi
+SUMMARY_CSV="${TARGET_DIR}/hypothesis_summary.csv"
+CHART_OUTPUT="${TARGET_DIR}/end_to_end_p90_slo_mobility_split.png"
 
 echo "================================================================="
 echo "   5G MEC MOBILITY TRAFFIC SPLIT TEST SUITE                      "
@@ -70,7 +98,10 @@ echo "   Python Runtime : ${PYTHON_BIN}"
 echo "   Mode           : ${MODE}"
 echo "   Workloads (UE) : ${WORKLOADS}"
 echo "   Phase Duration : ${DURATION}s per split"
-echo "   Results Dir    : ${RESULTS_DIR}"
+echo "   Results Dir    : ${TARGET_DIR}"
+if [[ -n "${RUN_NAME}" ]]; then
+  echo "   Run Name       : ${RUN_NAME}"
+fi
 if [[ "${MODE}" == "static" || "${MODE}" == "single" ]]; then
   echo "   [NOTE] Running in Single Static Replica mode."
   echo "          NO controller is required; traffic evaluates cross-gNB"
@@ -99,12 +130,12 @@ run_plot() {
   if [[ -f "${SUMMARY_CSV}" ]]; then
     "${PYTHON_BIN}" "${SCRIPT_DIR}/plot_hypothesis.py" \
       --results "${SUMMARY_CSV}" \
-      --output "${RESULTS_DIR}/end_to_end_p90_slo_mobility_split.png"
+      --output "${CHART_OUTPUT}"
   else
     echo "[!] No live test CSV found at ${SUMMARY_CSV}. Plotting reference hypothesis dataset..."
     "${PYTHON_BIN}" "${SCRIPT_DIR}/plot_hypothesis.py" \
       --reference \
-      --output "${RESULTS_DIR}/end_to_end_p90_slo_mobility_split.png"
+      --output "${CHART_OUTPUT}"
   fi
 }
 
@@ -143,5 +174,5 @@ esac
 echo ""
 echo "================================================================="
 echo "   TEST EXECUTION COMPLETE                                       "
-echo "   Chart Output: ${RESULTS_DIR}/end_to_end_p90_slo_mobility_split.png"
+echo "   Chart Output: ${CHART_OUTPUT}"
 echo "================================================================="
