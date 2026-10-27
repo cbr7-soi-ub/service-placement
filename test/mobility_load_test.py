@@ -4,13 +4,19 @@
 Evaluates:
   "End-to-End Service P90 Response Time and SLO Violation Rate vs. Mobility Traffic Split"
 Across:
-  - Low (10 UE), Medium (20 UE), and High (50 UE) Workloads
+  - Single Static Replica (no controller / no pod migration) or Comparative Mode
+  - Low (10 UE), Medium (20 UE), and High (50 UE) Workloads (or custom workloads)
   - Target SLO: 3,000 ms
   - 4 Mobility Traffic Split steps (gnb-2 % : gnb-3 %):
       t1: 80% gnb-2, 20% gnb-3
       t2: 50% gnb-2, 50% gnb-3
       t3: 20% gnb-2, 80% gnb-3
       t4: 10% gnb-2, 90% gnb-3
+
+Endpoint Routing:
+  - Direct per-gNB routing: --gnb2-url (10.34.211.196:30090) & --gnb3-url (10.34.210.3:30090)
+  - Unified single endpoint: --vllm-url (or --url)
+  - Optional local IP binding for multi-TUN / UERANSIM setups: --gnb2-bind-ip & --gnb3-bind-ip
 
 All input, output, and logging paths are strictly relative to allow seamless execution
 from a user's laptop or the testbed cluster.
@@ -20,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 import csv
 import json
 import logging
@@ -27,6 +34,8 @@ import math
 import os
 from pathlib import Path
 import random
+import socket
+import subprocess
 import sys
 import time
 from typing import Any, NamedTuple
@@ -57,6 +66,84 @@ MOBILITY_PHASES = [
     {"phase": "t3", "gnb2_pct": 20, "gnb3_pct": 80, "split_str": "20:80"},
     {"phase": "t4", "gnb2_pct": 10, "gnb3_pct": 90, "split_str": "10:90"},
 ]
+
+
+def discover_tun_interfaces() -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Auto-detect active uesimtun* interfaces on host and classify into gnb-2 and gnb-3 pools.
+
+    Classification heuristics:
+      - gnb-2: Subnet 10.63.0.0/16 or 172.16.51.0/24 (Open5GS UPF on gnb-2)
+      - gnb-3: Subnet 10.64.0.0/16 or 172.16.52.0/24 (Open5GS UPF on gnb-3)
+      - Unmatched: Even-indexed to gnb-2, odd-indexed to gnb-3
+    """
+    gnb2_tuns: list[dict[str, str]] = []
+    gnb3_tuns: list[dict[str, str]] = []
+    other_tuns: list[dict[str, str]] = []
+    try:
+        out = subprocess.check_output(["ip", "-j", "addr", "show"], stderr=subprocess.DEVNULL).decode("utf-8")
+        data = json.loads(out)
+        for iface in data:
+            name = iface.get("ifname", "")
+            if not name.startswith("uesimtun"):
+                continue
+            for a in iface.get("addr_info", []):
+                if a.get("family") == "inet":
+                    ip = a.get("local", "")
+                    if not ip:
+                        continue
+                    item = {"iface": name, "ip": ip}
+                    if ip.startswith("10.63.") or ip.startswith("172.16.51."):
+                        gnb2_tuns.append(item)
+                    elif ip.startswith("10.64.") or ip.startswith("172.16.52."):
+                        gnb3_tuns.append(item)
+                    else:
+                        other_tuns.append(item)
+    except Exception as exc:
+        logger.debug("TUN auto-detection skipped / failed: %s", exc)
+
+    if other_tuns:
+        if not gnb2_tuns and not gnb3_tuns:
+            for idx, item in enumerate(other_tuns):
+                if idx % 2 == 0:
+                    gnb2_tuns.append(item)
+                else:
+                    gnb3_tuns.append(item)
+        elif not gnb2_tuns:
+            gnb2_tuns.extend(other_tuns)
+        elif not gnb3_tuns:
+            gnb3_tuns.extend(other_tuns)
+
+    return gnb2_tuns, gnb3_tuns
+
+
+def create_bound_connector(
+    bind_ip: str | None = None,
+    bind_iface: str | None = None,
+    limit: int = 500,
+) -> aiohttp.TCPConnector:
+    """Create TCPConnector optionally bound to a local IP and/or interface (SO_BINDTODEVICE)."""
+    kwargs: dict[str, Any] = {
+        "limit": limit,
+        "limit_per_host": limit,
+        "ttl_dns_cache": 300,
+    }
+    if bind_ip:
+        kwargs["local_addr"] = (bind_ip, 0)
+
+    if bind_iface:
+        def sock_factory(addr_info: Any) -> socket.socket:
+            family, type_, proto = addr_info[0], addr_info[1], addr_info[2]
+            s = socket.socket(family, type_, proto)
+            try:
+                so_dev = getattr(socket, "SO_BINDTODEVICE", 25)
+                s.setsockopt(socket.SOL_SOCKET, so_dev, bind_iface.encode("utf-8") + b"\0")
+            except Exception as exc:
+                logger.debug("SO_BINDTODEVICE on %s failed: %s", bind_iface, exc)
+            return s
+
+        kwargs["socket_factory"] = sock_factory
+
+    return aiohttp.TCPConnector(**kwargs)
 
 
 class RequestRecord(NamedTuple):
@@ -361,7 +448,6 @@ async def run_ue_worker(
             is_warmup=False,
         )
         results_list.append(rec)
-        # Yield briefly to event loop
         await asyncio.sleep(0.01)
 
 
@@ -528,13 +614,56 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
     json_path = out_dir / args.save_json
 
     workloads = [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+
+    # Resolve target endpoints
+    # By default, all UEs hit the single vLLM endpoint on gnb-2 (10.34.211.196:30090)
+    vllm_target = args.url or args.vllm_url or "http://10.34.211.196:30090/v1/chat/completions"
+    gnb2_url = args.gnb2_url or vllm_target
+    gnb3_url = args.gnb3_url or vllm_target
+
+    # Resolve TUN pools and source bindings
+    detected_gnb2, detected_gnb3 = ([], [])
+    if args.auto_detect_tuns:
+        detected_gnb2, detected_gnb3 = discover_tun_interfaces()
+
+    gnb2_tuns: list[dict[str, str]] = []
+    if args.gnb2_bind_ip or args.gnb2_bind_iface:
+        ips = [s.strip() for s in (args.gnb2_bind_ip or "").split(",") if s.strip()]
+        ifaces = [s.strip() for s in (args.gnb2_bind_iface or "").split(",") if s.strip()]
+        for idx in range(max(len(ips), len(ifaces), 1)):
+            ip = ips[idx % len(ips)] if ips else ""
+            iface = ifaces[idx % len(ifaces)] if ifaces else ""
+            gnb2_tuns.append({"iface": iface, "ip": ip})
+    elif detected_gnb2:
+        gnb2_tuns = detected_gnb2
+
+    gnb3_tuns: list[dict[str, str]] = []
+    if args.gnb3_bind_ip or args.gnb3_bind_iface:
+        ips = [s.strip() for s in (args.gnb3_bind_ip or "").split(",") if s.strip()]
+        ifaces = [s.strip() for s in (args.gnb3_bind_iface or "").split(",") if s.strip()]
+        for idx in range(max(len(ips), len(ifaces), 1)):
+            ip = ips[idx % len(ips)] if ips else ""
+            iface = ifaces[idx % len(ifaces)] if ifaces else ""
+            gnb3_tuns.append({"iface": iface, "ip": ip})
+    elif detected_gnb3:
+        gnb3_tuns = detected_gnb3
+
     logger.info("Starting Mobility Traffic Split Evaluation")
     logger.info("Mode             : %s", args.mode)
     logger.info("Workloads        : %s UEs", workloads)
     logger.info("Target SLO       : %.0f ms", args.slo_threshold_ms)
     logger.info("Phase Duration   : %.1f seconds per split", args.phase_duration)
-    logger.info("gnb-2 Target URL : %s", args.gnb2_url)
-    logger.info("gnb-3 Target URL : %s", args.gnb3_url)
+    logger.info("gnb-2 Target URL : %s", gnb2_url)
+    logger.info("gnb-3 Target URL : %s", gnb3_url)
+    if gnb2_tuns:
+        logger.info("gnb-2 TUN Binding: %s", [f"{t.get('iface') or 'sock'}:{t.get('ip') or 'any'}" for t in gnb2_tuns])
+    else:
+        logger.info("gnb-2 TUN Binding: Virtual simulated mode (X-Serving-GNB / 10.63.1.x header injection)")
+
+    if gnb3_tuns:
+        logger.info("gnb-3 TUN Binding: %s", [f"{t.get('iface') or 'sock'}:{t.get('ip') or 'any'}" for t in gnb3_tuns])
+    else:
+        logger.info("gnb-3 TUN Binding: Virtual simulated mode (X-Serving-GNB / 10.64.1.x header injection)")
     logger.info("Output Directory : %s", out_dir)
 
     chat_payload = build_chat_payload(
@@ -549,15 +678,36 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
     all_raw_records: list[RequestRecord] = []
     req_counter = [0]
 
-    conn = aiohttp.TCPConnector(limit=500, limit_per_host=250, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(connector=conn) as session:
+    async with AsyncExitStack() as stack:
+        session_gnb2_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
+        if gnb2_tuns:
+            for t in gnb2_tuns:
+                conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
+                sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                session_gnb2_pool.append((sess, t))
+        else:
+            conn = create_bound_connector(None, None)
+            sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+            session_gnb2_pool.append((sess, None))
+
+        session_gnb3_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
+        if gnb3_tuns:
+            for t in gnb3_tuns:
+                conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
+                sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                session_gnb3_pool.append((sess, t))
+        else:
+            conn = create_bound_connector(None, None)
+            sess = await stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+            session_gnb3_pool.append((sess, None))
+
         for wl in workloads:
             for p_info in MOBILITY_PHASES:
                 print_banner(wl, p_info, args.mode)
 
                 # Partition UEs between gnb-2 and gnb-3 according to split ratio
                 gnb2_ratio = p_info["gnb2_pct"] / 100.0
-                gnb2_ues = max(1, round(wl * gnb2_ratio))
+                gnb2_ues = max(1, round(wl * gnb2_ratio)) if wl > 1 else (1 if p_info["gnb2_pct"] >= 50 else 0)
                 gnb3_ues = wl - gnb2_ues
                 if gnb3_ues < 0:
                     gnb3_ues = 0
@@ -575,12 +725,13 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
                 tasks = []
                 # Launch gnb-2 UE workers
                 for i in range(gnb2_ues):
-                    ue_ip = f"10.63.1.{10 + i}"
+                    sess, t_info = session_gnb2_pool[i % len(session_gnb2_pool)]
+                    ue_ip = t_info.get("ip") if (t_info and t_info.get("ip")) else f"10.63.1.{10 + i}"
                     t = asyncio.create_task(
                         run_ue_worker(
                             worker_id=i,
-                            session=session,
-                            url=args.url or args.gnb2_url,
+                            session=sess,
+                            url=gnb2_url,
                             payload=chat_payload,
                             workload_ue=wl,
                             phase=p_info["phase"],
@@ -599,12 +750,13 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
 
                 # Launch gnb-3 UE workers
                 for j in range(gnb3_ues):
-                    ue_ip = f"10.64.1.{10 + j}"
+                    sess, t_info = session_gnb3_pool[j % len(session_gnb3_pool)]
+                    ue_ip = t_info.get("ip") if (t_info and t_info.get("ip")) else f"10.64.1.{10 + j}"
                     t = asyncio.create_task(
                         run_ue_worker(
                             worker_id=gnb2_ues + j,
-                            session=session,
-                            url=args.url or args.gnb3_url,
+                            session=sess,
+                            url=gnb3_url,
                             payload=chat_payload,
                             workload_ue=wl,
                             phase=p_info["phase"],
@@ -683,14 +835,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=["baseline", "proposed", "gpu_hpa", "adaptive"],
-        default="proposed",
-        help="Experiment approach mode under evaluation (default: 'proposed')",
+        choices=["static", "baseline", "proposed", "gpu_hpa", "adaptive"],
+        default="static",
+        help="Experiment approach mode under evaluation (default: 'static')",
     )
     parser.add_argument(
         "--workloads",
         default="10,20,50",
-        help="Comma-separated concurrent UE workloads (default: '10,20,50')",
+        help="Comma-separated concurrent UE workloads, e.g. '20' or '10,20,50' (default: '10,20,50')",
     )
     parser.add_argument(
         "--phase-duration",
@@ -716,20 +868,58 @@ def parse_args() -> argparse.Namespace:
         default=3000.0,
         help="Target P90 latency SLO threshold in ms (default: 3000.0 ms)",
     )
+    default_endpoint = "http://10.34.211.196:30090/v1/chat/completions"
+    parser.add_argument(
+        "--vllm-url",
+        default=default_endpoint,
+        help="Unified target endpoint URL for vLLM (default: http://10.34.211.196:30090/v1/chat/completions)",
+    )
     parser.add_argument(
         "--gnb2-url",
-        default="http://10.34.211.196:30090/v1/chat/completions",
-        help="Target endpoint URL for gnb-2 UEs (default: http://10.34.211.196:30090/v1/chat/completions)",
+        default=None,
+        help="Target endpoint URL for gnb-2 UEs (default: same as --vllm-url)",
     )
     parser.add_argument(
         "--gnb3-url",
-        default="http://10.34.210.3:30090/v1/chat/completions",
-        help="Target endpoint URL for gnb-3 UEs (default: http://10.34.210.3:30090/v1/chat/completions)",
+        default=None,
+        help="Target endpoint URL for gnb-3 UEs (default: same as --vllm-url)",
+    )
+    parser.add_argument(
+        "--gnb2-bind-ip",
+        default=None,
+        help="Optional local source IP(s) to bind for gnb-2 UEs (e.g., 10.63.1.2 or comma-separated)",
+    )
+    parser.add_argument(
+        "--gnb3-bind-ip",
+        default=None,
+        help="Optional local source IP(s) to bind for gnb-3 UEs (e.g., 10.64.1.2 or comma-separated)",
+    )
+    parser.add_argument(
+        "--gnb2-bind-iface",
+        default=None,
+        help="Optional interface name(s) to bind for gnb-2 UEs (e.g., uesimtun0 or comma-separated)",
+    )
+    parser.add_argument(
+        "--gnb3-bind-iface",
+        default=None,
+        help="Optional interface name(s) to bind for gnb-3 UEs (e.g., uesimtun1 or comma-separated)",
+    )
+    parser.add_argument(
+        "--auto-detect-tuns",
+        action="store_true",
+        default=True,
+        help="Auto-detect uesimtun* interfaces and partition them into gnb-2 and gnb-3 pools (default: True)",
+    )
+    parser.add_argument(
+        "--no-auto-detect-tuns",
+        dest="auto_detect_tuns",
+        action="store_false",
+        help="Disable auto-detection of uesimtun* interfaces",
     )
     parser.add_argument(
         "--url",
         default=None,
-        help="Override all URLs with a single VIP/Ingress endpoint if desired",
+        help="Alias for --vllm-url",
     )
     parser.add_argument(
         "--model",

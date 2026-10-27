@@ -1,168 +1,174 @@
-# 5G MEC Placement Controller: Mobility Hypothesis Test Suite
+# 5G MEC: Mobility Traffic Ratio & SLO Evaluation Guide
 
-This test suite evaluates the core hypothesis illustrated in the paper / presentation:
-> **"End-to-End Service P90 Response Time and SLO Violation Rate vs. Mobility Traffic Split"**
-> Evaluated across Low (10 UE), Medium (20 UE), and High (50 UE) workloads against a **Target SLO of 3,000 ms**, comparing:
-> 1. **Default K3s Baseline (Static / GPU-HPA)**
-> 2. **Proposed Approach (Mobility + SLO-Aware)**
-
-Across each workload, traffic shifts across 4 mobility phases ($t_1 \to t_2 \to t_3 \to t_4$):
-- **$t_1$ (80:20)**: 80% gnb-2, 20% gnb-3 (Initial pod on gnb-2)
-- **$t_2$ (50:50)**: 50% gnb-2, 50% gnb-3 (Sticky affinity prevents flapping)
-- **$t_3$ (20:80)**: 20% gnb-2, 80% gnb-3 (Migration trigger point: Proposed moves to gnb-3, Baseline stays on gnb-2 or triggers HPA scale-out)
-- **$t_4$ (10:90)**: 10% gnb-2, 90% gnb-3 (Steady state under high mobility)
-
-All scripts use **strictly relative paths** and standard Python 3 (`aiohttp`, `numpy`, `matplotlib`) so they run seamlessly on a **remote laptop** without path or environment modifications.
+This test suite evaluates how user mobility traffic shifts ($t_1 \to t_2 \to t_3 \to t_4$) across 5G cell sites (**gnb-2** vs **gnb-3**) impact End-to-End P90 Response Time and SLO Violation Rates (SLO target = 3,000 ms) against a **single static vLLM replica** running exclusively on **`gnb-2`** with **no controller** and **no pod migration**.
 
 ---
 
-## 1. Directory Structure
+## 1. Experimental Architecture & Traffic Flow
+
+The testbed cluster topology:
+- **`gnb-2`** (Edge Site 1, Node IP: `10.34.211.196`): **Host of the single vLLM pod**. UPF UE subnet: `10.63.1.0/24`.
+- **`gnb-3`** (Edge Site 2, Node IP: `10.34.210.3`): Remote Edge Cell (no local vLLM pod). UPF UE subnet: `10.64.1.0/24`.
+- **`core-5g`** (5G Core & Kubernetes Master, IP: `10.34.211.140`): Open5GS Control Plane (AMF, SMF, UDR, NRF).
+
+The vLLM inference engine is exposed via a **Kubernetes NodePort service on port `30090`**:
+- Target URL for **ALL UEs** by default:
+  `http://10.34.211.196:30090/v1/chat/completions`
+
+### End-to-End Path Differences:
+1. **Traffic from gnb-2 UEs** (IP `10.63.1.x` on `uesimtun*` connected to gnb-2):
+   - Ingresses through `gnb-2`'s UPF locally on node `gnb-2`.
+   - Reaches the local vLLM container on `gnb-2` directly.
+   - Zero cross-edge WAN traversal; minimal latency (~1,200–1,500 ms).
+2. **Traffic from gnb-3 UEs** (IP `10.64.1.x` on `uesimtun*` connected to gnb-3):
+   - Ingresses through `gnb-3`'s UPF on node `gnb-3`.
+   - Must traverse the edge-to-edge routed network (`gnb-3` $\to$ `gnb-2`) to reach `10.34.211.196:30090`.
+   - Incurs network serialization delay, cross-edge hops, and packet queueing.
+   - As traffic shifts to `gnb-3` ($t_3 = 80\%$ on gnb-3, $t_4 = 90\%$ on gnb-3), cross-edge congestion elevates P90 latency and triggers SLO breaches (> 3,000 ms).
 
 ```text
-5g-placement-controller/test/
-├── mobility_load_test.py             # Asynchronous multi-UE streaming load generator (10/20/50 UEs, t1..t4)
-├── plot_hypothesis.py                # Publication-grade two-panel plotter matching the hypothesis diagram
-├── run-hypothesis-test.sh            # Automated end-to-end hypothesis evaluation runner
-├── simulate_ueransim_mobility.sh     # UERANSIM & virtual multi-UE attachment simulator
-├── 01-telemetry.py                   # Prometheus telemetry diagnostic tool
-├── analyze_results.py                # 95% confidence interval statistics calculator
-├── benchmark_propagation_delay.py    # N=30 cross-site propagation delay benchmark
-├── live_kv_migration_test.py         # Live LMCache P2P migration test
-├── test_single_vllm_pod.py           # Single pod sanity testing tool
-├── verify_kv_cache.py                # LMCache verification utility
-├── visualize_results.py              # General benchmark dashboard visualizer
-└── results/
-    └── mobility_hypothesis/          # Relative output directory for CSV, JSON, JSONL, and PNG charts
-        ├── hypothesis_summary.csv    # Live evaluated metrics table
-        ├── hypothesis_summary.json   # Full structured run JSON
-        ├── hypothesis_reference_summary.csv  # Calibrated baseline reference dataset
-        └── end_to_end_p90_slo_mobility_split.png # Generated publication chart
+  Phase t1 (80% gnb-2 : 20% gnb-3)  ===> 80% Local (Fast),  20% Remote Cross-Edge
+  Phase t2 (50% gnb-2 : 50% gnb-3)  ===> 50% Local,         50% Remote Cross-Edge
+  Phase t3 (20% gnb-2 : 80% gnb-3)  ===> 20% Local,         80% Remote Cross-Edge (Latency Rises)
+  Phase t4 (10% gnb-2 : 90% gnb-3)  ===> 10% Local,         90% Remote Cross-Edge (SLO Violations!)
 ```
 
 ---
 
-## 2. Step-by-Step Workflow & Exact Commands
+## 2. Deploying the Single Static Replica on `gnb-2`
 
-### A. Copying Files Between Core Server and Laptop (`scp`)
-
-#### From your Laptop: Pull the test suite from Server to Laptop
+A single pinned manifest is provided in the repository:
 ```bash
-# Copy the entire 5g-placement-controller repository to your laptop:
-scp -r member@10.34.211.140:/home/member/5g-placement-controller ~/5g-placement-controller
-
-# OR copy only the test directory and requirements:
-mkdir -p ~/5g-placement-test
-scp -r member@10.34.211.140:/home/member/5g-placement-controller/test ~/5g-placement-test/
-scp member@10.34.211.140:/home/member/5g-placement-controller/requirements.txt ~/5g-placement-test/
+kubectl apply -f /home/member/5g-placement-controller/manifests/vllm-single-replica-gnb2.yaml
 ```
 
-#### On your Laptop: Install lightweight dependencies
+Verify that the vLLM pod is running on `gnb-2`:
 ```bash
-cd ~/5g-placement-controller
-# (Optional) create local virtualenv:
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+kubectl get pods -n services -l app=vllm-edge-inference -o wide
+```
+*Expected Output:*
+```text
+NAME                                   READY   STATUS    IP              NODE    
+vllm-edge-inference-5bb58bbf75-76knm   2/2     Running   172.16.20.117   gnb-2   
 ```
 
-#### From your Laptop: Push test results back to Server (optional)
+Verify the endpoint accepts completions:
 ```bash
-scp -r ~/5g-placement-controller/test/results/mobility_hypothesis \
-  member@10.34.211.140:/home/member/5g-placement-controller/test/results/
+curl -s http://10.34.211.196:30090/v1/models
 ```
 
 ---
 
-### B. Running Multi-UE / UERANSIM Mobility Simulator
+## 3. Running UERANSIM Multi-UE on the Laptop
 
-To simulate UEs moving across cells from gnb-2 to gnb-3 across phases $t_1 \to t_4$:
+Use the dedicated script `test/run-multi-ue.sh` to spawn and manage real multi-UE 5G connections on your laptop.
 
-#### On the Server / Edge Machine:
+### Prerequisites on Laptop:
+- Linux OS with root/sudo access (required for TUN device creation).
+- UERANSIM compiled (`build/nr-ue`).
+- Laptop IP has network connectivity to `10.34.211.196` and `10.34.210.3`.
+
+### Commands:
+
+#### A. Start Multi-UE with a Specific Split:
 ```bash
-# Automatic mode (spawns real UERANSIM UEs if run with sudo, or virtual UEs otherwise):
-cd /home/member/5g-placement-controller/test
-./simulate_ueransim_mobility.sh 20 60
+# Launch 20 UEs with an 80:20 split (16 UEs on gnb-2, 4 UEs on gnb-3):
+sudo ./run-multi-ue.sh start 20 --split 80:20
+
+# Launch explicit counts per site (e.g. 10 on gnb-2 and 10 on gnb-3):
+sudo ./run-multi-ue.sh start --gnb2 10 --gnb3 10
 ```
-- Argument 1: Total UEs (`10`, `20`, or `50`).
-- Argument 2: Dwell seconds per phase (e.g. `60`s).
+
+#### B. Check Active UEs & TUN Interfaces:
+```bash
+sudo ./run-multi-ue.sh status
+```
+*Sample Output:*
+```text
+=================================================================
+   UERANSIM MULTI-UE STATUS                                      
+=================================================================
+Tracked UE Instances:
+  PID      IMSI               SITE     STATE    CONFIG                   
+  12345    imsi-001011000002001 gnb-2    RUNNING  ue-gnb2-001011000002001.yaml
+  12346    imsi-001011000003001 gnb-3    RUNNING  ue-gnb3-001011000003001.yaml
+
+Active 'uesimtun*' Network Interfaces:
+  - uesimtun0: 10.63.1.2/24  [gnb-2 (Edge Site 1 - Local vLLM)]
+  - uesimtun1: 10.64.1.2/24  [gnb-3 (Edge Site 2 - Cross-Edge)]
+=================================================================
+```
+
+#### C. Run the Automated 4-Phase Mobility Lifecycle:
+```bash
+# Automatically steps through t1 (80:20) -> t2 (50:50) -> t3 (20:80) -> t4 (10:90):
+sudo ./run-multi-ue.sh mobility 20 60
+```
+
+#### D. Stop All UEs:
+```bash
+sudo ./run-multi-ue.sh stop
+```
 
 ---
 
-### C. Running Placement Controller
+## 4. Running the Mobility Load Test
 
-Run the controller in the background or in a separate terminal on the **core server** (`10.34.211.140`):
+The load testing harness is implemented in `test/mobility_load_test.py` and wrapped by `test/run-hypothesis-test.sh`.
 
-#### Mode 1: Default K3s Baseline (GPU-HPA)
-Simulates standard Kubernetes HPA driven by GPU utilization (`DCGM_FI_DEV_GPU_UTIL > 80%`), blind to UE mobility:
+### Key Features:
+- **Default Endpoint**: All UEs hit `http://10.34.211.196:30090/v1/chat/completions` on `gnb-2`.
+- **Auto-Detect TUNs**: Detects `uesimtun*` devices on the machine, binding `gnb-2` workers to `10.63.1.x` interfaces and `gnb-3` workers to `10.64.1.x` interfaces using `SO_BINDTODEVICE`.
+- **Graceful Virtual Fallback**: If run without root or without active TUNs, it seamlessly runs in virtual simulation mode, tagging requests with `X-Serving-GNB` and `X-UE-IP` headers.
+- **Strictly Relative Paths**: All inputs, outputs, CSVs, and figures are stored relative to `test/results/mobility_hypothesis`.
+
+### Execution Options:
+
+#### Option 1: Automated Test Runner (Recommended)
 ```bash
-cd /home/member/5g-placement-controller
-PYTHONPATH=controller .venv/bin/python3 controller/main.py \
-  --policy gpu_hpa \
-  --gpu-target-util 80.0 \
-  --max-replicas 3 \
-  --prom-url http://10.34.211.140:30990 \
-  --loop --poll-interval 10.0
+# Run Single Static Replica test with 20 UEs, 60 seconds per phase:
+./run-hypothesis-test.sh static "20" 60
+
+# Run across all three standard workloads (10, 20, 50 UEs):
+./run-hypothesis-test.sh static "10,20,50" 60
+
+# Quick smoke test (15 seconds per phase):
+./run-hypothesis-test.sh static "20" 15
 ```
 
-#### Mode 2: Proposed Approach (Mobility + SLO-Aware)
-Continuously monitors serving gNodeB request arrival rates ($\lambda_n$), respects Little's Law queueing guards, and performs proactive migration when mobility shifts:
-```bash
-cd /home/member/5g-placement-controller
-PYTHONPATH=controller .venv/bin/python3 controller/main.py \
-  --policy adaptive \
-  --slo-ms 3000.0 \
-  --startup-lag 60.0 \
-  --cooldown-down 90.0 \
-  --max-replicas 2 \
-  --prom-url http://10.34.211.140:30990 \
-  --loop --poll-interval 10.0
-```
-
----
-
-### D. Running Automated Hypothesis Test Suite from Laptop
-
-You can run the entire experiment with a single command from your laptop:
-
-```bash
-cd ~/5g-placement-controller/test
-
-# 1. Run Proposed Approach across 10, 20, and 50 UE workloads:
-./run-hypothesis-test.sh proposed "10,20,50" 60
-
-# 2. Run Default K3s Baseline across 10, 20, and 50 UE workloads:
-./run-hypothesis-test.sh baseline "10,20,50" 60
-
-# 3. Or run both sequentially with cooldown:
-./run-hypothesis-test.sh all "10,20,50" 60
-```
-
-#### Direct Python Execution:
+#### Option 2: Direct Python Command
 ```bash
 python3 mobility_load_test.py \
-  --mode proposed \
-  --workloads 10,20,50 \
+  --mode static \
+  --workloads 20 \
   --phase-duration 60 \
-  --gnb2-url http://10.34.211.196:30090/v1/chat/completions \
-  --gnb3-url http://10.34.210.3:30090/v1/chat/completions \
   --slo-threshold-ms 3000.0
 ```
 
+#### Option 3: Manual Source IP or Interface Binding
+```bash
+python3 mobility_load_test.py \
+  --mode static \
+  --workloads 20 \
+  --gnb2-bind-iface uesimtun0 \
+  --gnb3-bind-iface uesimtun1 \
+  --vllm-url http://10.34.211.196:30090/v1/chat/completions
+```
+
 ---
 
-### E. Visualizing and Plotting Results
+## 5. Visualizing & Plotting the Hypothesis
 
-Generate the two-panel chart from the evaluated CSV results:
+`run-hypothesis-test.sh` automatically runs the plotter upon test completion. You can also re-plot at any time:
+
 ```bash
-cd ~/5g-placement-controller/test
-
-# Plot from live evaluated results:
 python3 plot_hypothesis.py \
   --results results/mobility_hypothesis/hypothesis_summary.csv \
   --output results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png
-
-# Plot reference benchmark dataset directly:
-python3 plot_hypothesis.py --reference
 ```
 
-The output image is saved in:
-`results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png`
+### Chart Layout:
+- **Top Panel**: End-to-End P90 Response Time (ms) curve plotted against the red dashed **Target SLO threshold (3,000 ms)**.
+- **Bottom Panel**: SLO Violation Rate (%) bar chart showing violation rates climbing from 0% at $t_1$ up to 25–40% at $t_4$ under high workload.
+- The high-resolution (300 DPI) publication figure is saved to:
+  `test/results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png`

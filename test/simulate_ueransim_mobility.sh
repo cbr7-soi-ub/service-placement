@@ -31,16 +31,31 @@ PHASE_DURATION="${2:-60}"
 MODE="${3:-auto}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-UERANSIM_DIR="/home/member/Open5GS-Testbed/ueransim"
-NR_UE="${UERANSIM_DIR}/build/nr-ue"
 TMPDIR_UE="/tmp/ueransim-mobility-configs"
+
+# Discover nr-ue binary across potential repository and install locations
+NR_UE="${UERANSIM_BIN:-}"
+if [[ -z "$NR_UE" ]]; then
+  for cand in \
+    "${SCRIPT_DIR}/build/nr-ue" \
+    "${SCRIPT_DIR}/../Open5GS-Testbed/ueransim/build/nr-ue" \
+    "/home/member/Open5GS-Testbed/ueransim/build/nr-ue" \
+    "$HOME/Open5GS-Testbed/ueransim/build/nr-ue" \
+    "$HOME/ueransim/build/nr-ue" \
+    "$(command -v nr-ue 2>/dev/null || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      NR_UE="$cand"
+      break
+    fi
+  done
+fi
 
 GNB2_IP="10.34.211.196"
 GNB3_IP="10.34.210.3"
 
 # Detect if real UERANSIM binary is available and user is root
 if [[ "${MODE}" == "auto" ]]; then
-  if [[ -x "${NR_UE}" && $EUID -eq 0 ]]; then
+  if [[ -n "${NR_UE}" && -x "${NR_UE}" && $EUID -eq 0 ]]; then
     MODE="ueransim"
   else
     MODE="virtual"

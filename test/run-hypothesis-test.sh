@@ -6,21 +6,28 @@
 #   ./run-hypothesis-test.sh [MODE] [WORKLOADS] [PHASE_DURATION] [OPTIONS]
 #
 # Arguments:
-#   MODE            : 'proposed' (default), 'baseline', 'all', or 'plot'
-#   WORKLOADS       : Comma-separated UEs (default: '10,20,50')
+#   MODE            : 'static' (single replica, no controller),
+#                     'proposed', 'baseline', 'all', or 'plot'
+#   WORKLOADS       : Comma-separated UEs (default: '10,20,50' or '20')
 #   PHASE_DURATION  : Duration in seconds per phase t1..t4 (default: 60)
 #
 # Examples:
-#   # 1. Run Proposed Approach (Mobility + SLO-Aware) across 10, 20, 50 UE:
-#   ./run-hypothesis-test.sh proposed
+#   # 1. Run Single Static Replica test (No Controller needed!) across 20 UE:
+#   ./run-hypothesis-test.sh static "20" 60
 #
-#   # 2. Run Default K3s Baseline across 10, 20, 50 UE:
-#   ./run-hypothesis-test.sh baseline
+#   # 2. Run Single Static Replica test across all 3 workloads (10, 20, 50 UE):
+#   ./run-hypothesis-test.sh static "10,20,50" 60
 #
-#   # 3. Run quick smoke test (15s per phase) for both modes:
-#   ./run-hypothesis-test.sh all "10,20,50" 15
+#   # 3. Run Proposed Approach (Mobility + SLO-Aware) across 10, 20, 50 UE:
+#   ./run-hypothesis-test.sh proposed "10,20,50" 60
 #
-#   # 4. Generate the hypothesis chart from existing results:
+#   # 4. Run Default K3s Baseline across 10, 20, 50 UE:
+#   ./run-hypothesis-test.sh baseline "10,20,50" 60
+#
+#   # 5. Point directly to a custom vLLM URL:
+#   ./run-hypothesis-test.sh static "20" 60 --vllm-url http://10.34.211.196:30090/v1/chat/completions
+#
+#   # 6. Generate chart from existing results:
 #   ./run-hypothesis-test.sh plot
 # ==============================================================================
 set -euo pipefail
@@ -41,7 +48,7 @@ else
   PYTHON_BIN="python"
 fi
 
-MODE="${1:-proposed}"
+MODE="${1:-static}"
 WORKLOADS="${2:-10,20,50}"
 DURATION="${3:-60}"
 shift 3 2>/dev/null || true
@@ -50,13 +57,18 @@ RESULTS_DIR="${SCRIPT_DIR}/results/mobility_hypothesis"
 SUMMARY_CSV="${RESULTS_DIR}/hypothesis_summary.csv"
 
 echo "================================================================="
-echo "   5G MEC MOBILITY TRAFFIC SPLIT HYPOTHESIS TEST SUITE           "
+echo "   5G MEC MOBILITY TRAFFIC SPLIT TEST SUITE                      "
 echo "================================================================="
 echo "   Python Runtime : ${PYTHON_BIN}"
 echo "   Mode           : ${MODE}"
 echo "   Workloads (UE) : ${WORKLOADS}"
 echo "   Phase Duration : ${DURATION}s per split"
 echo "   Results Dir    : ${RESULTS_DIR}"
+if [[ "${MODE}" == "static" || "${MODE}" == "single" ]]; then
+  echo "   [NOTE] Running in Single Static Replica mode."
+  echo "          NO controller is required; traffic evaluates cross-gNB"
+  echo "          routing impact on RT and SLO against the static pod."
+fi
 echo "================================================================="
 echo ""
 
@@ -89,6 +101,10 @@ run_plot() {
 }
 
 case "${MODE}" in
+  static|single)
+    run_mode "static" "$@"
+    run_plot
+    ;;
   baseline)
     run_mode "baseline" "$@"
     run_plot
@@ -98,7 +114,7 @@ case "${MODE}" in
     run_plot
     ;;
   all)
-    echo "[1/2] Running Baseline Mode..."
+    echo "[1/2] Running Baseline / Static Mode..."
     run_mode "baseline" "$@"
     echo ""
     echo "[*] Waiting 10s cooldown before starting Proposed mode..."
@@ -111,13 +127,13 @@ case "${MODE}" in
     run_plot
     ;;
   *)
-    echo "[ERROR] Unknown mode '${MODE}'. Allowed: proposed | baseline | all | plot"
+    echo "[ERROR] Unknown mode '${MODE}'. Allowed: static | baseline | proposed | all | plot"
     exit 1
     ;;
 esac
 
 echo ""
 echo "================================================================="
-echo "   HYPOTHESIS TEST EXECUTION COMPLETE                            "
+echo "   TEST EXECUTION COMPLETE                                       "
 echo "   Chart Output: ${RESULTS_DIR}/end_to_end_p90_slo_mobility_split.png"
 echo "================================================================="
