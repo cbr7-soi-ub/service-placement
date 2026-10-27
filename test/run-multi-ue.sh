@@ -246,7 +246,10 @@ start_multi_ue() {
     exit 1
   fi
 
+  # Stop any lingering instances and clean up stale state from previous runs
+  stop_all_ues >/dev/null 2>&1 || true
   mkdir -p "${CONFIGS_DIR}" "${LOGS_DIR}"
+  rm -f "${PIDS_FILE}"
   touch "${PIDS_FILE}"
 
   local total=$(( count_gnb2 + count_gnb3 + count_core ))
