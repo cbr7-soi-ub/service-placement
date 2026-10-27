@@ -2,11 +2,13 @@
 # ==============================================================================
 # 5G MEC Multi-UE & UERANSIM Mobility Manager (Laptop / Host)
 #
-# Spawns, monitors, and manages multiple UERANSIM UE instances attached to
-# Edge Site 1 (gnb-2: 10.34.211.196) and Edge Site 2 (gnb-3: 10.34.210.3).
-# Creates real Linux 'uesimtun*' TUN interfaces with subnets:
-#   - gnb-2: 10.63.1.0/24 (local to vLLM replica)
-#   - gnb-3: 10.64.1.0/24 (cross-edge traversal to vLLM replica)
+# Spawns, monitors, and manages multiple UERANSIM UE instances using fixed IMSIs
+# with pre-allocated static IP reservations in Open5GS:
+#   - gnb-2 (Edge Site 1 - Local vLLM)   : 10.34.211.196 -> APN embb.gnb2.testbed -> IP 10.63.1.<100+i>
+#   - gnb-3 (Edge Site 2 - Cross-Edge)   : 10.34.210.3   -> APN embb.gnb3.testbed -> IP 10.64.1.<100+i>
+#   - core  (Core Site)                  : 10.34.211.140 -> APN embb.testbed      -> IP 172.16.45.<100+i>
+#
+# Fixed IMSI Range: imsi-001015000000001 through imsi-001015000000050 (50 UEs)
 #
 # Usage:
 #   sudo ./run-multi-ue.sh start [TOTAL_UES] [--split GNB2:GNB3]
@@ -19,8 +21,8 @@
 #   # 1. Launch 20 UEs with 80:20 split (16 on gnb-2, 4 on gnb-3):
 #   sudo ./run-multi-ue.sh start 20 --split 80:20
 #
-#   # 2. Launch explicit counts (e.g. 10 on gnb-2, 10 on gnb-3):
-#   sudo ./run-multi-ue.sh start --gnb2 10 --gnb3 10
+#   # 2. Launch explicit counts per site:
+#   sudo ./run-multi-ue.sh start --gnb2 16 --gnb3 4
 #
 #   # 3. View status of all active UE processes and uesimtun interfaces:
 #   sudo ./run-multi-ue.sh status
@@ -28,7 +30,7 @@
 #   # 4. Run automated 4-phase mobility lifecycle (t1->t2->t3->t4):
 #   sudo ./run-multi-ue.sh mobility 20 60
 #
-#   # 5. Stop all running UEs and clean up TUN devices:
+#   # 5. Stop all running UEs and teardown TUN devices:
 #   sudo ./run-multi-ue.sh stop
 # ==============================================================================
 set -euo pipefail
@@ -39,26 +41,25 @@ PIDS_FILE="${STATE_DIR}/ue_state.txt"
 CONFIGS_DIR="${STATE_DIR}/configs"
 LOGS_DIR="${STATE_DIR}/logs"
 
-# Default 5G Testbed Parameters
+# Default 5G Open5GS Parameters
 DEFAULT_GNB2_IP="10.34.211.196"
 DEFAULT_GNB3_IP="10.34.210.3"
+DEFAULT_CORE_IP="10.34.211.140"
 DEFAULT_MCC="001"
 DEFAULT_MNC="01"
 DEFAULT_KEY="465B5CE8B199B49FAA5F0A2EE238A6BC"
 DEFAULT_OPC="E8ED289DEBA952E4283B54E88E6183CA"
 DEFAULT_AMF="8000"
 DEFAULT_SST="1"
-DEFAULT_APN="embb.testbed"
-DEFAULT_START_IMSI_GNB2=1000002001
-DEFAULT_START_IMSI_GNB3=1000003001
+DEFAULT_IMSI_PREFIX="0010150000000"
 
-# Locate UERANSIM nr-ue binary
 find_nr_ue() {
   local candidates=(
     "${UERANSIM_BIN:-}"
     "${SCRIPT_DIR}/build/nr-ue"
     "${SCRIPT_DIR}/../Open5GS-Testbed/ueransim/build/nr-ue"
     "/home/member/Open5GS-Testbed/ueransim/build/nr-ue"
+    "$HOME/projects/lab/5g-ai-edge/ueransim/build/nr-ue"
     "$HOME/Open5GS-Testbed/ueransim/build/nr-ue"
     "$HOME/ueransim/build/nr-ue"
     "$(command -v nr-ue 2>/dev/null || true)"
@@ -80,6 +81,7 @@ check_root() {
   fi
 }
 
+# Generate complete, compliant UERANSIM YAML config
 generate_ue_config() {
   local out_file=$1
   local imsi=$2
@@ -90,6 +92,10 @@ generate_ue_config() {
 supi: 'imsi-${imsi}'
 mcc: '${DEFAULT_MCC}'
 mnc: '${DEFAULT_MNC}'
+protectionScheme: 0
+homeNetworkPublicKey: '5a8d38864820197c3394b92613b20b91633cbd897119273bf8e4a6f4eec0a650'
+homeNetworkPublicKeyId: 1
+routingIndicator: '0000'
 key: '${DEFAULT_KEY}'
 op: '${DEFAULT_OPC}'
 opType: 'OPC'
@@ -99,6 +105,16 @@ imeiSv: '4370816125816151'
 tunNetmask: '255.255.255.0'
 gnbSearchList:
   - ${gnb_ip}
+uacAic:
+  mps: false
+  mcs: false
+uacAcc:
+  normalClass: 0
+  class11: false
+  class12: false
+  class13: false
+  class14: false
+  class15: false
 sessions:
   - type: 'IPv4'
     apn: '${apn}'
@@ -108,6 +124,17 @@ configured-nssai:
   - sst: ${DEFAULT_SST}
 default-nssai:
   - sst: ${DEFAULT_SST}
+integrity:
+  IA1: true
+  IA2: true
+  IA3: true
+ciphering:
+  EA1: true
+  EA2: true
+  EA3: true
+integrityMaxRate:
+  uplink: 'full'
+  downlink: 'full'
 EOF
 }
 
@@ -116,7 +143,7 @@ stop_all_ues() {
   local stopped=0
 
   if [[ -f "${PIDS_FILE}" ]]; then
-    while IFS=":" read -r pid imsi site cfg log; do
+    while IFS=":" read -r pid imsi site apn cfg log; do
       if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
         kill "${pid}" 2>/dev/null || true
         stopped=$(( stopped + 1 ))
@@ -125,7 +152,7 @@ stop_all_ues() {
     rm -f "${PIDS_FILE}"
   fi
 
-  # Fallback cleanup of any orphaned nr-ue processes
+  # Fallback cleanup of any orphaned nr-ue processes from multi-ue
   local orphaned
   orphaned=$(pgrep -f "nr-ue -c /tmp/ueransim-multi-ue" 2>/dev/null || true)
   if [[ -n "${orphaned}" ]]; then
@@ -142,7 +169,7 @@ stop_all_ues() {
   local remaining_tuns
   remaining_tuns=$(ip link show | grep -o 'uesimtun[0-9]*' | tr '\n' ' ' || true)
   if [[ -n "${remaining_tuns}" ]]; then
-    echo "    Remaining TUNs (may belong to another session): ${remaining_tuns}"
+    echo "    Remaining TUNs: ${remaining_tuns}"
   else
     echo "    [✓] All uesimtun interfaces cleared."
   fi
@@ -156,16 +183,16 @@ show_status() {
   local running_count=0
   if [[ -f "${PIDS_FILE}" ]]; then
     echo "Tracked UE Instances (${PIDS_FILE}):"
-    printf "  %-8s %-18s %-8s %-8s %-25s\n" "PID" "IMSI" "SITE" "STATE" "CONFIG"
-    printf "  %-8s %-18s %-8s %-8s %-25s\n" "--------" "------------------" "--------" "--------" "-------------------------"
-    while IFS=":" read -r pid imsi site cfg log; do
+    printf "  %-8s %-18s %-8s %-20s %-8s %-20s\n" "PID" "IMSI" "SITE" "APN" "STATE" "CONFIG"
+    printf "  %-8s %-18s %-8s %-20s %-8s %-20s\n" "--------" "------------------" "--------" "--------------------" "--------" "--------------------"
+    while IFS=":" read -r pid imsi site apn cfg log; do
       if [[ -n "${pid}" ]]; then
         local st="STOPPED"
         if kill -0 "${pid}" 2>/dev/null; then
           st="RUNNING"
           running_count=$(( running_count + 1 ))
         fi
-        printf "  %-8s %-18s %-8s %-8s %-25s\n" "${pid}" "imsi-${imsi}" "${site}" "${st}" "$(basename "${cfg}")"
+        printf "  %-8s %-18s %-8s %-20s %-8s %-20s\n" "${pid}" "imsi-${imsi}" "${site}" "${apn}" "${st}" "$(basename "${cfg}")"
       fi
     done < "${PIDS_FILE}"
   else
@@ -184,10 +211,12 @@ show_status() {
         local ipinfo
         ipinfo=$(ip -o -4 addr show "${ifname}" 2>/dev/null | awk '{print $4}' || echo "no-ip")
         local site_tag="unknown"
-        if [[ "${ipinfo}" == 10.63.* ]]; then
+        if [[ "${ipinfo}" == 10.63.1.* ]]; then
           site_tag="gnb-2 (Edge Site 1 - Local vLLM)"
-        elif [[ "${ipinfo}" == 10.64.* ]]; then
+        elif [[ "${ipinfo}" == 10.64.1.* ]]; then
           site_tag="gnb-3 (Edge Site 2 - Cross-Edge)"
+        elif [[ "${ipinfo}" == 172.16.45.* ]]; then
+          site_tag="core (Core Site)"
         fi
         echo "  - ${ifname}: ${ipinfo}  [${site_tag}]"
       fi
@@ -205,8 +234,10 @@ start_multi_ue() {
 
   local count_gnb2=$1
   local count_gnb3=$2
-  local gnb2_ip="${3:-$DEFAULT_GNB2_IP}"
-  local gnb3_ip="${4:-$DEFAULT_GNB3_IP}"
+  local count_core="${3:-0}"
+  local gnb2_ip="${4:-$DEFAULT_GNB2_IP}"
+  local gnb3_ip="${5:-$DEFAULT_GNB3_IP}"
+  local core_ip="${6:-$DEFAULT_CORE_IP}"
 
   local nr_ue_bin
   if ! nr_ue_bin=$(find_nr_ue); then
@@ -218,48 +249,74 @@ start_multi_ue() {
   mkdir -p "${CONFIGS_DIR}" "${LOGS_DIR}"
   touch "${PIDS_FILE}"
 
-  local total=$(( count_gnb2 + count_gnb3 ))
+  local total=$(( count_gnb2 + count_gnb3 + count_core ))
+  if [[ "${total}" -gt 50 ]]; then
+    echo "[WARNING] Requested ${total} UEs exceeds the provisioned 50-UE range (001015000000001..050)." >&2
+  fi
+
   echo "[*] Spawning ${total} UERANSIM UEs using binary: ${nr_ue_bin}"
-  echo "    gnb-2: ${count_gnb2} UEs -> ${gnb2_ip} (Subnet: 10.63.1.0/24)"
-  echo "    gnb-3: ${count_gnb3} UEs -> ${gnb3_ip} (Subnet: 10.64.1.0/24)"
+  echo "    gnb-2 : ${count_gnb2} UEs -> ${gnb2_ip} (APN: embb.gnb2.testbed -> Static: 10.63.1.101+)"
+  echo "    gnb-3 : ${count_gnb3} UEs -> ${gnb3_ip} (APN: embb.gnb3.testbed -> Static: 10.64.1.101+)"
+  if [[ "${count_core}" -gt 0 ]]; then
+    echo "    core  : ${count_core} UEs -> ${core_ip} (APN: embb.testbed      -> Static: 172.16.45.101+)"
+  fi
   echo ""
 
-  local launched=0
+  local ue_idx=1
 
-  # Launch gnb-2 UEs
+  # Launch gnb-2 UEs (UEs 1 .. count_gnb2)
   if [[ "${count_gnb2}" -gt 0 ]]; then
     echo "  [Site: gnb-2]"
-    for i in $(seq 1 "${count_gnb2}"); do
-      local suffix=$(( DEFAULT_START_IMSI_GNB2 + i ))
-      local imsi="${DEFAULT_MCC}${DEFAULT_MNC}${suffix}"
-      local cfg="${CONFIGS_DIR}/ue-gnb2-${imsi}.yaml"
-      local log="${LOGS_DIR}/ue-gnb2-${imsi}.log"
+    for _ in $(seq 1 "${count_gnb2}"); do
+      local imsi="${DEFAULT_IMSI_PREFIX}$(printf "%02d" "${ue_idx}")"
+      local cfg="${CONFIGS_DIR}/ue-${ue_idx}-${imsi}-gnb2.yaml"
+      local log="${LOGS_DIR}/ue-${ue_idx}-${imsi}-gnb2.log"
+      local apn="embb.gnb2.testbed"
 
-      generate_ue_config "${cfg}" "${imsi}" "${gnb2_ip}" "${DEFAULT_APN}"
+      generate_ue_config "${cfg}" "${imsi}" "${gnb2_ip}" "${apn}"
       "${nr_ue_bin}" -c "${cfg}" > "${log}" 2>&1 &
       local pid=$!
-      echo "${pid}:${imsi}:gnb-2:${cfg}:${log}" >> "${PIDS_FILE}"
-      echo "    [UE $((launched + 1))] imsi-${imsi} attached to gnb-2 (PID: ${pid})"
-      launched=$(( launched + 1 ))
+      echo "${pid}:${imsi}:gnb-2:${apn}:${cfg}:${log}" >> "${PIDS_FILE}"
+      echo "    [UE ${ue_idx}] imsi-${imsi} -> gnb-2 (Expected IP: 10.63.1.$((100 + ue_idx)), PID: ${pid})"
+      ue_idx=$(( ue_idx + 1 ))
       sleep 0.2
     done
   fi
 
-  # Launch gnb-3 UEs
+  # Launch gnb-3 UEs (UEs count_gnb2+1 .. count_gnb2+count_gnb3)
   if [[ "${count_gnb3}" -gt 0 ]]; then
     echo "  [Site: gnb-3]"
-    for j in $(seq 1 "${count_gnb3}"); do
-      local suffix=$(( DEFAULT_START_IMSI_GNB3 + j ))
-      local imsi="${DEFAULT_MCC}${DEFAULT_MNC}${suffix}"
-      local cfg="${CONFIGS_DIR}/ue-gnb3-${imsi}.yaml"
-      local log="${LOGS_DIR}/ue-gnb3-${imsi}.log"
+    for _ in $(seq 1 "${count_gnb3}"); do
+      local imsi="${DEFAULT_IMSI_PREFIX}$(printf "%02d" "${ue_idx}")"
+      local cfg="${CONFIGS_DIR}/ue-${ue_idx}-${imsi}-gnb3.yaml"
+      local log="${LOGS_DIR}/ue-${ue_idx}-${imsi}-gnb3.log"
+      local apn="embb.gnb3.testbed"
 
-      generate_ue_config "${cfg}" "${imsi}" "${gnb3_ip}" "${DEFAULT_APN}"
+      generate_ue_config "${cfg}" "${imsi}" "${gnb3_ip}" "${apn}"
       "${nr_ue_bin}" -c "${cfg}" > "${log}" 2>&1 &
       local pid=$!
-      echo "${pid}:${imsi}:gnb-3:${cfg}:${log}" >> "${PIDS_FILE}"
-      echo "    [UE $((launched + 1))] imsi-${imsi} attached to gnb-3 (PID: ${pid})"
-      launched=$(( launched + 1 ))
+      echo "${pid}:${imsi}:gnb-3:${apn}:${cfg}:${log}" >> "${PIDS_FILE}"
+      echo "    [UE ${ue_idx}] imsi-${imsi} -> gnb-3 (Expected IP: 10.64.1.$((100 + ue_idx)), PID: ${pid})"
+      ue_idx=$(( ue_idx + 1 ))
+      sleep 0.2
+    done
+  fi
+
+  # Launch Core UEs if requested
+  if [[ "${count_core}" -gt 0 ]]; then
+    echo "  [Site: core]"
+    for _ in $(seq 1 "${count_core}"); do
+      local imsi="${DEFAULT_IMSI_PREFIX}$(printf "%02d" "${ue_idx}")"
+      local cfg="${CONFIGS_DIR}/ue-${ue_idx}-${imsi}-core.yaml"
+      local log="${LOGS_DIR}/ue-${ue_idx}-${imsi}-core.log"
+      local apn="embb.testbed"
+
+      generate_ue_config "${cfg}" "${imsi}" "${core_ip}" "${apn}"
+      "${nr_ue_bin}" -c "${cfg}" > "${log}" 2>&1 &
+      local pid=$!
+      echo "${pid}:${imsi}:core:${apn}:${cfg}:${log}" >> "${PIDS_FILE}"
+      echo "    [UE ${ue_idx}] imsi-${imsi} -> core (Expected IP: 172.16.45.$((100 + ue_idx)), PID: ${pid})"
+      ue_idx=$(( ue_idx + 1 ))
       sleep 0.2
     done
   fi
@@ -277,11 +334,11 @@ run_mobility_lifecycle() {
   local phase_sec="${2:-60}"
 
   echo "================================================================="
-  echo "   UERANSIM AUTOMATED MOBILITY LIFECYCLE                         "
+  echo "   UERANSIM AUTOMATED MOBILITY LIFECYCLE (FIXED IMSI POOL)       "
   echo "================================================================="
-  echo "   Total Workload : ${total_ues} UEs"
+  echo "   Total Workload : ${total_ues} UEs (using fixed pool 001015000000001..)"
   echo "   Phase Duration : ${phase_sec} seconds per split"
-  echo "   4 Phases       : t1 (80:20) -> t2 (50:50) -> t3 (20:80) -> t4 (10:90)"
+  echo "   Phases         : t1 (80:20) -> t2 (50:50) -> t3 (20:80) -> t4 (10:90)"
   echo "================================================================="
 
   trap 'echo ""; echo "[*] Interrupted! Cleaning up..."; stop_all_ues; exit 130' SIGINT SIGTERM
@@ -308,7 +365,7 @@ run_mobility_lifecycle() {
     echo "================================================================="
 
     stop_all_ues
-    start_multi_ue "${ues_gnb2}" "${ues_gnb3}"
+    start_multi_ue "${ues_gnb2}" "${ues_gnb3}" 0
 
     echo "[*] Phase ${p_name} running for ${phase_sec}s..."
     sleep "${phase_sec}"
@@ -331,6 +388,7 @@ case "${COMMAND}" in
     SPLIT="50:50"
     COUNT_GNB2=""
     COUNT_GNB3=""
+    COUNT_CORE=0
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -340,6 +398,10 @@ case "${COMMAND}" in
           ;;
         --gnb3)
           COUNT_GNB3="$2"
+          shift 2
+          ;;
+        --core)
+          COUNT_CORE="$2"
           shift 2
           ;;
         --split)
@@ -357,15 +419,15 @@ case "${COMMAND}" in
       esac
     done
 
-    if [[ -n "${COUNT_GNB2}" || -n "${COUNT_GNB3}" ]]; then
+    if [[ -n "${COUNT_GNB2}" || -n "${COUNT_GNB3}" || "${COUNT_CORE}" -gt 0 ]]; then
       C2="${COUNT_GNB2:-0}"
       C3="${COUNT_GNB3:-0}"
-      start_multi_ue "${C2}" "${C3}"
+      start_multi_ue "${C2}" "${C3}" "${COUNT_CORE}"
     else
       P2=$(echo "${SPLIT}" | cut -d: -f1)
       C2=$(( TOTAL_UES * P2 / 100 ))
       C3=$(( TOTAL_UES - C2 ))
-      start_multi_ue "${C2}" "${C3}"
+      start_multi_ue "${C2}" "${C3}" "${COUNT_CORE}"
     fi
     ;;
 
@@ -385,7 +447,7 @@ case "${COMMAND}" in
     ;;
 
   help|-h|--help)
-    echo "5G MEC Multi-UE & UERANSIM Mobility Manager"
+    echo "5G MEC Multi-UE & UERANSIM Mobility Manager (Fixed IMSI & Static IP Pool)"
     echo ""
     echo "Usage:"
     echo "  sudo $0 start [TOTAL_UES] [--split GNB2:GNB3]     Start multi-UE with given ratio"

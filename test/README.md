@@ -63,6 +63,20 @@ curl -s http://10.34.211.196:30090/v1/models
 
 Use the dedicated script `test/run-multi-ue.sh` to spawn and manage real multi-UE 5G connections on your laptop.
 
+### Fixed IMSI & Static IP Reservation Scheme (50 UEs)
+All 50 subscribers are provisioned directly in Open5GS with reserved static IPs:
+- **IMSI Range**: `imsi-001015000000001` to `imsi-001015000000050`
+- **Key / OPC / AMF**: `465B5CE8B199B49FAA5F0A2EE238A6BC` / `E8ED289DEBA952E4283B54E88E6183CA` / `8000`
+- **IP Formula**: `IP = 100 + UE_INDEX`
+  - When attached to **`gnb-2`** (`embb.gnb2.testbed`): Static IP `10.63.1.<100+i>` (`10.63.1.101`–`10.63.1.150`)
+  - When attached to **`gnb-3`** (`embb.gnb3.testbed`): Static IP `10.64.1.<100+i>` (`10.64.1.101`–`10.64.1.150`)
+  - When attached to **`core`** (`embb.testbed`): Static IP `172.16.45.<100+i>` (`172.16.45.101`–`172.16.45.150`)
+
+To re-provision or verify the database at any time from `core-5g`:
+```bash
+python3 test/provision_open5gs_ues.py
+```
+
 ### Prerequisites on Laptop:
 - Linux OS with root/sudo access (required for TUN device creation).
 - UERANSIM compiled (`build/nr-ue`).
@@ -75,8 +89,8 @@ Use the dedicated script `test/run-multi-ue.sh` to spawn and manage real multi-U
 # Launch 20 UEs with an 80:20 split (16 UEs on gnb-2, 4 UEs on gnb-3):
 sudo ./run-multi-ue.sh start 20 --split 80:20
 
-# Launch explicit counts per site (e.g. 10 on gnb-2 and 10 on gnb-3):
-sudo ./run-multi-ue.sh start --gnb2 10 --gnb3 10
+# Launch explicit counts per site (e.g. 16 on gnb-2 and 4 on gnb-3):
+sudo ./run-multi-ue.sh start --gnb2 16 --gnb3 4
 ```
 
 #### B. Check Active UEs & TUN Interfaces:
@@ -89,13 +103,13 @@ sudo ./run-multi-ue.sh status
    UERANSIM MULTI-UE STATUS                                      
 =================================================================
 Tracked UE Instances:
-  PID      IMSI               SITE     STATE    CONFIG                   
-  12345    imsi-001011000002001 gnb-2    RUNNING  ue-gnb2-001011000002001.yaml
-  12346    imsi-001011000003001 gnb-3    RUNNING  ue-gnb3-001011000003001.yaml
+  PID      IMSI               SITE     APN                  STATE    CONFIG                   
+  12345    imsi-001015000000001 gnb-2    embb.gnb2.testbed    RUNNING  ue-1-001015000000001-gnb2.yaml
+  12346    imsi-001015000000017 gnb-3    embb.gnb3.testbed    RUNNING  ue-17-001015000000017-gnb3.yaml
 
 Active 'uesimtun*' Network Interfaces:
-  - uesimtun0: 10.63.1.2/24  [gnb-2 (Edge Site 1 - Local vLLM)]
-  - uesimtun1: 10.64.1.2/24  [gnb-3 (Edge Site 2 - Cross-Edge)]
+  - uesimtun0: 10.63.1.101/24  [gnb-2 (Edge Site 1 - Local vLLM)]
+  - uesimtun1: 10.64.1.117/24  [gnb-3 (Edge Site 2 - Cross-Edge)]
 =================================================================
 ```
 

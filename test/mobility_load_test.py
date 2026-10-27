@@ -726,7 +726,7 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
                 # Launch gnb-2 UE workers
                 for i in range(gnb2_ues):
                     sess, t_info = session_gnb2_pool[i % len(session_gnb2_pool)]
-                    ue_ip = t_info.get("ip") if (t_info and t_info.get("ip")) else f"10.63.1.{10 + i}"
+                    ue_ip = t_info.get("ip") if (t_info and t_info.get("ip")) else f"10.63.1.{101 + i}"
                     t = asyncio.create_task(
                         run_ue_worker(
                             worker_id=i,
@@ -751,7 +751,7 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
                 # Launch gnb-3 UE workers
                 for j in range(gnb3_ues):
                     sess, t_info = session_gnb3_pool[j % len(session_gnb3_pool)]
-                    ue_ip = t_info.get("ip") if (t_info and t_info.get("ip")) else f"10.64.1.{10 + j}"
+                    ue_ip = t_info.get("ip") if (t_info and t_info.get("ip")) else f"10.64.1.{101 + j}"
                     t = asyncio.create_task(
                         run_ue_worker(
                             worker_id=gnb2_ues + j,

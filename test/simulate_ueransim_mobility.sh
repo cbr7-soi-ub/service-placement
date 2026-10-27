@@ -92,51 +92,8 @@ launch_ueransim_split() {
   echo ">>> Entering Phase ${phase_label}: ${count_gnb2} UEs on gnb-2 | ${count_gnb3} UEs on gnb-3"
 
   if [[ "${MODE}" == "ueransim" ]]; then
-    # Real UERANSIM TUN mode
-    mkdir -p "${TMPDIR_UE}"
-    for i in $(seq 1 "${count_gnb2}"); do
-      imsi="0010110000020${i}"
-      cfg="${TMPDIR_UE}/ue-gnb2-${imsi}.yaml"
-      cat > "${cfg}" <<EOF
-supi: 'imsi-${imsi}'
-mcc: '001'
-mnc: '01'
-key: '465B5CE8B199B49FAA5F0A2EE238A6BC'
-op: 'E8ED289DEBA952E4283B54E88E6183CA'
-opType: 'OPC'
-amf: '8000'
-gnbSearchList:
-  - ${GNB2_IP}
-sessions:
-  - type: 'IPv4'
-    apn: 'embb.testbed'
-    slice: { sst: 1 }
-EOF
-      "${NR_UE}" -c "${cfg}" > /dev/null 2>&1 &
-      PIDS+=($!)
-    done
-
-    for j in $(seq 1 "${count_gnb3}"); do
-      imsi="0010110000030${j}"
-      cfg="${TMPDIR_UE}/ue-gnb3-${imsi}.yaml"
-      cat > "${cfg}" <<EOF
-supi: 'imsi-${imsi}'
-mcc: '001'
-mnc: '01'
-key: '465B5CE8B199B49FAA5F0A2EE238A6BC'
-op: 'E8ED289DEBA952E4283B54E88E6183CA'
-opType: 'OPC'
-amf: '8000'
-gnbSearchList:
-  - ${GNB3_IP}
-sessions:
-  - type: 'IPv4'
-    apn: 'embb.testbed'
-    slice: { sst: 1 }
-EOF
-      "${NR_UE}" -c "${cfg}" > /dev/null 2>&1 &
-      PIDS+=($!)
-    done
+    "${SCRIPT_DIR}/run-multi-ue.sh" stop >/dev/null 2>&1 || true
+    "${SCRIPT_DIR}/run-multi-ue.sh" start --gnb2 "${count_gnb2}" --gnb3 "${count_gnb3}"
   else
     echo "  [Virtual Mode] Traffic generator will inject X-Serving-GNB headers & IP tags directly."
   fi
@@ -144,12 +101,8 @@ EOF
   echo "  [Phase ${phase_label}] Running for ${PHASE_DURATION}s..."
   sleep "${PHASE_DURATION}"
 
-  # Terminate processes for this phase before next shift
   if [[ "${MODE}" == "ueransim" ]]; then
-    for pid in "${PIDS[@]:-}"; do
-      kill "${pid}" 2>/dev/null || true
-    done
-    PIDS=()
+    "${SCRIPT_DIR}/run-multi-ue.sh" stop >/dev/null 2>&1 || true
     sleep 2
   fi
 }
