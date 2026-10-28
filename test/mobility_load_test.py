@@ -1116,16 +1116,6 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
         for p_info in MOBILITY_PHASES:
             print_banner(wl, p_info, args.mode)
 
-            # Auto-switch UERANSIM UEs if requested
-            if args.auto_switch_ues:
-                logger.info("Auto-switch enabled: reconfiguring UERANSIM UE split to %s for %d UEs...", p_info["split_str"], wl)
-                if switch_ueransim_split(wl, p_info, script_dir):
-                    await asyncio.sleep(4.0)
-                    if args.auto_detect_tuns:
-                        detected_gnb2, detected_gnb3 = discover_tun_interfaces()
-                        gnb2_tuns = detected_gnb2
-                        gnb3_tuns = detected_gnb3
-
             # Partition UEs between gnb-2 and gnb-3 according to split ratio
             gnb2_ratio = p_info["gnb2_pct"] / 100.0
             gnb2_ues = max(1, round(wl * gnb2_ratio)) if wl > 1 else (1 if p_info["gnb2_pct"] >= 50 else 0)
@@ -1133,106 +1123,140 @@ async def run_experiment_suite(args: argparse.Namespace) -> None:
             if gnb3_ues < 0:
                 gnb3_ues = 0
 
-            logger.info(
-                "Deploying %d UEs: %d assigned to gnb-2, %d assigned to gnb-3",
-                wl,
-                gnb2_ues,
-                gnb3_ues,
-            )
+            max_restarts = args.max_ue_restarts if (args.restart_on_unreachable and args.auto_switch_ues) else 0
 
-            async with AsyncExitStack() as phase_stack:
-                session_gnb2_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
-                if gnb2_tuns:
-                    for t in gnb2_tuns:
-                        conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
-                        sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                        session_gnb2_pool.append((sess, t))
-                else:
-                    conn = create_bound_connector(None, None)
-                    sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                    session_gnb2_pool.append((sess, None))
-
-                session_gnb3_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
-                if gnb3_tuns:
-                    for t in gnb3_tuns:
-                        conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
-                        sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                        session_gnb3_pool.append((sess, t))
-                else:
-                    conn = create_bound_connector(None, None)
-                    sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                    session_gnb3_pool.append((sess, None))
-
-                # Pre-phase UE health check
-                gnb2_unreachable_ues = 0
-                gnb3_unreachable_ues = 0
-                unreachable_ue_ips: list[str] = []
-                if args.health_check:
-                    p2_checks = [check_tun_health(sess, gnb2_models_url, retries=args.health_retries) for sess, _ in session_gnb2_pool]
-                    p3_checks = [check_tun_health(sess, gnb3_models_url, retries=args.health_retries) for sess, _ in session_gnb3_pool]
-                    h_results_p2 = await asyncio.gather(*p2_checks)
-                    h_results_p3 = await asyncio.gather(*p3_checks)
-
-                    healthy_p2 = []
-                    dead_p2 = []
-                    for (sess, t_info), (ok, err) in zip(session_gnb2_pool, h_results_p2):
-                        if ok:
-                            healthy_p2.append((sess, t_info))
-                        else:
-                            dead_p2.append((sess, t_info, "gnb-2", err))
-
-                    healthy_p3 = []
-                    dead_p3 = []
-                    for (sess, t_info), (ok, err) in zip(session_gnb3_pool, h_results_p3):
-                        if ok:
-                            healthy_p3.append((sess, t_info))
-                        else:
-                            dead_p3.append((sess, t_info, "gnb-3", err))
-
-                    dead_all = dead_p2 + dead_p3
-                    gnb2_unreachable_ues = len(dead_p2)
-                    gnb3_unreachable_ues = len(dead_p3)
-                    unreachable_ue_ips = [
-                        (t.get("ip") if t else "unbound")
-                        for _, t, _, _ in dead_all
-                        if (t and t.get("ip")) or not t
-                    ]
-
-                    if dead_all:
-                        table_lines = [
-                            "\n" + "=" * 80,
-                            f"  [WARNING] Unreachable UE TUN Interfaces in Phase {p_info['phase']} ({p_info['split_str']})",
-                            f"  {'IFACE':<15} {'IP':<18} {'TARGET':<10} {'LAST ERROR'}",
-                            "  " + "-" * 76,
-                        ]
-                        for _, t, tgt, err in dead_all:
-                            iface = t.get("iface", "unbound") if t else "unbound"
-                            ip = t.get("ip", "none") if t else "none"
-                            table_lines.append(f"  {iface:<15} {ip:<18} {tgt:<10} {err}")
-                        table_lines.append("=" * 80)
-                        logger.warning("\n".join(table_lines))
-
-                        if args.fail_on_unreachable:
-                            logger.error("Aborting run due to --fail-on-unreachable (%d dead UEs)", len(dead_all))
-                            sys.exit(1)
-
-                        session_gnb2_pool = healthy_p2
-                        session_gnb3_pool = healthy_p3
+            for restart_attempt in range(max_restarts + 1):
+                if args.auto_switch_ues:
+                    if restart_attempt == 0:
+                        logger.info("Auto-switch enabled: reconfiguring UERANSIM UE split to %s for %d UEs...", p_info["split_str"], wl)
+                    else:
                         logger.warning(
-                            "Dropped %d dead TUN(s) for phase %s. Active TUNs: gnb-2=%d, gnb-3=%d. Worker count per TUN changes.",
-                            len(dead_all),
-                            p_info["phase"],
-                            len(session_gnb2_pool),
-                            len(session_gnb3_pool),
+                            "[*] Auto-recovery: restarting UERANSIM UEs to recover dead interface(s) (Attempt %d/%d)...",
+                            restart_attempt,
+                            max_restarts,
                         )
+                    if switch_ueransim_split(wl, p_info, script_dir):
+                        await asyncio.sleep(4.0)
+                        if args.auto_detect_tuns:
+                            detected_gnb2, detected_gnb3 = discover_tun_interfaces()
+                            gnb2_tuns = detected_gnb2
+                            gnb3_tuns = detected_gnb3
 
-                        if not session_gnb2_pool and gnb2_ues > 0:
-                            logger.warning("All gnb-2 TUNs dead; falling back to unbound session for gnb-2 workers")
-                            conn = create_bound_connector(None, None)
+                logger.info(
+                    "Deploying %d UEs: %d assigned to gnb-2, %d assigned to gnb-3",
+                    wl,
+                    gnb2_ues,
+                    gnb3_ues,
+                )
+
+                async with AsyncExitStack() as phase_stack:
+                    session_gnb2_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
+                    if gnb2_tuns:
+                        for t in gnb2_tuns:
+                            conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
                             sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
-                            session_gnb2_pool.append((sess, None))
+                            session_gnb2_pool.append((sess, t))
+                    else:
+                        conn = create_bound_connector(None, None)
+                        sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                        session_gnb2_pool.append((sess, None))
 
-                        if not session_gnb3_pool and gnb3_ues > 0:
+                    session_gnb3_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
+                    if gnb3_tuns:
+                        for t in gnb3_tuns:
+                            conn = create_bound_connector(t.get("ip") or None, t.get("iface") or None)
+                            sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                            session_gnb3_pool.append((sess, t))
+                    else:
+                        conn = create_bound_connector(None, None)
+                        sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                        session_gnb3_pool.append((sess, None))
+
+                    # Pre-phase UE health check
+                    gnb2_unreachable_ues = 0
+                    gnb3_unreachable_ues = 0
+                    unreachable_ue_ips: list[str] = []
+                    if args.health_check:
+                        p2_checks = [check_tun_health(sess, gnb2_models_url, retries=args.health_retries) for sess, _ in session_gnb2_pool]
+                        p3_checks = [check_tun_health(sess, gnb3_models_url, retries=args.health_retries) for sess, _ in session_gnb3_pool]
+                        h_results_p2 = await asyncio.gather(*p2_checks)
+                        h_results_p3 = await asyncio.gather(*p3_checks)
+
+                        healthy_p2 = []
+                        dead_p2 = []
+                        for (sess, t_info), (ok, err) in zip(session_gnb2_pool, h_results_p2):
+                            if ok:
+                                healthy_p2.append((sess, t_info))
+                            else:
+                                dead_p2.append((sess, t_info, "gnb-2", err))
+
+                        healthy_p3 = []
+                        dead_p3 = []
+                        for (sess, t_info), (ok, err) in zip(session_gnb3_pool, h_results_p3):
+                            if ok:
+                                healthy_p3.append((sess, t_info))
+                            else:
+                                dead_p3.append((sess, t_info, "gnb-3", err))
+
+                        dead_all = dead_p2 + dead_p3
+
+                        # If dead UEs were found and we have restart attempts remaining, retry full auto-switch
+                        if dead_all and restart_attempt < max_restarts:
+                            logger.warning(
+                                "[!] Health check detected %d unreachable UE TUN(s). Re-initializing UERANSIM to recover...",
+                                len(dead_all),
+                            )
+                            continue
+
+                        gnb2_unreachable_ues = len(dead_p2)
+                        gnb3_unreachable_ues = len(dead_p3)
+                        unreachable_ue_ips = [
+                            (t.get("ip") if t else "unbound")
+                            for _, t, _, _ in dead_all
+                            if (t and t.get("ip")) or not t
+                        ]
+
+                        if dead_all:
+                            table_lines = [
+                                "\n" + "=" * 80,
+                                f"  [WARNING] Unreachable UE TUN Interfaces in Phase {p_info['phase']} ({p_info['split_str']})",
+                                f"  {'IFACE':<15} {'IP':<18} {'TARGET':<10} {'LAST ERROR'}",
+                                "  " + "-" * 76,
+                            ]
+                            for _, t, tgt, err in dead_all:
+                                iface = t.get("iface", "unbound") if t else "unbound"
+                                ip = t.get("ip", "none") if t else "none"
+                                table_lines.append(f"  {iface:<15} {ip:<18} {tgt:<10} {err}")
+                            table_lines.append("=" * 80)
+                            logger.warning("\n".join(table_lines))
+
+                            if args.fail_on_unreachable:
+                                logger.error("Aborting run due to --fail-on-unreachable (%d dead UEs)", len(dead_all))
+                                sys.exit(1)
+
+                            session_gnb2_pool = healthy_p2
+                            session_gnb3_pool = healthy_p3
+                            logger.warning(
+                                "Dropped %d dead TUN(s) for phase %s. Active TUNs: gnb-2=%d, gnb-3=%d. Worker count per TUN changes.",
+                                len(dead_all),
+                                p_info["phase"],
+                                len(session_gnb2_pool),
+                                len(session_gnb3_pool),
+                            )
+
+                            if not session_gnb2_pool and gnb2_ues > 0:
+                                logger.warning("All gnb-2 TUNs dead; falling back to unbound session for gnb-2 workers")
+                                conn = create_bound_connector(None, None)
+                                sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                                session_gnb2_pool.append((sess, None))
+
+                            if not session_gnb3_pool and gnb3_ues > 0:
+                                logger.warning("All gnb-3 TUNs dead; falling back to unbound session for gnb-3 workers")
+                                conn = create_bound_connector(None, None)
+                                sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
+                                session_gnb3_pool.append((sess, None))
+                        elif restart_attempt > 0:
+                            logger.info("[✓] All UEs successfully verified healthy after restart recovery!")
                             logger.warning("All gnb-3 TUNs dead; falling back to unbound session for gnb-3 workers")
                             conn = create_bound_connector(None, None)
                             sess = await phase_stack.enter_async_context(aiohttp.ClientSession(connector=conn))
@@ -1662,6 +1686,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Abort run if any UE is unreachable during health check (default: False)",
+    )
+    parser.add_argument(
+        "--restart-on-unreachable",
+        action="store_true",
+        default=True,
+        help="Automatically restart UERANSIM UEs if dead TUNs are detected during health check (default: True)",
+    )
+    parser.add_argument(
+        "--no-restart-on-unreachable",
+        dest="restart_on_unreachable",
+        action="store_false",
+        help="Disable automatic UE restart on unreachable TUNs",
+    )
+    parser.add_argument(
+        "--max-ue-restarts",
+        type=int,
+        default=2,
+        help="Max automatic UE restart recovery attempts per phase if dead TUNs are found (default: 2)",
     )
     parser.add_argument(
         "--prewarm",

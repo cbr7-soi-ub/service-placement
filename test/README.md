@@ -217,10 +217,12 @@ The load generator (`mobility_load_test.py`) includes advanced traffic shaping, 
 ### 2. TTFT (Time-to-First-Token) SLO Evaluation
 - `--ttft-slo-ms <float>`: Target Time-to-First-Token threshold in milliseconds. When specified, reports overall `ttft_slo_violation_pct` as well as per-origin violations (`gnb2_ttft_slo_violation_pct` and `gnb3_ttft_slo_violation_pct`).
 
-### 3. Pre-Phase UE Health Checking & Prewarm
+### 3. Pre-Phase UE Health Checking, Auto-Recovery & Prewarm
 - `--health-check` (default: ON) / `--no-health-check`: Issues `GET <base>/v1/models` across each candidate UE TUN before starting phase load generation.
 - `--health-retries <int>`: Retries per TUN before declaring a UE unreachable (default: `5`, with 2.0 s backoff and 3.0 s timeout).
-- `--fail-on-unreachable`: If specified, halts the benchmark if any UE is unreachable. By default, unreachable TUNs are logged in a warning table, dropped from the active pool, and worker concurrency is balanced across remaining healthy interfaces.
+- `--restart-on-unreachable` (default: ON) / `--no-restart-on-unreachable`: If any dead TUN interface is detected during the health check, automatically triggers a clean restart of the UERANSIM UEs via `run-multi-ue.sh` to recover the stalled TUN interface before continuing.
+- `--max-ue-restarts <int>`: Maximum automatic restart recovery attempts per phase (default: `2`).
+- `--fail-on-unreachable`: If specified and all recovery retries fail, halts the benchmark. By default, any remaining unreachable TUNs are logged in a warning table, dropped from the active pool, and worker concurrency is balanced across remaining healthy interfaces.
 - `--prewarm` (default: ON) / `--no-prewarm`: Issues one non-recorded 1-token completion request across every active worker TUN before the phase timer starts, ensuring TCP connections and vLLM KV-caches are primed.
 
 ### 4. Network-Path Latency Probes
@@ -317,19 +319,15 @@ python3 plot_hypothesis.py \
 - The high-resolution (300 DPI) publication figure is saved to:
   `test/results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png` (or inside the run subfolder).
 
-### Deep-Dive Multi-Run & Cross-Network Analysis (`visualize_mobility_runs.py`)
+### Compute vs. Propagation Delay Breakdown (`plot_run3_run4_compute_vs_propagation.py`)
 
-To compare multiple runs (e.g., Wi-Fi vs. LAN runs), inspect per-origin (`gnb-2` vs. `gnb-3`) RTT/TTFT distributions, bootstrap confidence intervals, lockstep wave diagnostics, UE health heatmaps, and probe latencies:
+To analyze LAN runs (Run 3 and Run 4) and demonstrate how GPU computation overwhelms network propagation delay:
 
 ```bash
-# Compare existing Wi-Fi runs (run_20_1, run_20_2) with new LAN runs (run_20_3, run_20_4):
-python3 visualize_mobility_runs.py \
-  results/mobility_hypothesis/run_20_1 \
-  results/mobility_hypothesis/run_20_2 \
-  results/mobility_hypothesis/run_20_3 \
-  results/mobility_hypothesis/run_20_4 \
-  --label run_20_1=wifi run_20_2=wifi run_20_3=lan run_20_4=lan \
-  --out results/mobility_hypothesis/figures
+python3 plot_run3_run4_compute_vs_propagation.py
 ```
 
-This generates up to 11 diagnostic & publication figures (`01_phase_p90_ci.png` through `11_probe_latency.png`), `summary_stats.csv`, and an automated markdown evaluation report (`summary_report.md`) inside the `--out` directory.
+This generates 3 focused, publication-ready figures in `results/mobility_hypothesis/consultation_1/`:
+1. `01_overall_response_time.png` (Overall RTT across `t1`–`t4` for Run 3 & Run 4)
+2. `02_per_gnb_response_time.png` (Per-gNB RTT across `t1`–`t4` in a 2x2 grid)
+3. `03_response_time_breakdown.png` (Latency budget: 99.45% GPU compute vs. 0.55% network transit)
