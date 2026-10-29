@@ -84,7 +84,7 @@ data:
                                   string_match:
                                     exact: "gnb-3"
                           routes:
-                            # 1. Local Node Bypass: When client targets local node gnb-3, forward to ClusterIP to force node-local GPU
+                            # 1. Local Node Bypass: When client targets local node gnb-3, forward to Prioritized Cluster (Local Priority 0 -> Fallback Priority 1)
                             - match:
                                 prefix: "/"
                                 headers:
@@ -95,6 +95,12 @@ data:
                                 cluster: vllm_local
                                 timeout: 300s
                                 idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
+                                  retry_back_off:
+                                    base_interval: 10ms
+                                    max_interval: 50ms
                             # 2. Remote Node / HAProxy Passthrough: Forward via ORIGINAL_DST
                             - match:
                                 prefix: "/"
@@ -180,21 +186,38 @@ data:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
       clusters:
-        # Cluster for 100% node-local GPU execution (ClusterIP with internalTrafficPolicy: Local)
+        # Prioritized cluster: Priority 0 (Node-local GPU via vllm-local) -> Priority 1 (Cluster/Core fallback via vllm-service)
         - name: vllm_local
-          connect_timeout: 5s
+          connect_timeout: 1s
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
           dns_lookup_family: V4_ONLY
           load_assignment:
             cluster_name: vllm_local
             endpoints:
-              - lb_endpoints:
+              # Priority 0: 100% Node-local execution via vllm-local (internalTrafficPolicy: Local)
+              - priority: 0
+                lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-local.services.svc.cluster.local
+                          port_value: 8000
+              # Priority 1: Graceful Cluster / Core fallback via vllm-service (internalTrafficPolicy: Cluster)
+              - priority: 1
+                lb_endpoints:
                   - endpoint:
                       address:
                         socket_address:
                           address: vllm-service.services.svc.cluster.local
                           port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
 
         # Cluster for remote execution (gnb-2:30090, HAProxy, etc.)
         - name: vllm_passthrough
