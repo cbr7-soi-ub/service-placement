@@ -98,9 +98,6 @@ data:
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
-                                  retry_back_off:
-                                    base_interval: 10ms
-                                    max_interval: 50ms
                             # 2. Remote Node / HAProxy Passthrough: Forward via ORIGINAL_DST
                             - match:
                                 prefix: "/"

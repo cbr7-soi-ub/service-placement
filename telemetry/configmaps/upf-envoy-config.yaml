@@ -93,9 +93,6 @@ data:
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
-                                  retry_back_off:
-                                    base_interval: 10ms
-                                    max_interval: 50ms
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
