@@ -487,8 +487,8 @@ def plot_graph_3_breakdown(s3, s4, p3, p4, out_path, brain_path=None, dpi=300):
         "  ► Total GPU Computation:        1,617.8 ms    99.45%  (DOMINANT)\n"
         "  ► Total 5G + LAN Transit:           8.9 ms     0.55%  (Negligible)\n"
         "  " + "═" * 58 + "\n"
-        "  • Unloaded gnb-2 Probe: 30.8 ms  |  Cross gnb-3 Probe: 32.5 ms\n"
-        "  • Cross-gNB Hop Difference: +1.70 ms (0.10% of total response time!)\n"
+        "  • Unloaded Probe: 30.8 vs 32.5 ms (+1.7 ms) | Loaded Net Δ: up to +3.7 ms\n"
+        "  • Client TTFT (~140 ms) = GPU Prefill+Queue (131.4 ms) + LAN Transit (8.9 ms)\n"
         "  • 1 Token Decode (15.33 ms) takes 9.0× LONGER than the entire network hop!"
     )
 

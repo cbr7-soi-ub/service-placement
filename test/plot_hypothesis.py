@@ -172,18 +172,8 @@ def plot_single_mode(
     ax_top.grid(axis="y", color=COLOR_GRID, linestyle="-", linewidth=0.8, zorder=0)
     ax_top.set_axisbelow(True)
 
-    # Target SLO horizontal line
+    # Target SLO horizontal line (identified in top legend)
     ax_top.axhline(target_slo_ms, color=COLOR_SLO_LINE, linestyle="--", linewidth=1.8, zorder=2)
-    ax_top.text(
-        0.05,
-        target_slo_ms + 85,
-        f"Target SLO P90 ({target_slo_ms:,.0f} ms)",
-        color=COLOR_SLO_LINE,
-        fontsize=8.5,
-        fontweight="bold",
-        ha="left",
-        va="bottom",
-    )
 
     # Vertical workload dividers
     for i in range(1, n_wl):
@@ -204,19 +194,21 @@ def plot_single_mode(
         zorder=4,
     )
 
-    # Annotate points with values
+    # Annotate points with values (staggered to prevent adjacent collision)
     for idx, val in enumerate(p90_vals):
-        offset = 85
-        breach_tag = " (Breach)" if val > target_slo_ms else ""
+        breach = val > target_slo_ms
+        breach_tag = "\n(Breach)" if breach else ""
+        offset = 60 if (idx % 2 == 0) else 110
         ax_top.text(
             idx,
             val + offset,
             f"{val:,.0f}{breach_tag}",
             color=COLOR_BASELINE,
-            fontsize=8.0,
+            fontsize=7.8,
             fontweight="bold",
             ha="center",
             va="bottom",
+            bbox=dict(boxstyle="round,pad=0.15", facecolor="#ffffff", edgecolor="none", alpha=0.75),
         )
 
     max_p90 = max(p90_vals) if p90_vals else target_slo_ms
@@ -284,7 +276,7 @@ def plot_single_mode(
     ax_bot.set_xticks(x_indices[:len(x_labels)])
     ax_bot.set_xticklabels(x_labels, fontsize=8.2, fontweight="bold", color="#222222")
 
-    # Centered workload labels
+    # Centered workload labels using axes transform to avoid shifting with data scale
     for i, wl in enumerate(workloads):
         wc = i * 4 + 1.5
         wl_tag = f"Workload ({wl} UE)" if wl not in (10, 20, 50) else (
@@ -292,11 +284,12 @@ def plot_single_mode(
         )
         ax_bot.text(
             wc,
-            -(y_bot_limit * 0.22),
+            -0.18,
             wl_tag,
+            transform=ax_bot.get_xaxis_transform(),
             ha="center",
             va="top",
-            fontsize=9.5,
+            fontsize=9.2,
             fontweight="bold",
             color="#111111",
         )
@@ -306,7 +299,7 @@ def plot_single_mode(
         fontsize=10.0,
         fontweight="bold",
         color="#222222",
-        labelpad=32,
+        labelpad=30,
     )
 
     # Super-Title
@@ -578,19 +571,27 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--results",
+        "--csv",
+        dest="results",
         default="results/mobility_hypothesis/hypothesis_summary.csv",
-        help="Relative path to CSV results file (default: results/mobility_hypothesis/hypothesis_summary.csv)",
+        help="Relative or absolute path to CSV results file (default: results/mobility_hypothesis/hypothesis_summary.csv)",
     )
     parser.add_argument(
         "--output",
         default="results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png",
-        help="Relative output path for PNG chart (default: results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png)",
+        help="Relative or absolute output path for PNG chart (default: results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png)",
     )
     parser.add_argument(
         "--slo-ms",
         type=float,
         default=3000.0,
         help="Target SLO in milliseconds (default: 3000.0 ms)",
+    )
+    parser.add_argument(
+        "--workloads",
+        type=str,
+        default=None,
+        help="Comma-separated list of workloads to plot (e.g. 10,20)",
     )
     parser.add_argument(
         "--reference",
@@ -615,6 +616,9 @@ def main() -> None:
     # Check if reference mode requested or CSV absent
     if args.reference or not csv_path.is_file():
         ref_workloads = [10, 20, 50]
+        if args.workloads:
+            req_wl = [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+            ref_workloads = [w for w in ref_workloads if w in req_wl] or req_wl
         plot_comparative_mode(
             workloads=ref_workloads,
             base_data=REFERENCE_DATA["baseline"],
@@ -628,14 +632,22 @@ def main() -> None:
     parsed, workloads, modes = parse_csv_results(csv_path)
     if not workloads:
         print(f"[!] Warning: No valid workload data found in {csv_path}. Falling back to reference dataset.")
+        ref_workloads = [10, 20, 50]
+        if args.workloads:
+            req_wl = [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+            ref_workloads = [w for w in ref_workloads if w in req_wl] or req_wl
         plot_comparative_mode(
-            workloads=[10, 20, 50],
+            workloads=ref_workloads,
             base_data=REFERENCE_DATA["baseline"],
             prop_data=REFERENCE_DATA["proposed"],
             output_png=out_png,
             target_slo_ms=args.slo_ms,
         )
         return
+
+    if args.workloads:
+        req_wl = [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+        workloads = [w for w in workloads if w in req_wl] or req_wl
 
     # Case 1: Only a single mode present in CSV (e.g. single static replica run)
     if len(modes) == 1:
