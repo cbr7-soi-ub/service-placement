@@ -138,6 +138,7 @@ spec:
               --enforce-eager \
               --gpu-memory-utilization 0.40 \
               --max-model-len 4096 \
+              --max-num-seqs 6 \
               --enable-per-request-metrics \
               --no-enable-prefix-caching \
               --kv-transfer-config \
@@ -153,6 +154,13 @@ spec:
         ports:
         - containerPort: 8000
           name: vllm-api
+        resources:
+          requests:
+            cpu: "2"
+            memory: "8Gi"
+          limits:
+            cpu: "4"
+            memory: "16Gi"
         readinessProbe:
           httpGet:
             path: /v1/models
