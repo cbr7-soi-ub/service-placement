@@ -3,8 +3,10 @@
 Plot Comparison: Cell-Local Routing (Scissor Effect) vs. K3s Round-Robin
 ========================================================================
 Compares:
-1. Cell-Local Routing (without controller): Exhibits classic X-shaped Scissor Effect.
-2. K3s Cluster Round-Robin: Flattens compute latency but floods 5G inter-gNB backhaul.
+1. Panel A: Cell-Local Routing (without controller) -> Exhibits classic X-shaped Scissor Effect.
+2. Panel B: K3s Cluster Round-Robin -> Flattens compute latency (~2.8s - 2.9s).
+3. Panel C: SLO Violation Rate Line Plot -> Highlights that Round-Robin stays consistently low (~0%),
+   completely invariant to traffic split shifts, while Cell-Local spikes to 74% at t4.
 """
 
 from __future__ import annotations
@@ -46,145 +48,145 @@ def generate_comparison_plot(scissor_csv: Path, rr_csv: Path, output_png: Path) 
     s_p90_g2 = [float(r.get("gnb2_rtt_p90_ms", 0)) for r in s_rows]
     s_p90_g3 = [float(r.get("gnb3_rtt_p90_ms", 0)) for r in s_rows]
     s_p90_tot = [float(r.get("rtt_p90_ms", 0)) for r in s_rows]
-    s_backhaul = [float(r.get("total_backhaul_transfer_mb", 0)) for r in s_rows]
     s_slo_viol = [float(r.get("slo_violation_pct", 0)) for r in s_rows]
 
     # Extract metrics for Round-Robin Run
     r_p90_g2 = [float(r.get("gnb2_rtt_p90_ms", 0)) for r in r_rows]
     r_p90_g3 = [float(r.get("gnb3_rtt_p90_ms", 0)) for r in r_rows]
     r_p90_tot = [float(r.get("rtt_p90_ms", 0)) for r in r_rows]
-    r_backhaul = [float(r.get("total_backhaul_transfer_mb", 0)) for r in r_rows]
     r_slo_viol = [float(r.get("slo_violation_pct", 0)) for r in r_rows]
 
-    fig = plt.figure(figsize=(16, 10.5), dpi=300)
+    # 1 Row x 3 Panels Layout (16:9 widescreen style, 300 DPI)
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16.8, 6.4), dpi=300)
     fig.patch.set_facecolor("#ffffff")
 
     fig.suptitle(
-        "5G MEC Architectural Tradeoff: Cell-Local (Scissor Effect) vs. Kubernetes Round-Robin",
-        fontsize=15.0,
+        "Traffic Ingress Dilemma: Cell-Local Routing (Scissor Effect) vs. Kubernetes Round-Robin",
+        fontsize=14.5,
         fontweight="bold",
         color="#0f172a",
-        y=0.97,
+        y=0.98,
     )
     plt.figtext(
         0.5,
-        0.935,
-        "14 UEs Workload | max-num-seqs = 6 per Pod | 1 Pod on gNB-2 & 1 Pod on gNB-3 | Target SLO = 3,000 ms",
+        0.925,
+        "14 UEs Workload | max-num-seqs = 6 per Pod | Static 1:1 Pod Placement (1 on gNB-2, 1 on gNB-3) | Target SLO = 3,000 ms",
         ha="center",
-        fontsize=10.5,
+        fontsize=9.8,
         fontstyle="italic",
         color="#475569",
     )
 
-    gs = fig.add_gridspec(2, 2, left=0.07, right=0.95, top=0.90, bottom=0.12, wspace=0.22, hspace=0.32)
-
     # -------------------------------------------------------------------------
-    # Panel 1: Scissor Effect (Cell-Local Routing)
+    # Panel A: Scissor Effect (Cell-Local Routing)
     # -------------------------------------------------------------------------
-    ax1 = fig.add_subplot(gs[0, 0])
-    ax1.set_title("Panel A: Cell-Local Routing (True Scissor Effect X)", fontsize=11.5, fontweight="bold", color="#0f172a", pad=8)
-    ax1.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.5, label="Target SLO (3,000 ms)")
+    ax1.set_title("Panel A: Cell-Local Routing\n(True Scissor Effect X)", fontsize=11.2, fontweight="bold", color="#0f172a", pad=10)
+    ax1.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.5, label="Target SLO (3,000 ms)", zorder=1)
+    ax1.axhspan(3000, 5200, color="#fef2f2", alpha=0.5, zorder=0)
 
-    ax1.plot(x, s_p90_g2, marker="o", markersize=7.5, linewidth=2.2, color="#2563eb", label="gNB-2 Pod (Local Cell)")
-    ax1.plot(x, s_p90_g3, marker="s", markersize=7.5, linewidth=2.2, color="#ea580c", label="gNB-3 Pod (Remote Cell)")
-    ax1.plot(x, s_p90_tot, marker="^", markersize=6.5, linewidth=1.8, linestyle=":", color="#64748b", label="Cluster Aggregate P90")
+    ax1.plot(x, s_p90_g2, marker="o", markersize=7.5, linewidth=2.3, color="#2563eb", label="gNB-2 Pod (West Edge)", zorder=3)
+    ax1.plot(x, s_p90_g3, marker="s", markersize=7.5, linewidth=2.3, color="#ea580c", label="gNB-3 Pod (East Edge)", zorder=3)
+    ax1.plot(x, s_p90_tot, marker="^", markersize=6.5, linewidth=1.8, linestyle=":", color="#64748b", label="Cluster Total P90", zorder=2)
 
     for i in range(len(x)):
-        ax1.annotate(f"{s_p90_g2[i]:.0f}ms", (x[i], s_p90_g2[i]), textcoords="offset points", xytext=(-12, 8), fontsize=8.2, fontweight="bold", color="#1d4ed8")
-        ax1.annotate(f"{s_p90_g3[i]:.0f}ms", (x[i], s_p90_g3[i]), textcoords="offset points", xytext=(12, -12), fontsize=8.2, fontweight="bold", color="#c2410c")
+        offset_y2 = 10 if s_p90_g2[i] >= s_p90_g3[i] else -15
+        offset_y3 = 10 if s_p90_g3[i] > s_p90_g2[i] else -15
+        ax1.annotate(f"{s_p90_g2[i]:.0f}ms", (x[i], s_p90_g2[i]), textcoords="offset points", xytext=(-10, offset_y2),
+                     fontsize=8.0, fontweight="bold", color="#1d4ed8", ha="center")
+        ax1.annotate(f"{s_p90_g3[i]:.0f}ms", (x[i], s_p90_g3[i]), textcoords="offset points", xytext=(10, offset_y3),
+                     fontsize=8.0, fontweight="bold", color="#c2410c", ha="center")
 
     # Annotate Crossover
-    if len(x) >= 2:
-        ax1.annotate("50:50 Crossover Point\n(Both Pods at Safe Knee)", xy=(1, s_p90_tot[1] if len(s_p90_tot)>1 else 2800), xytext=(0.4, 4200),
-                     arrowprops=dict(arrowstyle="->", color="#0f172a", lw=1.3),
-                     bbox=dict(boxstyle="round,pad=0.3", facecolor="#fef08a", edgecolor="#ca8a04", lw=1),
-                     fontsize=8.0, fontweight="bold", color="#854d0e")
+    ax1.annotate("50:50 Crossover Point\n(Safe Knee ~2,640 ms)", xy=(1, s_p90_tot[1]), xytext=(0.35, 3800),
+                 arrowprops=dict(arrowstyle="->", color="#0f172a", lw=1.2),
+                 bbox=dict(boxstyle="round,pad=0.3", facecolor="#fef08a", edgecolor="#ca8a04", lw=1),
+                 fontsize=7.8, fontweight="bold", color="#854d0e")
 
-    ax1.set_ylabel("P90 Response Time (ms)", fontsize=10.0, fontweight="bold", color="#1e293b")
+    ax1.set_ylabel("P90 Response Time (ms)", fontsize=9.8, fontweight="bold", color="#1e293b")
     ax1.set_xticks(x)
     ax1.set_xticklabels(phase_names, fontsize=8.8, fontweight="bold")
-    ax1.set_ylim(1000, 5500)
+    ax1.set_ylim(1000, 4800)
     ax1.grid(True, linestyle="--", alpha=0.45)
-    ax1.legend(loc="upper right", fontsize=8.2, framealpha=0.95)
+    ax1.legend(loc="upper left", fontsize=7.8, framealpha=0.95)
 
     # -------------------------------------------------------------------------
-    # Panel 2: Round-Robin Routing (Flattened Compute)
+    # Panel B: Round-Robin Routing (Flattened Compute)
     # -------------------------------------------------------------------------
-    ax2 = fig.add_subplot(gs[0, 1])
-    ax2.set_title("Panel B: Kubernetes Round-Robin (Flattens Latency)", fontsize=11.5, fontweight="bold", color="#0f172a", pad=8)
-    ax2.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.5, label="Target SLO (3,000 ms)")
+    ax2.set_title("Panel B: Kubernetes Round-Robin\n(Flattens Compute Latency)", fontsize=11.2, fontweight="bold", color="#0f172a", pad=10)
+    ax2.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.5, label="Target SLO (3,000 ms)", zorder=1)
 
-    ax2.plot(x, r_p90_g2, marker="o", markersize=7.5, linewidth=2.2, color="#2563eb", label="gNB-2 Origin UEs")
-    ax2.plot(x, r_p90_g3, marker="s", markersize=7.5, linewidth=2.2, color="#ea580c", label="gNB-3 Origin UEs")
-    ax2.plot(x, r_p90_tot, marker="^", markersize=6.5, linewidth=1.8, linestyle=":", color="#64748b", label="Cluster Aggregate P90")
+    ax2.plot(x, r_p90_g2, marker="o", markersize=7.5, linewidth=2.3, color="#2563eb", label="gNB-2 Origin UEs", zorder=3)
+    ax2.plot(x, r_p90_g3, marker="s", markersize=7.5, linewidth=2.3, color="#ea580c", label="gNB-3 Origin UEs", zorder=3)
+    ax2.plot(x, r_p90_tot, marker="^", markersize=6.5, linewidth=1.8, linestyle=":", color="#64748b", label="Cluster Total P90", zorder=2)
 
     for i in range(len(x)):
-        ax2.annotate(f"{r_p90_tot[i]:.0f}ms", (x[i], r_p90_tot[i]), textcoords="offset points", xytext=(0, 9), ha="center", fontsize=8.2, fontweight="bold", color="#334155")
+        ax2.annotate(f"{r_p90_tot[i]:.0f}ms", (x[i], r_p90_tot[i]), textcoords="offset points", xytext=(0, 9),
+                     ha="center", fontsize=8.0, fontweight="bold", color="#334155")
 
-    ax2.set_ylabel("P90 Response Time (ms)", fontsize=10.0, fontweight="bold", color="#1e293b")
+    ax2.set_ylabel("P90 Response Time (ms)", fontsize=9.8, fontweight="bold", color="#1e293b")
     ax2.set_xticks(x)
     ax2.set_xticklabels(phase_names, fontsize=8.8, fontweight="bold")
-    ax2.set_ylim(1000, 5500)
+    ax2.set_ylim(1000, 4800)
     ax2.grid(True, linestyle="--", alpha=0.45)
-    ax2.legend(loc="upper right", fontsize=8.2, framealpha=0.95)
+    ax2.legend(loc="upper left", fontsize=7.8, framealpha=0.95)
 
     # -------------------------------------------------------------------------
-    # Panel 3: SLO Violations Comparison
+    # Panel C: SLO Violations Line Plot (The Direct Contrast)
     # -------------------------------------------------------------------------
-    ax3 = fig.add_subplot(gs[1, 0])
-    ax3.set_title("Panel C: SLO Violation Rate (% > 3,000 ms)", fontsize=11.5, fontweight="bold", color="#0f172a", pad=8)
-    bw = 0.35
-    b1 = ax3.bar(x - bw/2, s_slo_viol, bw, label="Cell-Local (Scissor)", color="#ef4444", alpha=0.85, edgecolor="#991b1b")
-    b2 = ax3.bar(x + bw/2, r_slo_viol, bw, label="Round-Robin", color="#3b82f6", alpha=0.85, edgecolor="#1e40af")
+    ax3.set_title("Panel C: SLO Violation Rate (% > 3,000 ms)\n(Line Comparison Across Mobility Splits)",
+                  fontsize=11.2, fontweight="bold", color="#0f172a", pad=10)
 
-    for b in b1:
-        h = b.get_height()
-        ax3.text(b.get_x() + b.get_width()/2, h + 1.5, f"{h:.1f}%", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#991b1b")
-    for b in b2:
-        h = b.get_height()
-        ax3.text(b.get_x() + b.get_width()/2, h + 1.5, f"{h:.1f}%", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#1e40af")
+    l_sciss = ax3.plot(x, s_slo_viol, marker="D", markersize=8.0, linewidth=2.5, color="#dc2626",
+                       label="Cell-Local (Scissor Spike at t4)", zorder=4)
+    l_rr = ax3.plot(x, r_slo_viol, marker="o", markersize=8.0, linewidth=2.5, color="#059669",
+                    label="Round-Robin (Consistently Low ~0%)", zorder=4)
 
-    ax3.set_ylabel("SLO Violations (%)", fontsize=10.0, fontweight="bold", color="#1e293b")
+    # Shaded band for Round-Robin low zone
+    ax3.axhspan(0, 10, color="#ecfdf5", alpha=0.6, zorder=1)
+
+    for i in range(len(x)):
+        ax3.annotate(f"{s_slo_viol[i]:.1f}%", (x[i], s_slo_viol[i]), textcoords="offset points", xytext=(0, 9),
+                     ha="center", fontsize=8.2, fontweight="bold", color="#dc2626")
+        offset_rr = -15 if r_slo_viol[i] > 2 else 8
+        ax3.annotate(f"{r_slo_viol[i]:.1f}%", (x[i], r_slo_viol[i]), textcoords="offset points", xytext=(0, offset_rr),
+                     ha="center", fontsize=8.2, fontweight="bold", color="#059669")
+
+    # Annotate Round-Robin behavior
+    ax3.annotate("Round-Robin remains flat & low (~0-1%)\nregardless of UE mobility ratio!",
+                 xy=(2.5, 3.0), xytext=(1.0, 32.0),
+                 arrowprops=dict(arrowstyle="->", color="#059669", lw=1.3),
+                 bbox=dict(boxstyle="round,pad=0.35", facecolor="#d1fae5", edgecolor="#6ee7b7", lw=1),
+                 fontsize=8.0, fontweight="bold", color="#065f46")
+
+    # Annotate Scissor Spike
+    ax3.annotate("Scissor hotspot causes\n74.1% SLO collapse at t4!",
+                 xy=(3, s_slo_viol[3]), xytext=(1.8, 62.0),
+                 arrowprops=dict(arrowstyle="->", color="#dc2626", lw=1.3),
+                 bbox=dict(boxstyle="round,pad=0.35", facecolor="#fee2e2", edgecolor="#fca5a5", lw=1),
+                 fontsize=8.0, fontweight="bold", color="#991b1b")
+
+    ax3.set_ylabel("SLO Violations (%)", fontsize=9.8, fontweight="bold", color="#1e293b")
     ax3.set_xticks(x)
     ax3.set_xticklabels(phase_names, fontsize=8.8, fontweight="bold")
-    ax3.set_ylim(0, 115)
-    ax3.grid(True, linestyle="--", alpha=0.45, axis="y")
-    ax3.legend(loc="upper right", fontsize=8.2, framealpha=0.95)
-
-    # -------------------------------------------------------------------------
-    # Panel 4: 5G Backhaul Flooding (The 3GPP Penalty)
-    # -------------------------------------------------------------------------
-    ax4 = fig.add_subplot(gs[1, 1])
-    ax4.set_title("Panel D: Inter-gNB 5G Backhaul Overhead (3GPP Penalty)", fontsize=11.5, fontweight="bold", color="#0f172a", pad=8)
-    b3 = ax4.bar(x - bw/2, s_backhaul, bw, label="Cell-Local (3GPP Compliant)", color="#10b981", alpha=0.85, edgecolor="#047857")
-    b4 = ax4.bar(x + bw/2, r_backhaul, bw, label="Round-Robin (Backhaul Flooding)", color="#f59e0b", alpha=0.85, edgecolor="#b45309")
-
-    for b in b3:
-        h = b.get_height()
-        ax4.text(b.get_x() + b.get_width()/2, h + 0.1, f"{h:.1f}MB", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#047857")
-    for b in b4:
-        h = b.get_height()
-        ax4.text(b.get_x() + b.get_width()/2, h + 0.1, f"{h:.1f}MB", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#b45309")
-
-    ax4.set_ylabel("Inter-Edge Backhaul Transfer (MB)", fontsize=10.0, fontweight="bold", color="#1e293b")
-    ax4.set_xticks(x)
-    ax4.set_xticklabels(phase_names, fontsize=8.8, fontweight="bold")
-    ax4.grid(True, linestyle="--", alpha=0.45, axis="y")
-    ax4.legend(loc="upper left", fontsize=8.2, framealpha=0.95)
+    ax3.set_ylim(-5, 95)
+    ax3.grid(True, linestyle="--", alpha=0.45)
+    ax3.legend(loc="upper left", fontsize=8.0, framealpha=0.95)
 
     # Bottom Takeaway Banner
     takeaway = (
-        "CORE THESIS TAKEAWAY: While Kubernetes Round-Robin eliminates the Scissor Effect by artificially balancing GPU compute across nodes, "
-        "it directly violates 3GPP TS 23.548 by flooding the inter-gNB backhaul network with cross-node traffic and thrashing LLM KV-Caches on multi-turn chats. "
-        "The Proposed Two-Tier Controller preserves 3GPP Local Breakout (zero backhaul waste) while dynamically relocating pods to dissolve cell hotspots."
+        "CORE ARCHITECTURAL TAKEAWAY: When pod placement is static, Kubernetes Round-Robin appears to 'solve' the Scissor Effect by "
+        "distributing requests 50:50, keeping SLO violations flat near 0% across all phases. However, this is purely an offloading/routing trick "
+        "that forces 50% of mobile traffic across the backhaul and destroys LLM KV-cache continuity. "
+        "The Proposed Two-Tier Controller solves the root cause by dynamically placing/migrating pods to hotspot cells without sacrificing cell locality."
     )
-    bbox_props = dict(boxstyle="round,pad=0.55", facecolor="#eff6ff", edgecolor="#93c5fd", linewidth=1.3)
-    fig.text(0.5, 0.045, takeaway, ha="center", va="center", fontsize=8.8, fontweight="bold", color="#1e3a8a", bbox=bbox_props, wrap=True)
+    bbox_props = dict(boxstyle="round,pad=0.55", facecolor="#f8fafc", edgecolor="#cbd5e1", linewidth=1.2)
+    fig.text(0.5, 0.05, takeaway, ha="center", va="center", fontsize=8.4, fontweight="bold", color="#334155", bbox=bbox_props, wrap=True)
 
+    plt.subplots_adjust(left=0.05, right=0.97, top=0.86, bottom=0.18, wspace=0.22)
     output_png.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(output_png, dpi=300)
     plt.close(fig)
-    print(f"[✓] Saved Scissor vs Round-Robin Comparison Chart to: {output_png}")
+    print(f"[✓] Saved Updated 3-Panel Chart to: {output_png}")
 
 
 def main() -> None:
@@ -199,4 +201,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
