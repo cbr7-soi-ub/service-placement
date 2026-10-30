@@ -6,12 +6,16 @@ Visualizes performance scaling across varying UE workload tiers (7 -> 14 -> 21 U
 for Kubernetes Default Baseline vs. Proposed Two-Tier 5G MEC Placement Controller.
 
 Generates:
-  1. 01_p90_tail_latency_scalability.png (Scissor plot illustrating tail latency divergence)
-  2. 02_p50_median_latency_scalability.png (Median latency compliance)
-  3. 03_slo_violation_rate_scalability.png (SLO violation comparison)
+  1. 01_p90_tail_latency_scalability.png (Scissor plot illustrating tail latency divergence across tiers)
+  2. 02_p50_median_latency_scalability.png (Median latency compliance across tiers)
+  3. 03_slo_violation_rate_scalability.png (SLO violation comparison across tiers)
   4. 04_throughput_and_queuing_breakdown.png (Throughput and Queuing Delay W_q)
-  5. 05_mobility_handover_per_phase_comparison.png (Phase-by-phase mobility comparison)
-  6. 00_comprehensive_scalability_dashboard.png (4-panel overview)
+  5. 05_mobility_handover_per_phase_comparison.png (Phase-by-phase mobility comparison for 14 UEs)
+  6. 06_p90_tail_latency_full_phases.png (P90 Tail Latency across full phases for each workload tier)
+  7. 07_p50_median_latency_full_phases.png (P50 Median Latency across full phases for each workload tier)
+  8. 08_full_phases_latency_dashboard.png (Comprehensive 6-panel overview: P90 & P50 per phase per workload)
+  9. 09_continuous_phase_timeline.png (Full 12-phase timeline progression across all workloads)
+  10. 00_comprehensive_scalability_dashboard.png (4-panel overview)
 """
 
 import argparse
@@ -533,6 +537,260 @@ def plot_05_mobility_phases(base_json: Path, prop_json: Path, out_file: Path) ->
     logger.info("[✓] Saved: %s", out_file)
 
 
+def _plot_per_phase_metric_standalone(b_data: list[dict], p_data: list[dict], metric: str, title_metric: str,
+                                      fig_num: str, ymax: float, cap: float | None, out_file: Path) -> None:
+    """Helper to plot a 3-panel figure showing per-phase metrics across 7, 14, and 21 UE workloads."""
+    fig, axes = plt.subplots(1, 3, figsize=(18.0, 6.8), sharey=True, dpi=300)
+    fig.patch.set_facecolor("#ffffff")
+    tiers = [7, 14, 21]
+    phase_names = [
+        "Phase T1\n(80:20 Split)",
+        "Phase T2\n(50:50 Split)",
+        "Phase T3\n(20:80 Split)",
+        "Phase T4\n(10:90 Split)"
+    ]
+
+    for idx, (ax, tier) in enumerate(zip(axes, tiers)):
+        b_tier = [p for p in b_data if p.get("workload_ue") == tier]
+        p_tier = [p for p in p_data if p.get("workload_ue") == tier]
+        x = np.arange(4)
+        width = 0.36
+        b_vals = [p.get(metric, 0.0) for p in b_tier]
+        p_vals = [p.get(metric, 0.0) for p in p_tier]
+
+        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)" if idx == 0 else "", zorder=4)
+        ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.55, zorder=0)
+        ax.axhspan(3000, ymax, color="#fef2f2", alpha=0.50, zorder=0)
+
+        rects1 = ax.bar(x - width/2, b_vals, width, label="K3s Default Baseline" if idx == 0 else "", color="#ea580c", alpha=0.92, zorder=3)
+        display_p_vals = [min(v, cap) if cap else v for v in p_vals]
+        rects2 = ax.bar(x + width/2, display_p_vals, width, label="Proposed 5G Controller" if idx == 0 else "", color="#1d4ed8", alpha=0.92, zorder=3)
+
+        for i in range(4):
+            # Baseline label above bar
+            ax.text(x[i] - width/2, b_vals[i] + 90, f"{b_vals[i]:.0f} ms",
+                    ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#9a3412",
+                    bbox=dict(boxstyle="square,pad=0.15", facecolor="#ffffff", edgecolor="#ea580c", lw=0.6, alpha=0.9))
+
+            # Proposed label
+            if cap and p_vals[i] > cap:
+                ax.text(x[i] + width/2, cap + 90, f"▲ {p_vals[i]:.0f} ms\n(Spike)",
+                        ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#b91c1c",
+                        bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6))
+            else:
+                pass_str = "✓ PASS\n" if p_vals[i] <= 3000 else ""
+                # Inside proposed bar near top
+                ax.text(x[i] + width/2, display_p_vals[i] - 190, f"{pass_str}{p_vals[i]:.0f} ms",
+                        ha="center", va="top", fontsize=7.8, fontweight="bold", color="#ffffff")
+
+        status = "(Light Load - Empirical Control)" if tier == 7 else ("(Moderate Load - Handover Target)" if tier == 14 else "(Heavy Overload Tier)")
+        ax.set_title(f"[Tier: {tier} UEs Workload]\n{status}", fontweight="bold", fontsize=11, color="#0f172a")
+        ax.set_xticks(x)
+        ax.set_xticklabels(phase_names, fontweight="bold")
+        ax.set_ylim(0, ymax)
+        ax.grid(True, linestyle="--", alpha=0.4, axis="y")
+        if idx == 0:
+            ax.set_ylabel(f"{title_metric} (ms)", fontweight="bold", fontsize=11)
+            ax.legend(loc="upper left", framealpha=0.95)
+
+        ov = check_text_overlaps(fig, ax)
+        if ov:
+            logger.warning("[%s Tier %d] Overlaps detected: %s", title_metric, tier, ov)
+        else:
+            logger.info("[✓] %s Tier %d: Zero text overlaps verified!", title_metric, tier)
+
+    fig.suptitle(f"Figure {fig_num}: {title_metric} Across Full Mobility Phases & Workload Tiers (Per-Phase Inspection)",
+                 fontsize=13.0, fontweight="bold", y=0.98, color="#0f172a")
+    plt.tight_layout()
+    plt.subplots_adjust(top=0.88)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_file, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+    plt.close(fig)
+    logger.info("[✓] Saved: %s", out_file)
+
+
+def plot_06_p90_full_phases(base_json: Path, prop_json: Path, out_file: Path) -> None:
+    """Figure 6: P90 Tail Latency across full mobility phases for each workload tier."""
+    b_phases = parse_phase_metrics_from_json(base_json)
+    p_phases = parse_phase_metrics_from_json(prop_json)
+    if not b_phases or not p_phases:
+        logger.warning("Skipping 06_p90_full_phases: JSON phases missing")
+        return
+    _plot_per_phase_metric_standalone(b_phases, p_phases, "rtt_p90_ms", "P90 Tail Latency", "6", 7200, 6400, out_file)
+
+
+def plot_07_p50_full_phases(base_json: Path, prop_json: Path, out_file: Path) -> None:
+    """Figure 7: P50 Median Latency across full mobility phases for each workload tier."""
+    b_phases = parse_phase_metrics_from_json(base_json)
+    p_phases = parse_phase_metrics_from_json(prop_json)
+    if not b_phases or not p_phases:
+        logger.warning("Skipping 07_p50_full_phases: JSON phases missing")
+        return
+    _plot_per_phase_metric_standalone(b_phases, p_phases, "rtt_p50_ms", "P50 Median Latency", "7", 5400, None, out_file)
+
+
+def plot_08_full_phases_latency_dashboard(base_json: Path, prop_json: Path, out_file: Path) -> None:
+    """Figure 8: 6-Panel Comprehensive Dashboard of P90 and P50 per phase per workload."""
+    b_data = parse_phase_metrics_from_json(base_json)
+    p_data = parse_phase_metrics_from_json(prop_json)
+    if not b_data or not p_data:
+        return
+
+    fig, axes = plt.subplots(2, 3, figsize=(18.0, 11.5), dpi=300)
+    fig.patch.set_facecolor("#ffffff")
+    tiers = [7, 14, 21]
+    phase_names = ["T1 (80:20)", "T2 (50:50)", "T3 (20:80)", "T4 (10:90)"]
+
+    metrics = [
+        ("rtt_p90_ms", "P90 Tail Latency", 7200, 6400),
+        ("rtt_p50_ms", "P50 Median Latency", 5400, None)
+    ]
+
+    for row_idx, (metric, title_m, ymax, cap) in enumerate(metrics):
+        for col_idx, tier in enumerate(tiers):
+            ax = axes[row_idx, col_idx]
+            b_tier = [p for p in b_data if p.get("workload_ue") == tier]
+            p_tier = [p for p in p_data if p.get("workload_ue") == tier]
+            x = np.arange(4)
+            width = 0.36
+            b_vals = [p.get(metric, 0.0) for p in b_tier]
+            p_vals = [p.get(metric, 0.0) for p in p_tier]
+
+            ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8,
+                       label="SLO Threshold (3,000 ms)" if (row_idx == 0 and col_idx == 0) else "", zorder=4)
+            ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.55, zorder=0)
+            ax.axhspan(3000, ymax, color="#fef2f2", alpha=0.50, zorder=0)
+
+            rects1 = ax.bar(x - width/2, b_vals, width, label="K3s Default Baseline" if (row_idx == 0 and col_idx == 0) else "",
+                            color="#ea580c", alpha=0.92, zorder=3)
+            display_p_vals = [min(v, cap) if cap else v for v in p_vals]
+            rects2 = ax.bar(x + width/2, display_p_vals, width, label="Proposed 5G Controller" if (row_idx == 0 and col_idx == 0) else "",
+                            color="#1d4ed8", alpha=0.92, zorder=3)
+
+            for i in range(4):
+                ax.text(x[i] - width/2, b_vals[i] + 90, f"{b_vals[i]:.0f} ms",
+                        ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#9a3412",
+                        bbox=dict(boxstyle="square,pad=0.15", facecolor="#ffffff", edgecolor="#ea580c", lw=0.6, alpha=0.9))
+
+                if cap and p_vals[i] > cap:
+                    ax.text(x[i] + width/2, cap + 90, f"▲ {p_vals[i]:.0f} ms\n(Spike)",
+                            ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#b91c1c",
+                            bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6))
+                else:
+                    pass_str = "✓ PASS\n" if p_vals[i] <= 3000 else ""
+                    ax.text(x[i] + width/2, display_p_vals[i] - 190, f"{pass_str}{p_vals[i]:.0f} ms",
+                            ha="center", va="top", fontsize=7.6, fontweight="bold", color="#ffffff")
+
+            status = "(Light Load)" if tier == 7 else ("(Handover Target)" if tier == 14 else "(Overload Tier)")
+            ax.set_title(f"[{title_m} - {tier} UEs]\n{status}", fontweight="bold", fontsize=10.5, color="#0f172a")
+            ax.set_xticks(x)
+            ax.set_xticklabels(phase_names, fontweight="bold")
+            ax.set_ylim(0, ymax)
+            ax.grid(True, linestyle="--", alpha=0.4, axis="y")
+            if col_idx == 0:
+                ax.set_ylabel(f"{title_m} (ms)", fontweight="bold", fontsize=10.5)
+            if row_idx == 0 and col_idx == 0:
+                ax.legend(loc="upper left", framealpha=0.95)
+
+            ov = check_text_overlaps(fig, ax)
+            if ov:
+                logger.warning("[Dashboard R%dC%d] Overlaps: %s", row_idx, col_idx, ov)
+
+    fig.suptitle("Figure 8: Full-Phase Latency Dashboard (P90 Tail vs. P50 Median Across All Workload Tiers)",
+                 fontsize=13.0, fontweight="bold", y=0.98, color="#0f172a")
+    plt.tight_layout()
+    plt.subplots_adjust(top=0.91)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_file, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+    plt.close(fig)
+    logger.info("[✓] Saved: %s", out_file)
+
+
+def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file: Path) -> None:
+    """Figure 9: Continuous 12-phase timeline progression across all workloads."""
+    b_data = parse_phase_metrics_from_json(base_json)
+    p_data = parse_phase_metrics_from_json(prop_json)
+    if not b_data or not p_data:
+        return
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(17.0, 10.5), sharex=True, dpi=300)
+    fig.patch.set_facecolor("#ffffff")
+
+    x = np.arange(12)
+    phase_labels = [
+        "T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)",
+        "T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)",
+        "T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)"
+    ]
+
+    for ax in (ax1, ax2):
+        ax.axvspan(-0.5, 3.5, color="#f8fafc", alpha=0.9, zorder=0)
+        ax.axvspan(3.5, 7.5, color="#eff6ff", alpha=0.6, zorder=0)
+        ax.axvspan(7.5, 11.5, color="#fef2f2", alpha=0.5, zorder=0)
+        ax.axvline(3.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
+        ax.axvline(7.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
+        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)", zorder=4)
+
+    # Panel 1: P90
+    b_p90 = [p.get("rtt_p90_ms", 0) for p in b_data]
+    p_p90 = [p.get("rtt_p90_ms", 0) for p in p_data]
+
+    ax1.plot(x, b_p90, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4, label="K3s Default Baseline - P90", zorder=5)
+    ax1.plot(x, p_p90, marker="o", markersize=8.0, color="#1d4ed8", linewidth=2.4, label="Proposed Controller - P90", zorder=5)
+
+    for i in range(12):
+        ax1.annotate(f"{b_p90[i]:.0f}", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        y_off = -17 if p_p90[i] < 12000 else 10
+        ax1.annotate(f"{p_p90[i]:.0f}", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_off),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
+
+    ax1.set_ylabel("P90 Tail Latency (ms)", fontweight="bold")
+    ax1.set_title("[Panel A: P90 Tail Latency Progression Across All 12 Mobility Phases]", fontweight="bold", fontsize=11)
+    ax1.set_ylim(1000, 13500)
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left")
+
+    # Panel 2: P50
+    b_p50 = [p.get("rtt_p50_ms", 0) for p in b_data]
+    p_p50 = [p.get("rtt_p50_ms", 0) for p in p_data]
+
+    ax2.plot(x, b_p50, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4, label="K3s Default Baseline - P50", zorder=5)
+    ax2.plot(x, p_p50, marker="o", markersize=8.0, color="#1d4ed8", linewidth=2.4, label="Proposed Controller - P50", zorder=5)
+
+    for i in range(12):
+        ax2.annotate(f"{b_p50[i]:.0f}", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        ax2.annotate(f"{p_p50[i]:.0f}", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#065f46")
+
+    ax2.set_ylabel("P50 Median Latency (ms)", fontweight="bold")
+    ax2.set_title("[Panel B: P50 Median Latency Progression Across All 12 Mobility Phases]", fontweight="bold", fontsize=11)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(phase_labels, fontweight="bold")
+    ax2.set_ylim(800, 5200)
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="upper left")
+
+    # Tier banners
+    for ax, y_pos in [(ax1, 12600), (ax2, 4800)]:
+        ax.text(1.5, y_pos, "Tier 1: 7 UEs", ha="center", va="center", fontsize=9.5, fontweight="bold", color="#475569",
+                bbox=dict(facecolor="#ffffff", edgecolor="#94a3b8", boxstyle="round,pad=0.25", alpha=0.9))
+        ax.text(5.5, y_pos, "Tier 2: 14 UEs (Handover Target)", ha="center", va="center", fontsize=9.5, fontweight="bold", color="#1e40af",
+                bbox=dict(facecolor="#eff6ff", edgecolor="#3b82f6", boxstyle="round,pad=0.25", alpha=0.9))
+        ax.text(9.5, y_pos, "Tier 3: 21 UEs (Overload)", ha="center", va="center", fontsize=9.5, fontweight="bold", color="#991b1b",
+                bbox=dict(facecolor="#fef2f2", edgecolor="#ef4444", boxstyle="round,pad=0.25", alpha=0.9))
+
+    fig.suptitle("Figure 9: Continuous Timeline Progression (P90 Tail & P50 Median Latency Across Full Phases)",
+                 fontsize=13.0, fontweight="bold", y=0.98, color="#0f172a")
+    plt.tight_layout()
+    plt.subplots_adjust(top=0.92)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_file, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+    plt.close(fig)
+    logger.info("[✓] Saved timeline: %s", out_file)
+
+
 def plot_00_comprehensive_dashboard(base: dict[int, dict], prop: dict[int, dict], out_file: Path) -> None:
     """Figure 0: 4-panel comprehensive dashboard."""
     ues = sorted(list(set(base.keys()) | set(prop.keys())))
@@ -675,6 +933,10 @@ def main() -> None:
     # 5. Mobility Handover Per-Phase (14 UE)
     if base_json.exists() and prop_json.exists():
         plot_05_mobility_phases(base_json, prop_json, out_dir / "05_mobility_handover_per_phase_comparison.png")
+        plot_06_p90_full_phases(base_json, prop_json, out_dir / "06_p90_tail_latency_full_phases.png")
+        plot_07_p50_full_phases(base_json, prop_json, out_dir / "07_p50_median_latency_full_phases.png")
+        plot_08_full_phases_latency_dashboard(base_json, prop_json, out_dir / "08_full_phases_latency_dashboard.png")
+        plot_09_continuous_phase_timeline(base_json, prop_json, out_dir / "09_continuous_phase_timeline.png")
 
     # 6. Comprehensive 4-Panel Dashboard
     plot_00_comprehensive_dashboard(base_metrics, prop_metrics, out_dir / "00_comprehensive_scalability_dashboard.png")
