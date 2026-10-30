@@ -80,21 +80,25 @@ To conduct a scientifically rigorous and defensible comparison, the two systems 
 ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ 1. KUBERNETES DEFAULT BASELINE (HPA + KUBE-SCHEDULER)                                          │
 ├────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ • Workload Pod: IDENTICAL container image (vLLM + LMCache enabled).                            │
 │ • Ingress / Traffic Routing: Cluster-Wide Round-Robin via standard K3s Service                │
-│   (internalTrafficPolicy: Cluster, externalTrafficPolicy: Cluster). No Envoy locality.         │
-│ • Autoscaling Policy: GPU-HPA (DCGM_FI_DEV_GPU_UTIL > 75%, tolerance ±10%).                    │
-│ • Placement Engine: Default Kube-Scheduler (Resource LeastAllocated, blind to 5G cells).       │
-│ • Context State: Stateless (no LMCache sync -> constant prompt prefill cache misses).          │
+│   (internalTrafficPolicy: Cluster, externalTrafficPolicy: Cluster). No Envoy cell-locality.    │
+│ • Autoscaling Policy: Standard K8s GPU-HPA (DCGM_FI_DEV_GPU_UTIL > 75%, tolerance ±10%).      │
+│ • Placement Engine: Native Kube-Scheduler (Resource LeastAllocated, blind to 5G UE mobility).  │
+│ • Context Outcome: Round-Robin naturally causes cross-node KV cache misses on multi-turn chats │
+│   because vanilla K8s has no mobility-aware routing or P2P KV migration coordination.          │
 └────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ 2. PROPOSED 5G MEC CONTROLLER (ADAPTIVE GUARDED + LOCALITY + LMCACHE)                          │
 ├────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ • Workload Pod: IDENTICAL container image (vLLM + LMCache enabled).                            │
 │ • Ingress / Traffic Routing: 3GPP TS 23.548 Local Breakout via UPF Envoy Priority Routing      │
 │   (Priority 0: Node-Local vllm-local, Priority 1: Cluster Fallback).                           │
 │ • Autoscaling Policy: Adaptive Guarded Scaling (Little's Law saturation knee + SLO ratio).    │
 │ • Placement Engine: 5G Traffic Locality Scorer (Score = 0.7*Headroom + 0.3*Mobility_Mn).       │
-│ • Context State: Stateful P2P KV Migration via LMCache (KV Cache Hit Rate ~100% on turns).     │
+│ • Context Outcome: Controller maintains session locality to maximize local L1/L2 cache hits    │
+│   AND coordinates P2P KV transfer via LMCache during handover or pod relocation.               │
 └────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -168,3 +172,4 @@ flowchart TD
 
 ### Prompt to Start the Next Conversation:
 > *"Halo! Kita mulai sesi baru untuk komparasi head-to-head: K3s HPA Baseline vs. Proposed Two-Tier 5G Controller sesuai plan di `docs/plan_k3s_hpa_vs_proposed_controller.md`. Mari mulai dari Step 1: Kalibrasi jumlah UE (12, 14, 16, 20) pada rasio 50:50 untuk menemukan titik 'almost overload' yang tepat."*
+
