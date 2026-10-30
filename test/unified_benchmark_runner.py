@@ -808,6 +808,11 @@ async def run_ue_worker(
             )
             results_list.append(rec2)
 
+        # Error backoff if connection dropped or failed (prevents tight busy-loop if a UE disconnects)
+        has_err = (rec.http_status != 200) if not multi_turn else (rec1.http_status != 200 or rec2.http_status != 200)
+        if has_err:
+            await asyncio.sleep(0.5)
+
         # Sleep think time if configured
         sleep_s = think_ms / 1000.0 if think_ms > 0 else 0.01
         if sleep_s > 0:

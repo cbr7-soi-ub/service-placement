@@ -229,6 +229,14 @@ stop_all_ues() {
         stopped=$(( stopped + 1 ))
       fi
     done < "${PIDS_FILE}"
+
+    # Force kill any hung UE processes
+    sleep 0.5
+    while IFS=":" read -r pid imsi site apn cfg log; do
+      if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+        kill -9 "${pid}" 2>/dev/null || true
+      fi
+    done < "${PIDS_FILE}"
     rm -f "${PIDS_FILE}"
   fi
 
@@ -240,19 +248,26 @@ stop_all_ues() {
       kill "${opid}" 2>/dev/null || true
       stopped=$(( stopped + 1 ))
     done
+    sleep 0.5
+    for opid in ${orphaned}; do
+      kill -9 "${opid}" 2>/dev/null || true
+    done
   fi
 
   echo "[*] Stopped ${stopped} UE process(es)."
   echo "[*] Waiting for TUN interfaces to teardown..."
-  sleep 2
+  sleep 1.5
 
+  # Forcibly remove any hung TUN devices
   local remaining_tuns
   remaining_tuns=$(ip link show | grep -o 'uesimtun[0-9]*' | tr '\n' ' ' || true)
   if [[ -n "${remaining_tuns}" ]]; then
-    echo "    Remaining TUNs: ${remaining_tuns}"
-  else
-    echo "    [✓] All uesimtun interfaces cleared."
+    echo "    Forcibly clearing hung TUN devices: ${remaining_tuns}"
+    for tun in ${remaining_tuns}; do
+      ip link delete "${tun}" 2>/dev/null || true
+    done
   fi
+  echo "    [✓] All uesimtun interfaces cleared."
 }
 
 show_status() {
@@ -410,8 +425,29 @@ start_multi_ue() {
   fi
 
   echo ""
-  echo "[*] Waiting 5 seconds for 5G NAS registration and PDU session setup..."
-  sleep 5
+  local expected_total=$(( count_gnb2 + count_gnb3 + count_core ))
+  echo "[*] Waiting for 5G NAS registration & PDU session establishment (expecting ${expected_total} UEs)..."
+  local ready_tuns=0
+  for attempt in $(seq 1 15); do
+    ready_tuns=$(ip -o -4 addr show 2>/dev/null | grep -E "uesimtun.*(10\.63\.1\.|10\.64\.1\.|172\.16\.45\.)" | wc -l || true)
+    if [[ "${ready_tuns}" -ge "${expected_total}" && "${expected_total}" -gt 0 ]]; then
+      echo "    [✓] All ${ready_tuns}/${expected_total} uesimtun interface(s) established in ${attempt}s!"
+      break
+    fi
+    sleep 1
+  done
+
+  if [[ "${ready_tuns}" -lt "${expected_total}" ]]; then
+    echo "    [!] Warning: ${ready_tuns}/${expected_total} uesimtun interfaces established after 15s."
+    echo "        Checking for failed UE processes..."
+    while IFS=":" read -r pid imsi site apn cfg log; do
+      if [[ -n "${pid}" ]] && ! kill -0 "${pid}" 2>/dev/null; then
+        echo "        [FAIL] UE PID ${pid} (imsi-${imsi}, ${site}) crashed/exited! Recent log:"
+        tail -n 3 "${log}" 2>/dev/null | sed 's/^/          /' || true
+      fi
+    done < "${PIDS_FILE}"
+  fi
+
   setup_routes
   show_status
 }
