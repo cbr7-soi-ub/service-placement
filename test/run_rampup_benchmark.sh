@@ -58,8 +58,9 @@ elif [[ $# -ge 1 ]]; then
   shift 1
 fi
 
-RESULTS_DIR="${SCRIPT_DIR}/results/unified_benchmark/rampup_$(date +%Y%m%d_%H%M%S)"
+RESULTS_DIR="${RESULTS_DIR:-${SCRIPT_DIR}/results/unified_benchmark/rampup_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "${RESULTS_DIR}"
+RESULTS_DIR="$(cd "${RESULTS_DIR}" && pwd)"
 
 echo "========================================================================"
 echo "   5G MEC MULTI-WORKLOAD UE RAMP-UP BENCHMARK HARNESS                   "
