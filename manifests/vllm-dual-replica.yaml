@@ -217,12 +217,14 @@ metadata:
   name: vllm-cluster-service
   namespace: services
 spec:
-  type: ClusterIP
+  type: NodePort
+  externalTrafficPolicy: Cluster
   selector:
     app: vllm-edge-inference
   ports:
   - port: 8000
     targetPort: 8000
+    nodePort: 30088
     name: http-api
 ---
 apiVersion: v1
