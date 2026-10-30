@@ -1210,6 +1210,67 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
     return True
 
 
+async def wait_for_endpoints_ready(
+    targets: list[tuple[str, str]],
+    model: str,
+    timeout_sec: float = 90.0,
+    poll_interval: float = 3.0,
+) -> bool:
+    """Actively poll target vLLM endpoints until they respond with HTTP 200 or timeout."""
+    start_time = time.time()
+    logger.info("=" * 80)
+    logger.info("Verifying vLLM endpoint readiness (timeout: %.1fs)...", timeout_sec)
+    async with aiohttp.ClientSession() as session:
+        for name, url in targets:
+            ready = False
+            endpoint_start = time.time()
+            logger.info("Polling %s endpoint at %s...", name, url)
+            while time.time() - start_time < timeout_sec:
+                try:
+                    payload = {
+                        "model": model,
+                        "messages": [{"role": "user", "content": "readiness ping"}],
+                        "max_tokens": 4,
+                        "stream": True,
+                    }
+                    rec, _ = await send_streaming_request(
+                        session=session,
+                        url=url,
+                        payload=payload,
+                        req_id=0,
+                        conv_id=0,
+                        turn=1,
+                        workload_ue=1,
+                        phase="readiness_probe",
+                        split_str="100:0",
+                        mode="probe",
+                        target_gnb=name,
+                        ue_ip="10.63.1.99",
+                        timeout_sec=10.0,
+                        is_warmup=True,
+                    )
+                    if rec.http_status == 200:
+                        elapsed = time.time() - endpoint_start
+                        logger.info("  [✓] Endpoint %s is READY! (took %.1fs, TTFT: %.1fms)", name, elapsed, rec.ttft_ms)
+                        ready = True
+                        break
+                    else:
+                        logger.debug("Endpoint %s returned HTTP %d, waiting...", name, rec.http_status)
+                except Exception as e:
+                    logger.debug("Endpoint %s probe exception: %s", name, e)
+
+                elapsed = time.time() - start_time
+                logger.info("  [...] Waiting for %s to become ready (elapsed %.0fs / %.0fs)...", name, elapsed, timeout_sec)
+                await asyncio.sleep(poll_interval)
+
+            if not ready:
+                logger.warning("  [!] Endpoint %s did not become ready within %.1fs timeout!", name, timeout_sec)
+                return False
+    logger.info("All target endpoints are confirmed ready and serving traffic!")
+    logger.info("=" * 80)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Main Benchmark Execution Suite
 # ---------------------------------------------------------------------------
@@ -1278,39 +1339,58 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
     req_counter = [0]
     conv_counter = [0]
 
-    # Pre-warm all target endpoints to ensure CUDA graph capture / JIT compilation is complete
-    logger.info("Performing pre-benchmark endpoint warmup ping (gnb-2 & gnb-3)...")
-    async with aiohttp.ClientSession() as warmup_sess:
-        pre_targets = [("gnb-2", args.gnb2_url), ("gnb-3", args.gnb3_url)]
-        for name, url in pre_targets:
-            try:
-                rec, _ = await send_streaming_request(
-                    session=warmup_sess,
-                    url=url,
-                    payload={
-                        "model": args.model,
-                        "messages": [{"role": "user", "content": "Warmup ping"}],
-                        "max_tokens": 4,
-                        "stream": True,
-                    },
-                    req_id=0,
-                    conv_id=0,
-                    turn=1,
-                    workload_ue=1,
-                    phase="pre_warmup",
-                    split_str="100:0",
-                    mode=args.mode,
-                    target_gnb=name,
-                    ue_ip="10.63.1.99",
-                    timeout_sec=45.0,
-                    is_warmup=True,
-                )
-                logger.info("  [✓] Pre-warmup ping to %s completed in %.1f ms (HTTP %d)", name, rec.rtt_ms, rec.http_status)
-            except Exception as e:
-                logger.warning("  [!] Pre-warmup ping to %s warning: %s", name, e)
-    await asyncio.sleep(2.0)
+    script_dir = Path(__file__).resolve().parent
 
-    for wl in workloads:
+    if args.mode == "baseline":
+        pre_targets = [("baseline", args.baseline_url)]
+    else:
+        pre_targets = [("gnb-2", args.gnb2_url), ("gnb-3", args.gnb3_url)]
+
+    # Actively poll and wait for target endpoints to be ready up to --wait-ready-sec (default: 90s)
+    if args.wait_ready_sec > 0:
+        await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec)
+    else:
+        # Pre-warm all target endpoints to ensure CUDA graph capture / JIT compilation is complete
+        logger.info("Performing pre-benchmark endpoint warmup ping...")
+        async with aiohttp.ClientSession() as warmup_sess:
+            for name, url in pre_targets:
+                try:
+                    rec, _ = await send_streaming_request(
+                        session=warmup_sess,
+                        url=url,
+                        payload={
+                            "model": args.model,
+                            "messages": [{"role": "user", "content": "Warmup ping"}],
+                            "max_tokens": 4,
+                            "stream": True,
+                        },
+                        req_id=0,
+                        conv_id=0,
+                        turn=1,
+                        workload_ue=1,
+                        phase="pre_warmup",
+                        split_str="100:0",
+                        mode=args.mode,
+                        target_gnb=name,
+                        ue_ip="10.63.1.99",
+                        timeout_sec=45.0,
+                        is_warmup=True,
+                    )
+                    logger.info("  [✓] Pre-warmup ping to %s completed in %.1f ms (HTTP %d)", name, rec.rtt_ms, rec.http_status)
+                except Exception as e:
+                    logger.warning("  [!] Pre-warmup ping to %s warning: %s", name, e)
+        await asyncio.sleep(2.0)
+
+    for w_idx, wl in enumerate(workloads):
+        if w_idx > 0 and args.ramp_up_wait > 0:
+            print("\n" + "=" * 90)
+            print(f"  RAMP-UP COOLDOWN: Resting {args.ramp_up_wait:.1f}s before advancing to {wl} UEs...")
+            print("  (Allows cluster queues to clear and new pods to deploy/stabilize)")
+            print("=" * 90)
+            await asyncio.sleep(args.ramp_up_wait)
+            if args.wait_ready_sec > 0:
+                await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec)
+
         for p_info in phases_to_run:
             split_str = p_info["split_str"]
             p_name = p_info["phase"]
@@ -1629,6 +1709,18 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=3000.0,
         help="Target P90 latency SLO threshold in ms (default: 3000.0 ms)",
+    )
+    parser.add_argument(
+        "--wait-ready-sec",
+        type=float,
+        default=90.0,
+        help="Maximum time in seconds to actively poll and wait for target vLLM endpoints to become Ready (default: 90.0)",
+    )
+    parser.add_argument(
+        "--ramp-up-wait",
+        type=float,
+        default=90.0,
+        help="Rest / stabilization wait time in seconds between UE workloads during ramp-up (default: 90.0)",
     )
 
     # Phase & Calibration
