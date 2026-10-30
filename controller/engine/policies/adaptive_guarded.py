@@ -40,8 +40,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
         cooldown_down_sec: float = 90.0,
         min_replicas: int = 1,
         max_replicas: int = 2,
-        initial_mu_rps: float = 17.0,
-        initial_mu_tokens_sec: float = 2200.0,
+        initial_mu_rps: float = 3.8,
+        initial_mu_tokens_sec: float = 500.0,
         target_utilization: float = 0.80,
         ema_beta: float = 0.80,
         resource_weight: float = 0.70,
@@ -323,9 +323,13 @@ class AdaptiveGuardedPolicy(BasePolicy):
             if explicit_gnb_match and mobility_mn == 0.0:
                 mobility_mn = 1.0
 
-            # Locality stickiness: give existing hosting nodes a +0.15 affinity bonus
-            # to prevent score ties from causing flapping/churn.
-            affinity_bonus = 0.15 if node.name in curr_set else 0.0
+            # In 5G MEC, core-5g is the central datacenter, NOT an edge site.
+            # Edge nodes (gnb-2, gnb-3) are co-located with gNodeBs and take precedence.
+            # core-5g should NEVER get sticky affinity bonus over edge nodes.
+            is_core = (node.name == "core-5g" or (getattr(node, "labels", None) and node.labels.get("site") == "core"))
+            affinity_bonus = (
+                0.15 if not is_core else 0.0
+            ) if node.name in curr_set else 0.0
             if explicit_gnb_match:
                 affinity_bonus += 0.35
 
@@ -347,8 +351,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         )
         allow_single_replica_handover = (
             has_explicit_gnb
-            or self._max_replicas == 1
-            or self._mobility_weight > 0.35
+            or (self._max_replicas == 1 and total_lambda > 0.0)
         )
         if curr_set:
             valid_curr = [node_name for node_name in (current_nodes or []) if any(n.name == node_name for n in gpu_nodes)]
@@ -368,23 +371,33 @@ class AdaptiveGuardedPolicy(BasePolicy):
                 )
                 chosen_nodes = valid_curr_sorted[:target_replicas]
             else:  # UP or pending/stabilizing
-                chosen_nodes = list(valid_curr)
-                for item in node_scores:
-                    if len(chosen_nodes) >= target_replicas:
-                        break
-                    if item[0].name not in chosen_nodes:
-                        chosen_nodes.append(item[0].name)
+                if allow_single_replica_handover:
+                    chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
+                else:
+                    # Retain current edge nodes to prevent flapping, but do not force retention
+                    # of core-5g over higher-scoring edge candidates when scaling out.
+                    edge_curr = [n for n in valid_curr if not (n == "core-5g" or n.startswith("core"))]
+                    chosen_nodes = list(edge_curr)
+                    for item in node_scores:
+                        if len(chosen_nodes) >= target_replicas:
+                            break
+                        if item[0].name not in chosen_nodes:
+                            chosen_nodes.append(item[0].name)
         else:
             chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
 
         node_scores_dict = {n.name: round(s, 3) for n, s, _, _ in node_scores}
 
         # Descheduler candidate selection: pods on nodes not retained in chosen_nodes
-        # sorted ascending by score (worst node first)
-        deschedule_candidates = sorted(
-            [name for name in (current_nodes or []) if name not in chosen_nodes],
-            key=lambda name: node_scores_dict.get(name, 0.0),
-        )
+        # sorted ascending by score (worst node first).
+        # MUST ONLY mark for descheduling when new target replicas are ready (make-before-break)!
+        if pending_replicas > 0 or current_replicas < target_replicas:
+            deschedule_candidates = []
+        else:
+            deschedule_candidates = sorted(
+                [name for name in (current_nodes or []) if name not in chosen_nodes],
+                key=lambda name: node_scores_dict.get(name, 0.0),
+            )
 
         placement_breakdown = ", ".join(
             f"{n.name}(Score={s:.2f}, R={r:.2f}, M={m:.2f})"

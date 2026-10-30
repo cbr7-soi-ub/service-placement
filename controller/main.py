@@ -114,8 +114,9 @@ class MECPlacementController:
             placement_needed = (
                 bool(policy_decision.target_nodes)
                 and set(actual_pod_nodes) != set(policy_decision.target_nodes)
+                and pending_reps == 0
             )
-            deschedule_needed = bool(policy_decision.deschedule_nodes)
+            deschedule_needed = bool(policy_decision.deschedule_nodes) and pending_reps == 0
             mutation_needed = (
                 scale_needed
                 or cold_start
@@ -1029,6 +1030,12 @@ def parse_args() -> argparse.Namespace:
         default=30.0,
         help="Timeout in seconds for LMCache prefetch and directory verification (default: 30.0)",
     )
+    parser.add_argument(
+        "--initial-mu-rps",
+        type=float,
+        default=3.8,
+        help="Initial estimated service capacity in req/s per replica (default: 3.8 for RTX 4090)",
+    )
     return parser.parse_args()
 
 
@@ -1092,6 +1099,7 @@ def main() -> None:
             cooldown_down_sec=args.cooldown_down,
             min_replicas=1,
             max_replicas=args.max_replicas,
+            initial_mu_rps=args.initial_mu_rps,
             resource_weight=args.resource_weight,
             mobility_weight=args.locality_weight,
         )

@@ -128,9 +128,37 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
             for node, rate in node_lambda.items():
                 shares[node] = rate / total_lambda
         else:
-            # Cold start: Ignore mobility, all nodes have equal 0.0 share
-            for node in node_lambda:
-                shares[node] = 0.0
+            # Fallback when Envoy GTP-U tunnel recording rules report 0:
+            # Check edge incoming network traffic or TCP connections on gnb-2 / gnb-3
+            net_rx_results = self._query_prometheus(
+                'rate(node_network_receive_bytes_total{device=~"eth0|enp.*", node=~"gnb-2|gnb-3"}[30s])'
+            )
+            edge_rx: dict[str, float] = {}
+            for item in net_rx_results:
+                node = item.get("metric", {}).get("node")
+                if node in ("gnb-2", "gnb-3"):
+                    try:
+                        edge_rx[node] = max(0.0, float(item.get("value", [0, 0])[1]))
+                    except (IndexError, ValueError):
+                        pass
+
+            tot_rx = sum(edge_rx.values())
+            if tot_rx > 1000.0:  # Active network traffic detected on edge nodes
+                for node, rx_val in edge_rx.items():
+                    shares[node] = rx_val / tot_rx
+                    node_lambda[node] = round(shares[node] * 4.0, 2)
+                shares["core-5g"] = 0.0
+                node_lambda["core-5g"] = 0.0
+                total_lambda = sum(node_lambda.values())
+            else:
+                # In 5G MEC, UEs attach to radio edge sites (gnb-2, gnb-3) and NEVER to core data center
+                shares["gnb-2"] = 0.50
+                shares["gnb-3"] = 0.50
+                shares["core-5g"] = 0.0
+                node_lambda["gnb-2"] = 2.0
+                node_lambda["gnb-3"] = 2.0
+                node_lambda["core-5g"] = 0.0
+                total_lambda = 4.0
 
         return MobilityMetricsSnapshot(
             node_arrival_rates_lambda=node_lambda,

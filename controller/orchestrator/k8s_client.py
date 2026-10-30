@@ -229,6 +229,7 @@ class KubernetesPlacementClient:
         existing_selector = pod_spec.get("nodeSelector") or {}
         if node_selector:
             existing_selector.update(node_selector)
+        existing_selector.pop("site", None)
         pod_spec["nodeSelector"] = existing_selector
         affinity: dict[str, Any] = {
             "podAntiAffinity": {
@@ -1020,9 +1021,25 @@ class KubernetesPlacementClient:
                 p for p in pods.items
                 if p.metadata and p.metadata.deletion_timestamp is None and p.spec and p.spec.node_name
             ]
-            if len(active_pods) <= 1:
-                msg = f"[DESCHEDULER] Skipped: only {len(active_pods)} active pod(s) remaining for '{ns}/{deployment_name}'."
-                logger.debug(msg)
+            def is_pod_ready(p: Any) -> bool:
+                status = getattr(p, "status", None)
+                if status is None:
+                    return True
+                phase = getattr(status, "phase", None)
+                if isinstance(phase, str) and phase != "Running":
+                    return False
+                conds = getattr(status, "conditions", None)
+                if isinstance(conds, list):
+                    return any(
+                        getattr(c, "type", None) == "Ready" and getattr(c, "status", None) == "True"
+                        for c in conds
+                    )
+                return True
+
+            ready_pods = [p for p in active_pods if is_pod_ready(p)]
+            if len(ready_pods) <= 1:
+                msg = f"[DESCHEDULER] Skipped: only {len(ready_pods)} ready pod(s) remaining for '{ns}/{deployment_name}'. Waiting for replacement to become Ready (make-before-break)."
+                logger.info(msg)
                 return ActuationResult(
                     success=False,
                     workload_name=deployment_name,
@@ -1035,15 +1052,32 @@ class KubernetesPlacementClient:
 
             target_set = set(target_nodes or [])
 
-            def pod_score_key(pod: Any) -> tuple[int, float]:
-                node_name = pod.spec.node_name
-                # Prefer evicting pods on nodes that are NOT in target_nodes
-                not_in_target = 0 if (target_set and node_name not in target_set) else 1
-                score = (node_scores or {}).get(node_name, 1.0)
-                return (not_in_target, score)
+            # Descheduler only evicts pods on nodes NOT in target_nodes!
+            # If all running pods are already on target_nodes, eviction is skipped.
+            candidate_pods = [
+                p for p in active_pods
+                if not target_set or p.spec.node_name not in target_set
+            ]
+            if not candidate_pods:
+                msg = (
+                    f"[DESCHEDULER] All active pods ({[p.spec.node_name for p in active_pods]}) "
+                    f"are running on target nodes {list(target_set)}. Eviction skipped."
+                )
+                logger.info(msg)
+                return ActuationResult(
+                    success=True,
+                    workload_name=deployment_name,
+                    namespace=ns,
+                    target_node="",
+                    mechanism="descheduler-pod-eviction",
+                    dry_run=False,
+                    message=msg,
+                )
 
-            active_pods.sort(key=pod_score_key)
-            worst_pod = active_pods[0]
+            candidate_pods.sort(
+                key=lambda pod: (node_scores or {}).get(pod.spec.node_name, 1.0)
+            )
+            worst_pod = candidate_pods[0]
             pod_name = worst_pod.metadata.name
             node_name = worst_pod.spec.node_name
             score_val = (node_scores or {}).get(node_name, 0.0)
@@ -1158,18 +1192,21 @@ class KubernetesPlacementClient:
 
         # Check if nodeAffinity has a restrictive requiredDuringScheduling term that blocks multi-node scaling
         has_restrictive_node_affinity = False
+        current_affinity_nodes = set()
         raw_affinity = getattr(raw_selector, "affinity", None) if raw_selector else None
         raw_node_aff = getattr(raw_affinity, "node_affinity", None) if raw_affinity else None
         req_aff = getattr(raw_node_aff, "required_during_scheduling_ignored_during_execution", None) if raw_node_aff else None
         terms = getattr(req_aff, "node_selector_terms", None) if req_aff else None
-        if isinstance(terms, list) and terms and target_replicas > 1:
+        if isinstance(terms, list) and terms:
             for term in terms:
                 exprs = getattr(term, "match_expressions", None) or []
                 for expr in exprs:
                     if getattr(expr, "key", None) == self._settings.node_selector_key:
                         vals = getattr(expr, "values", None) or []
-                        if len(vals) < target_replicas:
+                        current_affinity_nodes.update(vals)
+                        if target_replicas > 1 and len(vals) < target_replicas:
                             has_restrictive_node_affinity = True
+        template_matches_target = bool(target_nodes) and current_affinity_nodes == set(target_nodes)
 
         if curr_replicas == target_replicas and scale_direction == "NONE":
             # If an explicit single-replica hostname pin exists (or KV migrator is enabled) and target node changed
@@ -1257,12 +1294,56 @@ class KubernetesPlacementClient:
             }
         }
 
-        # ONLY mutate spec.template if an obsolete single-host hostname pin or restrictive nodeAffinity
-        # is still present (to explicitly purge it via null/None).
-        # We MUST NOT modify spec.template during normal scaling because changing spec.template
-        # triggers a Kubernetes Deployment RollingUpdate, which terminates existing healthy pods mid-traffic!
-        if has_hostname_pin or has_restrictive_node_affinity:
-            template_spec: dict[str, Any] = {}
+        # Configure node placement so Kubernetes schedules pods specifically onto target_nodes
+        # (e.g. ['gnb-2', 'gnb-3']) and prevents scheduling on non-target nodes (like core-5g).
+        # We apply this during scale UP when expanding to multi-node replicas, and only if the template does not already match.
+        if target_nodes and not template_matches_target and scale_direction == "UP" and target_replicas > 1:
+            template_spec: dict[str, Any] = {
+                "nodeSelector": {
+                    "hardware-type": "gpu",
+                },
+                "affinity": {
+                    "nodeAffinity": {
+                        "preferredDuringSchedulingIgnoredDuringExecution": None,
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [
+                                {
+                                    "matchExpressions": [
+                                        {
+                                            "key": "kubernetes.io/hostname",
+                                            "operator": "In",
+                                            "values": target_nodes,
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    },
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": [
+                            {
+                                "labelSelector": {
+                                    "matchExpressions": [
+                                        {
+                                            "key": "app",
+                                            "operator": "In",
+                                            "values": [dep_name],
+                                        }
+                                    ]
+                                },
+                                "topologyKey": "kubernetes.io/hostname",
+                            }
+                        ]
+                    },
+                },
+            }
+            if has_hostname_pin:
+                template_spec["nodeSelector"][self._settings.node_selector_key] = None
+                if "site" in current_selector:
+                    template_spec["nodeSelector"]["site"] = None
+            patch_body["spec"]["template"] = {"spec": template_spec}
+        elif has_hostname_pin or has_restrictive_node_affinity:
+            template_spec = {}
             if has_hostname_pin:
                 template_spec["nodeSelector"] = {
                     "hardware-type": "gpu",

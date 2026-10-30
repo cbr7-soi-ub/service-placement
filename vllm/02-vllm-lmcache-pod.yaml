@@ -22,6 +22,15 @@ spec:
     spec:
       runtimeClassName: nvidia
       affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values:
+                - core-5g
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
           - labelSelector:
@@ -33,7 +42,7 @@ spec:
             topologyKey: "kubernetes.io/hostname"
       terminationGracePeriodSeconds: 10
       nodeSelector:
-        site: core
+        hardware-type: gpu
 
       volumes:
       - name: dshm
