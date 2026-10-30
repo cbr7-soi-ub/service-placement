@@ -74,7 +74,7 @@ MOBILITY_PHASES = [
 ]
 
 DEFAULT_PROM_URL = "http://10.34.211.140:30990"
-DEFAULT_BASELINE_URL = "http://172.18.232.36:8000/v1/chat/completions"
+DEFAULT_BASELINE_URL = "http://10.34.211.196:30088/v1/chat/completions"
 DEFAULT_GNB2_URL = "http://10.34.211.196:30090/v1/chat/completions"
 DEFAULT_GNB3_URL = "http://10.34.210.3:30090/v1/chat/completions"
 DEFAULT_GNB2_METRICS = "http://10.34.211.196:30090/metrics"
@@ -682,7 +682,7 @@ async def run_ue_worker(
             origin_iface=origin_iface,
             slo_threshold_ms=slo_threshold_ms,
             is_warmup=True,
-            timeout_sec=10.0,
+            timeout_sec=45.0,
         )
         results_list.append(rec)
         await asyncio.sleep(0.1)
@@ -1277,6 +1277,38 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
     all_raw_records: list[RequestRecord] = []
     req_counter = [0]
     conv_counter = [0]
+
+    # Pre-warm all target endpoints to ensure CUDA graph capture / JIT compilation is complete
+    logger.info("Performing pre-benchmark endpoint warmup ping (gnb-2 & gnb-3)...")
+    async with aiohttp.ClientSession() as warmup_sess:
+        pre_targets = [("gnb-2", args.gnb2_url), ("gnb-3", args.gnb3_url)]
+        for name, url in pre_targets:
+            try:
+                rec, _ = await send_streaming_request(
+                    session=warmup_sess,
+                    url=url,
+                    payload={
+                        "model": args.model,
+                        "messages": [{"role": "user", "content": "Warmup ping"}],
+                        "max_tokens": 4,
+                        "stream": True,
+                    },
+                    req_id=0,
+                    conv_id=0,
+                    turn=1,
+                    workload_ue=1,
+                    phase="pre_warmup",
+                    split_str="100:0",
+                    mode=args.mode,
+                    target_gnb=name,
+                    ue_ip="10.63.1.99",
+                    timeout_sec=45.0,
+                    is_warmup=True,
+                )
+                logger.info("  [✓] Pre-warmup ping to %s completed in %.1f ms (HTTP %d)", name, rec.rtt_ms, rec.http_status)
+            except Exception as e:
+                logger.warning("  [!] Pre-warmup ping to %s warning: %s", name, e)
+    await asyncio.sleep(2.0)
 
     for wl in workloads:
         for p_info in phases_to_run:
