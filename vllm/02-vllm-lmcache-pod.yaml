@@ -232,18 +232,3 @@ spec:
   - port: 8000
     targetPort: 8000
     name: http-api
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: vllm-local
-  namespace: services
-spec:
-  type: ClusterIP
-  internalTrafficPolicy: Local
-  selector:
-    app: vllm-edge-inference
-  ports:
-  - port: 8000
-    targetPort: 8000
-    name: http-api
