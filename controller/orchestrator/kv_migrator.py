@@ -953,8 +953,20 @@ class LMCacheKVMigrator:
         # Step 2: Proactive Transfer
         res.status = "transferring"
         start_time = time.perf_counter()
+        deadline = time.monotonic() + effective_timeout
 
-        for s, report in zip(sess_list, res.sessions):
+        for idx, (s, report) in enumerate(zip(sess_list, res.sessions)):
+            now = time.monotonic()
+            if now >= deadline:
+                logger.warning(
+                    "[KV Migrator] Overall verification timeout (%.1fs) reached. Skipping remaining %d session(s).",
+                    effective_timeout,
+                    len(sess_list) - idx,
+                )
+                break
+
+            remaining_timeout = max(1.0, min(10.0, deadline - now))
+
             # Skip any session that was incomplete on source pod
             if report.get("source_before", 0) < s.expected_chunks:
                 report.update(
@@ -984,7 +996,7 @@ class LMCacheKVMigrator:
                     tokens=s.tokens,
                     cache_salt=self._settings.cache_salt,
                     world_size=self._settings.world_size,
-                    timeout=effective_timeout,
+                    timeout=remaining_timeout,
                 )
             except Exception as exc:
                 logger.warning(
@@ -1013,6 +1025,15 @@ class LMCacheKVMigrator:
             )
 
             # Step 3: Target L1 verification
+            now = time.monotonic()
+            if now >= deadline:
+                logger.warning(
+                    "[KV Migrator] Overall verification timeout reached before verifying session '%s'.",
+                    s.ue_id,
+                )
+                break
+            remaining_timeout = max(1.0, min(10.0, deadline - now))
+
             try:
                 after_count = self.wait_for_target_l1(
                     target_pod=target_pod,
@@ -1020,7 +1041,7 @@ class LMCacheKVMigrator:
                     tokens=s.tokens,
                     expected_chunks=s.expected_chunks,
                     cache_salt=self._settings.cache_salt,
-                    timeout=effective_timeout,
+                    timeout=remaining_timeout,
                 )
                 report["target_after"] = after_count
                 if after_count < s.expected_chunks:

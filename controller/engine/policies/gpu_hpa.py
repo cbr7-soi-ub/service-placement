@@ -14,6 +14,7 @@ Simulates standard Kubernetes Horizontal Pod Autoscaler (HPA) using GPU compute 
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 from engine.models import ClusterState, Workload
@@ -40,12 +41,18 @@ class GPUHpaPolicy(BasePolicy):
         slo_target_ms: float = 3000.0,
         min_replicas: int = 1,
         max_replicas: int = 3,
+        cooldown_down_sec: float = 90.0,
     ) -> None:
         self._target_gpu_util_pct = max(1.0, target_gpu_util_pct)
         self._tolerance = tolerance
         self._slo_target_ms = slo_target_ms
         self._min_replicas = min_replicas
         self._max_replicas = max(min_replicas, max_replicas)
+        self._cooldown_down_sec = max(0.0, cooldown_down_sec)
+
+        # Scale-down stabilization tracking (standard K8s behavior.scaleDown.stabilizationWindowSeconds)
+        self._last_scale_action_time: float = 0.0
+        self._last_scale_down_candidate_time: float | None = None
 
     @property
     def name(self) -> str:
@@ -61,6 +68,7 @@ class GPUHpaPolicy(BasePolicy):
         pending_replicas: int,
         current_nodes: list[str] | None = None,
     ) -> PolicyDecision:
+        now = time.monotonic()
         effective_replicas = max(1, current_replicas + pending_replicas)
         curr_set = set(current_nodes or [])
 
@@ -98,29 +106,91 @@ class GPUHpaPolicy(BasePolicy):
         else:
             raw_target = effective_replicas
 
-        target_replicas = max(self._min_replicas, min(self._max_replicas, raw_target))
+        bounded_raw_target = max(self._min_replicas, min(self._max_replicas, raw_target))
 
         scale_direction = "NONE"
-        if target_replicas > (current_replicas + pending_replicas):
+        if bounded_raw_target > effective_replicas:
+            # Scale UP immediately without delay (standard Kubernetes HPA behavior)
+            target_replicas = bounded_raw_target
             scale_direction = "UP"
-        elif target_replicas < (current_replicas + pending_replicas):
-            scale_direction = "DOWN"
+            self._last_scale_action_time = now
+            self._last_scale_down_candidate_time = None
+            scale_reason = (
+                f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
+                f"-> ratio={ratio:.2f} (tol=±{int(self._tolerance*100)}%) | effective={effective_replicas} "
+                f"(ready={current_replicas}, pending={pending_replicas}) -> Scaling UP to {target_replicas} replica(s)."
+            )
+        elif bounded_raw_target < effective_replicas and pending_replicas == 0:
+            # Scale DOWN requires stabilization window (behavior.scaleDown.stabilizationWindowSeconds)
+            if self._last_scale_down_candidate_time is None:
+                self._last_scale_down_candidate_time = now
+                target_replicas = effective_replicas
+                scale_direction = "NONE"
+                scale_reason = (
+                    f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
+                    f"-> ratio={ratio:.2f}. Lower recommendation ({bounded_raw_target}) observed. "
+                    f"Stabilizing for {self._cooldown_down_sec:.0f}s before downscaling."
+                )
+            elif (now - self._last_scale_down_candidate_time) >= self._cooldown_down_sec:
+                target_replicas = bounded_raw_target
+                scale_direction = "DOWN"
+                self._last_scale_action_time = now
+                self._last_scale_down_candidate_time = None
+                scale_reason = (
+                    f"K8s GPU-HPA rule: sustained low GPU util ({avg_gpu_util:.1f}%) for {self._cooldown_down_sec:.0f}s "
+                    f"-> Scaling DOWN from {current_replicas} to {target_replicas} replica(s)."
+                )
+            else:
+                target_replicas = effective_replicas
+                scale_direction = "NONE"
+                remaining = self._cooldown_down_sec - (now - self._last_scale_down_candidate_time)
+                scale_reason = (
+                    f"K8s GPU-HPA rule: lower recommendation ({bounded_raw_target}) active. "
+                    f"Stabilizing ({remaining:.1f}s remaining in stabilization window)."
+                )
+        else:
+            self._last_scale_down_candidate_time = None
+            target_replicas = effective_replicas
+            scale_direction = "NONE"
+            scale_reason = (
+                f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
+                f"-> ratio={ratio:.2f} (tol=±{int(self._tolerance*100)}%) | effective={effective_replicas} "
+                f"(ready={current_replicas}, pending={pending_replicas}) -> target={target_replicas} replica(s)."
+            )
 
         # Native kube-scheduler placement simulation:
-        # Prioritize keeping existing pods, then allocate to top GPU nodes
-        # (Standard kube-scheduler schedules without network proximity or mobility awareness)
-        sorted_gpu_nodes = sorted(
-            gpu_nodes,
-            key=lambda n: (1 if n.name in curr_set else 0, n.available.vram, n.available.gpu),
-            reverse=True,
-        )
-        chosen_nodes = [n.name for n in sorted_gpu_nodes[:target_replicas]]
+        # Standard Kubernetes HPA only adjusts replica count. Running pods remain on their
+        # scheduled nodes; only new replicas are scheduled onto candidate GPU nodes.
+        # Scale-down terminates the most recently added replicas, preserving existing pods.
+        chosen_nodes: list[str] = []
+        if current_nodes:
+            # Preserve existing pod placements up to target_replicas
+            chosen_nodes = list(current_nodes[:target_replicas])
 
-        scale_reason = (
-            f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
-            f"-> ratio={ratio:.2f} (tol=±{int(self._tolerance*100)}%) | effective={effective_replicas} "
-            f"(ready={current_replicas}, pending={pending_replicas}) -> target={target_replicas} replica(s)."
-        )
+        if len(chosen_nodes) < target_replicas:
+            # Need additional nodes for scale-up
+            needed = target_replicas - len(chosen_nodes)
+            available_gpu_nodes = [
+                n for n in gpu_nodes
+                if n.name not in chosen_nodes
+            ]
+            sorted_candidates = sorted(
+                available_gpu_nodes,
+                key=lambda n: (n.available.vram, n.available.gpu),
+                reverse=True,
+            )
+            for cand in sorted_candidates[:needed]:
+                chosen_nodes.append(cand.name)
+
+        if not chosen_nodes and gpu_nodes:
+            # Cold start fallback
+            sorted_candidates = sorted(
+                gpu_nodes,
+                key=lambda n: (n.available.vram, n.available.gpu),
+                reverse=True,
+            )
+            chosen_nodes = [n.name for n in sorted_candidates[:target_replicas]]
+
         placement_reason = (
             f"Allocated via simulated default kube-scheduler onto top GPU node(s): {chosen_nodes} "
             f"(blind to UE mobility & backhaul latency)."

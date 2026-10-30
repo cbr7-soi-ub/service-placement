@@ -1046,6 +1046,15 @@ def main() -> None:
     )
     args = parse_args()
 
+    enable_lmcache = args.enable_lmcache
+    if args.policy == "gpu_hpa":
+        if enable_lmcache:
+            logger.info(
+                "Disabling LMCache proactive KV migration for standard Kubernetes GPU-HPA baseline "
+                "(native K8s HPA does not perform P2P KV cache migration)."
+            )
+        enable_lmcache = False
+
     settings = ControllerSettings(
         prometheus=PrometheusSettings(
             base_url=args.prom_url,
@@ -1068,7 +1077,7 @@ def main() -> None:
             dry_run=args.dry_run,
         ),
         lmcache=LMCacheSettings(
-            enabled=args.enable_lmcache,
+            enabled=enable_lmcache,
             coordinator_url=args.lmcache_coordinator_url,
             registry_path=args.lmcache_registry,
             verify_timeout=args.lmcache_verify_timeout,
@@ -1120,6 +1129,7 @@ def main() -> None:
             slo_target_ms=args.slo_ms,
             min_replicas=1,
             max_replicas=args.max_replicas,
+            cooldown_down_sec=args.cooldown_down,
         )
     elif args.policy == "pipeline_only":
         policy = None
