@@ -1854,6 +1854,12 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="Execute 'sudo ./run-multi-ue.sh start' before each split phase (default: False)",
     )
+    parser.add_argument(
+        "--no-auto-switch-ues",
+        dest="auto_switch_ues",
+        action="store_false",
+        help="Disable automatic UERANSIM UE phase switching (run in direct LAN mode)",
+    )
 
     # Output & Diagnostics
     parser.add_argument(

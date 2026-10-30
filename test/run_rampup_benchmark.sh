@@ -28,6 +28,9 @@ set -euo pipefail
 
 ulimit -n 65535 2>/dev/null || true
 
+# Auto-cleanup UERANSIM TUN interfaces on script termination
+trap 'sudo "${SCRIPT_DIR}/run-multi-ue.sh" stop >/dev/null 2>&1 || true' EXIT
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -94,6 +97,7 @@ run_single_mode() {
     --wait-ready-sec "${WAIT_RAMP_UP}" \
     --ramp-up-wait "${WAIT_RAMP_UP}" \
     --slo-threshold-ms 3000.0 \
+    --auto-switch-ues \
     --output-dir "${RESULTS_DIR}" \
     --run-name "${run_subfolder}" \
     --save-csv "unified_benchmark_summary.csv" \
