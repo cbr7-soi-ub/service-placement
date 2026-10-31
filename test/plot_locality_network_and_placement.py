@@ -145,7 +145,7 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
 
     max_p1 = max(b_g2_ttft + p_g2_ttft) if (b_g2_ttft + p_g2_ttft) else 4000.0
     ax1.set_ylabel("gNB-2 TTFT P50 (ms)", fontweight="bold")
-    ax1.set_title("[Panel A: Cell Site 1 (gNodeB-2) Responsiveness: Local Edge GPU vs Remote Backhaul Queuing]",
+    ax1.set_title("[Panel A: Cell Site 1 (gNodeB-2) Interactive TTFT Progression (GPU Queue Wait W_q + Edge Network)]",
                   fontweight="bold", fontsize=11.5)
     ax1.set_ylim(0, max(5200.0, max_p1 * 1.15))
     ax1.grid(True, linestyle="--", alpha=0.45)
@@ -156,7 +156,7 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
     p_g3_ttft = [p.get("gnb3_ttft_p50_ms", 0) for p in p_data[:n_phases]]
 
     ax2.plot(x, b_g3_ttft, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4,
-             label="Baseline: UEs at gNB-3 (No local pod; 100% remote backhaul)", zorder=5)
+             label="Baseline: UEs at gNB-3 (No local pod; 100% remote core queue)", zorder=5)
     ax2.plot(x, p_g3_ttft, marker="^", markersize=8.0, color="#7c3aed", linewidth=2.4,
              label="Proposed: UEs at gNB-3 (Dynamic spatial placement on gNB-3)", zorder=6)
 
@@ -172,7 +172,7 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
 
     max_p2 = max(b_g3_ttft + p_g3_ttft) if (b_g3_ttft + p_g3_ttft) else 4000.0
     ax2.set_ylabel("gNB-3 TTFT P50 (ms)", fontweight="bold")
-    ax2.set_title("[Panel B: Cell Site 2 (gNodeB-3) Responsiveness: Hotspot Ingress & Backhaul Traversal]",
+    ax2.set_title("[Panel B: Cell Site 2 (gNodeB-3) Interactive TTFT Progression (GPU Queue Wait W_q + Edge Network)]",
                   fontweight="bold", fontsize=11.5)
     ax2.set_xticks(x)
     ax2.set_xticklabels(phase_labels, fontweight="bold")
@@ -189,8 +189,8 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
             ax.text(k * 4 + 1.5, y_pos, f"Tier {k+1}: {tier} UEs", ha="center", va="center", fontsize=9.0, fontweight="bold", color=tier_colors[c_idx],
                     bbox=dict(facecolor=bg_tier_colors[c_idx], edgecolor=tier_borders[c_idx], boxstyle="round,pad=0.25", alpha=0.9))
 
-    fig.suptitle("Figure 15: 5G Network Latency & Cell-Site Breakdown Timeline (Backhaul Penalty vs. Edge Breakout)",
-                 fontsize=13.0, fontweight="bold", y=0.98, color="#0f172a")
+    fig.suptitle("Figure 15: Cell-Site Interactive TTFT Progression (GPU Queuing Delay W_q + Edge Network Transport)",
+                 fontsize=12.5, fontweight="bold", y=0.98, color="#0f172a")
     plt.tight_layout()
     plt.subplots_adjust(top=0.92)
     out_file.parent.mkdir(parents=True, exist_ok=True)
