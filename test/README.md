@@ -1,5 +1,27 @@
 # 5G MEC: Mobility Traffic Ratio & SLO Evaluation Guide
 
+## Directory Structure
+
+```text
+test/
+├── run_rampup_benchmark.sh                 # Primary multi-tier UE ramp-up benchmark runner
+├── run-multi-ue.sh                         # UERANSIM UE process lifecycle & policy routing manager
+├── unified_benchmark_runner.py             # Core benchmark workload engine & client telemetry collector
+├── plot_rampup_scalability.py              # Primary publication plotter: Scalability & Tail Latency (00-09)
+├── plot_telemetry_resource_usage.py        # Primary publication plotter: Infrastructure & Replicas (10-11)
+├── plot_response_time_composition_breakdown.py # Compute vs propagation breakdown visualizer
+├── runbooks/                               # Step-by-step benchmark execution runbooks
+│   ├── RUNBOOK_ENVOY_BENCHMARKS.md         # Active: Unified Envoy Round-Robin & Spillover
+│   ├── RUNBOOK_EXP1_ROUND_ROBIN_MAX3.md    # Reference: 3-Tier Round-Robin (7, 14, 21 UEs)
+│   └── RUNBOOK_EXP2_ROUND_ROBIN_TIER28.md  # Reference: 4-Tier Stress Test (7, 14, 21, 28 UEs)
+├── scripts/                                # Organized helper and archived scripts
+│   ├── legacy_plotters/                    # Historical one-off and consultation plotters (19 scripts)
+│   └── legacy_tests/                       # Historical load tests, calibration & single-pod scripts (14 scripts)
+└── results/                                # Benchmark output directories
+```
+
+---
+
 This test suite evaluates how user mobility traffic shifts ($t_1 \to t_2 \to t_3 \to t_4$) across 5G cell sites (**gnb-2** vs **gnb-3**) impact End-to-End P90 Response Time and SLO Violation Rates (SLO target = 3,000 ms) against a **single static vLLM replica** running exclusively on **`gnb-2`** with **no controller** and **no pod migration**.
 
 ---

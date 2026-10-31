@@ -380,14 +380,17 @@ def plot_10_telemetry_resource_usage_comparison(base: dict[str, Any], prop: dict
     ax_rep_base.grid(True, linestyle="--", alpha=0.45)
     ax_rep_base.legend(loc="upper left", framealpha=0.92, fontsize=8.0)
 
-    # Baseline scale callout
-    ax_rep_base.annotate(
-        "HPA Scale-Up (1 -> 2) at t=236s\n(Stops at 2; Blind to queue explosion in Tier 21)",
-        xy=(236, 2), xytext=(270, 2.7),
-        arrowprops=dict(arrowstyle="->", color="#c2410c", lw=1.1),
-        bbox=dict(boxstyle="round,pad=0.25", facecolor="#fff7ed", edgecolor="#ea580c", lw=0.8),
-        fontsize=7.8, fontweight="bold", color="#9a3412", zorder=7
-    )
+    # Dynamic Baseline scale callouts
+    for ev in base.get("scale_events", [])[:2]:
+        t_ev = ev["time"]
+        t_rep = ev["target_replicas"]
+        ax_rep_base.annotate(
+            f"HPA Scale-{ev['direction'].capitalize()} (-> {t_rep})\nt={t_ev:.0f}s (Stops at {t_rep})",
+            xy=(t_ev, t_rep), xytext=(t_ev + 40, 2.7),
+            arrowprops=dict(arrowstyle="->", color="#c2410c", lw=1.1),
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#fff7ed", edgecolor="#ea580c", lw=0.8),
+            fontsize=7.5, fontweight="bold", color="#9a3412", zorder=7
+        )
 
     # Proposed Replicas
     add_workload_tier_bands(ax_rep_prop, max_t, show_labels=False)
@@ -404,21 +407,22 @@ def plot_10_telemetry_resource_usage_comparison(base: dict[str, Any], prop: dict
     ax_rep_prop.grid(True, linestyle="--", alpha=0.45)
     ax_rep_prop.legend(loc="upper left", framealpha=0.92, fontsize=8.0)
 
-    # Proposed scale callouts
-    ax_rep_prop.annotate(
-        "SLO-Aware Scale (1 -> 2)\nt=61s -> gnb-2",
-        xy=(61, 2), xytext=(90, 2.8),
-        arrowprops=dict(arrowstyle="->", color="#1d4ed8", lw=1.1),
-        bbox=dict(boxstyle="round,pad=0.20", facecolor="#eff6ff", edgecolor="#3b82f6", lw=0.8),
-        fontsize=7.5, fontweight="bold", color="#1e40af", zorder=7
-    )
-    ax_rep_prop.annotate(
-        "Topology Scale (2 -> 3)\nt=450s -> gnb-3 edge",
-        xy=(450, 3), xytext=(480, 2.7),
-        arrowprops=dict(arrowstyle="->", color="#059669", lw=1.1),
-        bbox=dict(boxstyle="round,pad=0.20", facecolor="#ecfdf5", edgecolor="#10b981", lw=0.8),
-        fontsize=7.5, fontweight="bold", color="#065f46", zorder=7
-    )
+    # Dynamic Proposed scale callouts
+    for idx, ev in enumerate(prop.get("scale_events", [])[:3]):
+        t_ev = ev["time"]
+        t_rep = ev["target_replicas"]
+        y_text = 2.8 if idx % 2 == 0 else 1.8
+        color_theme = "#1d4ed8" if ev["direction"] == "UP" else "#d97706"
+        bg_theme = "#eff6ff" if ev["direction"] == "UP" else "#fffbeb"
+        edge_theme = "#3b82f6" if ev["direction"] == "UP" else "#f59e0b"
+        text_theme = "#1e40af" if ev["direction"] == "UP" else "#b45309"
+        ax_rep_prop.annotate(
+            f"SLO Scale-{ev['direction'].capitalize()} (-> {t_rep})\nt={t_ev:.0f}s",
+            xy=(t_ev, t_rep), xytext=(t_ev + 40, y_text),
+            arrowprops=dict(arrowstyle="->", color=color_theme, lw=1.1),
+            bbox=dict(boxstyle="round,pad=0.20", facecolor=bg_theme, edgecolor=edge_theme, lw=0.8),
+            fontsize=7.5, fontweight="bold", color=text_theme, zorder=7
+        )
 
     fig.suptitle(
         "Figure 10: Infrastructure Telemetry & Dynamic Resource Allocation Dashboard\n"

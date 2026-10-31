@@ -486,10 +486,14 @@ def plot_05_mobility_phases(base_json: Path, prop_json: Path, out_file: Path) ->
     ax1.plot(x, b_p90, marker="s", markersize=9.0, linewidth=2.5, color="#ea580c", label="K3s Default Baseline - P90", zorder=4)
 
     for i in range(4):
-        ax1.annotate(f"{b_p90[i]:.0f} ms", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 14),
+        if p_p90[i] > b_p90[i]:
+            y_b, y_p = -22, 14
+        else:
+            y_b, y_p = 14, -26
+        ax1.annotate(f"{b_p90[i]:.0f} ms", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, y_b),
                      ha="center", fontsize=8.0, fontweight="bold", color="#9a3412",
                      bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor="#ea580c", lw=0.9))
-        ax1.annotate(f"{p_p90[i]:.0f} ms\n★ [PASS]", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, -26),
+        ax1.annotate(f"{p_p90[i]:.0f} ms\n★ [PASS]", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_p),
                      ha="center", fontsize=8.0, fontweight="bold", color="#065f46",
                      bbox=dict(boxstyle="round,pad=0.20", facecolor="#ecfdf5", edgecolor="#10b981", lw=0.9))
 

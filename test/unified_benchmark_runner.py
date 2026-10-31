@@ -1176,7 +1176,7 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
 
         # 3. Model Inference Endpoint Check
         target_urls = []
-        if args.mode == "baseline":
+        if args.mode == "baseline" and not args.use_cell_endpoints:
             target_urls.append(("baseline", args.baseline_url))
         else:
             target_urls.append(("gnb-2", args.gnb2_url))
@@ -1346,7 +1346,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
     script_dir = Path(__file__).resolve().parent
 
-    if args.mode == "baseline":
+    if args.mode == "baseline" and not args.use_cell_endpoints:
         pre_targets = [("baseline", args.baseline_url)]
     else:
         pre_targets = [("gnb-2", args.gnb2_url), ("gnb-3", args.gnb3_url)]
@@ -1419,12 +1419,12 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                 gnb3_ues = 0
 
             # Determine Target URLs based on operational mode
-            if args.mode == "baseline":
+            if args.mode == "baseline" and not args.use_cell_endpoints:
                 # K3s HPA / Standard Round-Robin mode: all UEs hit the cluster-wide service
                 u2 = args.url or args.vllm_url or args.baseline_url
                 u3 = u2
             else:
-                # Proposed 5G Local Breakout mode: UEs hit node-local endpoints
+                # 5G Cell Breakout mode: UEs hit their respective cell Envoy endpoints
                 u2 = args.url or args.vllm_url or args.gnb2_url
                 u3 = args.url or args.vllm_url or args.gnb3_url
 
@@ -1776,6 +1776,13 @@ def parse_args() -> argparse.Namespace:
         "--gnb3-url",
         default=DEFAULT_GNB3_URL,
         help=f"gnb-3 local vLLM endpoint URL (default: {DEFAULT_GNB3_URL})",
+    )
+    parser.add_argument(
+        "--use-cell-endpoints",
+        "--use-envoy",
+        action="store_true",
+        default=False,
+        help="Route UEs to their respective cell Envoy endpoints (gnb2_url and gnb3_url) even in baseline mode (required when Envoy manages round-robin or spillover).",
     )
     parser.add_argument(
         "--gnb2-metrics-url",
