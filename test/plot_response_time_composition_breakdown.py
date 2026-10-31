@@ -93,6 +93,8 @@ def load_request_data(csv_path: Path) -> dict[tuple[int, str], dict[str, Any]]:
         # gnb-2 vs gnb-3
         g2_rtts = [float(r["rtt_ms"]) for r in rows if r.get("target_gnb") == "gnb-2"]
         g3_rtts = [float(r["rtt_ms"]) for r in rows if r.get("target_gnb") == "gnb-3"]
+        g2_ttfts = [float(r["ttft_ms"]) for r in rows if r.get("target_gnb") == "gnb-2"]
+        g3_ttfts = [float(r["ttft_ms"]) for r in rows if r.get("target_gnb") == "gnb-3"]
 
         out[(ue, phase)] = {
             "n_total": len(rows),
@@ -100,6 +102,8 @@ def load_request_data(csv_path: Path) -> dict[tuple[int, str], dict[str, Any]]:
             "rtt_p50": float(np.percentile(rtts, 50)),
             "rtt_p90": float(np.percentile(rtts, 90)),
             "ttft_mean": float(np.mean(ttfts)),
+            "ttft_p50": float(np.percentile(ttfts, 50)),
+            "ttft_p90": float(np.percentile(ttfts, 90)),
             "net_mean": net_est,
             "prefill_mean": prefill_est,
             "queue_mean": float(np.mean(queues)),
@@ -110,6 +114,10 @@ def load_request_data(csv_path: Path) -> dict[tuple[int, str], dict[str, Any]]:
             "g3_mean": float(np.mean(g3_rtts)) if g3_rtts else 0.0,
             "g2_p50": float(np.percentile(g2_rtts, 50)) if g2_rtts else 0.0,
             "g3_p50": float(np.percentile(g3_rtts, 50)) if g3_rtts else 0.0,
+            "g2_ttft_p50": float(np.percentile(g2_ttfts, 50)) if g2_ttfts else 0.0,
+            "g3_ttft_p50": float(np.percentile(g3_ttfts, 50)) if g3_ttfts else 0.0,
+            "g2_ttft_p90": float(np.percentile(g2_ttfts, 90)) if g2_ttfts else 0.0,
+            "g3_ttft_p90": float(np.percentile(g3_ttfts, 90)) if g3_ttfts else 0.0,
         }
 
     return out
@@ -120,8 +128,9 @@ def plot_12_composition_by_tier_and_phase(
     prop_data: dict[tuple[int, str], dict[str, Any]],
     out_file: Path,
 ) -> None:
-    """Figure 12: 3-row stacked bar chart decomposing response time for every phase & tier."""
-    tiers = [7, 14, 21]
+    """Figure 12: Stacked bar chart decomposing response time for every phase & tier."""
+    all_tiers = sorted(list({k[0] for k in base_data.keys() | prop_data.keys()}))
+    tiers = all_tiers if all_tiers else [7, 14, 21, 28]
     phases = ["t1", "t2", "t3", "t4"]
     phase_titles = [
         "Phase T1 (80:20 Split)\n[80% gNB-2 : 20% gNB-3]",
@@ -130,7 +139,9 @@ def plot_12_composition_by_tier_and_phase(
         "Phase T4 (10:90 Split)\n[90% gNB-3 Concentrated]",
     ]
 
-    fig, axes = plt.subplots(3, 1, figsize=(15.0, 14.5), dpi=300)
+    fig, axes = plt.subplots(len(tiers), 1, figsize=(15.0, 4.8 * len(tiers)), dpi=300)
+    if len(tiers) == 1:
+        axes = [axes]
     fig.patch.set_facecolor("#ffffff")
 
     # Colors
@@ -150,13 +161,14 @@ def plot_12_composition_by_tier_and_phase(
         7: "Tier 1: 7 Concurrent UEs (Light Edge Load — Single GPU Sufficient)",
         14: "Tier 2: 14 Concurrent UEs (Moderate Load — GPU-HPA Struggles with Queuing)",
         21: "Tier 3: 21 Concurrent UEs (Heavy Overload — Proposed Unlocks 3rd GPU Replica)",
+        28: "Tier 4: 28 Concurrent UEs (Extreme Stress-Test — Over-Saturation Analysis)",
     }
 
-    y_max_by_tier = {7: 3500, 14: 3500, 21: 4000}
+    y_max_by_tier = {7: 4000, 14: 5000, 21: 7500, 28: 9500}
 
     for t_idx, ue in enumerate(tiers):
         ax = axes[t_idx]
-        y_max = y_max_by_tier[ue]
+        y_max = y_max_by_tier.get(ue, 8000)
         ax.set_ylim(0, y_max)
 
         # SLO reference line & regions
@@ -333,15 +345,16 @@ def plot_13_network_delta_and_budget_analysis(
     ax1.legend(loc="upper right", fontsize=8.0)
 
     # ================= PANEL B: Percentage Budget Decomposition =================
-    labels = [
-        "Base 7UE", "Prop 7UE",
-        "Base 14UE", "Prop 14UE",
-        "Base 21UE", "Prop 21UE",
-    ]
-    y_pos = np.arange(len(labels))
+    all_tiers = sorted(list({k[0] for k in base_data.keys() | prop_data.keys()}))
+    tiers = all_tiers if all_tiers else [7, 14, 21, 28]
 
-    # Calculate overall tier-level averages
-    tier_configs = [(7, base_data), (7, prop_data), (14, base_data), (14, prop_data), (21, base_data), (21, prop_data)]
+    labels = []
+    tier_configs = []
+    for ue in tiers:
+        labels.extend([f"Base {ue}UE", f"Prop {ue}UE"])
+        tier_configs.extend([(ue, base_data), (ue, prop_data)])
+
+    y_pos = np.arange(len(labels))
 
     pct_net = []
     pct_pref = []
@@ -416,7 +429,7 @@ def plot_13_network_delta_and_budget_analysis(
         logger.info("[✓] Figure 13: Zero text overlaps verified across both panels!")
 
     plt.suptitle("5G Network Latency Delta & Latency Budget Decomposition Analysis\n"
-                 "[Round-Robin Load Invariance and vLLM Batch Queuing Dynamics]",
+                 "[Mobility Handover Dynamic Network Budget Decomposition]",
                  fontsize=13.0, fontweight="bold", y=0.98)
 
     plt.tight_layout(rect=[0, 0.03, 1, 0.96])
@@ -424,6 +437,84 @@ def plot_13_network_delta_and_budget_analysis(
     plt.savefig(out_file, dpi=300)
     plt.close(fig)
     logger.info("[✓] Generated Figure 13: %s", out_file)
+
+
+def plot_14_interactive_responsiveness_ttft(
+    base_data: dict[tuple[int, str], dict[str, Any]],
+    prop_data: dict[tuple[int, str], dict[str, Any]],
+    out_file: Path,
+) -> None:
+    """Figure 14: Interactive Responsiveness (TTFT) Scalability & Autoregressive Masking Analysis."""
+    all_tiers = sorted(list({k[0] for k in base_data.keys() | prop_data.keys()}))
+    tiers = all_tiers if all_tiers else [7, 14, 21, 28]
+    phases = ["t1", "t2", "t3", "t4"]
+    phase_labels = ["T1 (80:20)", "T2 (50:50)", "T3 (20:80)", "T4 (10:90)"]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.0, 7.5), dpi=300)
+    fig.patch.set_facecolor("#ffffff")
+
+    # Panel A: TTFT P50 Comparison across Tiers & Mobility Phases
+    x = np.arange(len(phases))
+    colors_base = ["#fed7aa", "#fdba74", "#fb923c", "#ea580c"]
+    colors_prop = ["#bae6fd", "#7dd3fc", "#38bdf8", "#0284c7"]
+
+    for idx, ue in enumerate(tiers):
+        b_ttfts = [base_data.get((ue, p), {}).get("ttft_p50", 0.0) for p in phases]
+        p_ttfts = [prop_data.get((ue, p), {}).get("ttft_p50", 0.0) for p in phases]
+
+        ax1.plot(x, b_ttfts, marker="x", linestyle="--", linewidth=1.8,
+                 color=colors_base[idx % len(colors_base)], label=f"Baseline {ue}UE (TTFT P50)")
+        ax1.plot(x, p_ttfts, marker="o", linestyle="-", linewidth=2.2,
+                 color=colors_prop[idx % len(colors_prop)], label=f"Proposed {ue}UE (TTFT P50)")
+
+    ax1.set_title("[Panel A: Interactive Responsiveness (Time-to-First-Token TTFT P50)]\n(Unmasking 5G Edge Placement & Queuing from 128-Token Decode Fog)",
+                  fontweight="bold", color="#0f172a")
+    ax1.set_ylabel("TTFT Latency (ms) [5G Network + Queue + Prefill]", fontweight="bold")
+    ax1.set_xlabel("Mobility Handover Phase", fontweight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(phase_labels, fontweight="bold")
+    ax1.grid(True, linestyle="--", alpha=0.45)
+    ax1.legend(loc="upper left", fontsize=8.0, ncol=2)
+
+    # Panel B: Autoregressive Decode Masking: TTFT vs Decode Time Breakdown
+    labels = []
+    ttft_vals = []
+    decode_vals = []
+    for ue in tiers:
+        for mode_name, data in [("Base", base_data), ("Prop", prop_data)]:
+            labels.append(f"{mode_name} {ue}UE")
+            avg_ttft = sum(data.get((ue, p), {}).get("ttft_p50", 0.0) for p in phases) / len(phases)
+            avg_dec = sum(data.get((ue, p), {}).get("decode_mean", 0.0) for p in phases) / len(phases)
+            ttft_vals.append(avg_ttft)
+            decode_vals.append(avg_dec)
+
+    y_pos = np.arange(len(labels))
+    ax2.barh(y_pos, ttft_vals, color="#2563eb", edgecolor="#1e40af", height=0.6,
+             label="Interactive TTFT (5G Transport + Queue + Prefill)", zorder=3)
+    ax2.barh(y_pos, decode_vals, left=ttft_vals, color="#cbd5e1", edgecolor="#94a3b8", height=0.6,
+             label="Autoregressive Decode (~1350 ms Constant GPU Mask)", zorder=3)
+
+    for i in range(len(labels)):
+        tot = ttft_vals[i] + decode_vals[i]
+        pct_t = (ttft_vals[i] / tot * 100) if tot > 0 else 0
+        ax2.text(tot + 50, y_pos[i], f"{tot:.0f} ms (TTFT: {ttft_vals[i]:.0f}ms / {pct_t:.1f}%)",
+                 va="center", ha="left", fontsize=8.0, fontweight="bold", color="#0f172a")
+
+    ax2.set_title("[Panel B: The Autoregressive Masking Effect]\n(Why Total RTT Dilutes the 5G Edge Network & Queuing Impact)",
+                  fontweight="bold", color="#0f172a")
+    ax2.set_xlabel("Response Time Composition (ms)", fontweight="bold")
+    ax2.set_yticks(y_pos)
+    ax2.set_yticklabels(labels, fontweight="bold")
+    ax2.grid(True, linestyle="--", alpha=0.45)
+    ax2.legend(loc="lower right", fontsize=8.0)
+
+    plt.suptitle("Interactive Responsiveness (TTFT) & Autoregressive Decode Decomposition Analysis",
+                 fontsize=13.0, fontweight="bold", y=0.98)
+    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out_file, dpi=300)
+    plt.close(fig)
+    logger.info("[✓] Generated Figure 14: %s", out_file)
 
 
 def main():
@@ -437,10 +528,12 @@ def main():
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/home/member/5g-placement-controller/test/results/unified_benchmark/proposed_v_hpa_rr_max3"),
-        help="Output directory for generated plots",
+        default=None,
+        help="Output directory for generated plots (defaults to --results-dir)",
     )
     args = parser.parse_args()
+
+    out_dir = args.out_dir or args.results_dir
 
     # Find CSV files
     base_csvs = list((args.results_dir / "run_baseline").glob("requests_baseline_*.csv"))
@@ -455,11 +548,13 @@ def main():
     logger.info("Loading Proposed CSV: %s", prop_csvs[0])
     prop_data = load_request_data(prop_csvs[0])
 
-    f12 = args.out_dir / "12_response_time_composition_by_tier_and_phase.png"
-    f13 = args.out_dir / "13_network_latency_delta_and_budget_analysis.png"
+    f12 = out_dir / "12_response_time_composition_by_tier_and_phase.png"
+    f13 = out_dir / "13_network_latency_delta_and_budget_analysis.png"
+    f14 = out_dir / "14_interactive_responsiveness_ttft_scalability.png"
 
     plot_12_composition_by_tier_and_phase(base_data, prop_data, f12)
     plot_13_network_delta_and_budget_analysis(base_data, prop_data, f13)
+    plot_14_interactive_responsiveness_ttft(base_data, prop_data, f14)
 
     logger.info("[✓] All response time composition plots generated successfully.")
 
