@@ -209,14 +209,23 @@ def parse_telemetry_file(jsonl_path: Path) -> dict[str, Any]:
 
 
 def add_workload_tier_bands(ax: plt.Axes, duration_s: float, show_labels: bool = True) -> None:
-    """Add subtle shaded vertical bands marking the three UE workload tiers."""
-    # Approximate benchmark phase boundaries from telemetry alignment (~1225s total)
-    # Tier 7: 0 - 335s | Tier 14: 335 - 750s | Tier 21: 750 - 1225s
-    tier_boundaries = [
-        (0.0, 335.0, "Tier 7 UEs", "#f8fafc", "#e2e8f0"),
-        (335.0, 750.0, "Tier 14 UEs", "#eff6ff", "#bfdbfe"),
-        (750.0, duration_s, "Tier 21 UEs", "#fef2f2", "#fecaca"),
-    ]
+    """Add subtle shaded vertical bands marking the UE workload tiers."""
+    if duration_s > 1350.0:
+        # Dynamic 4 tiers: 7, 14, 21, 28 UEs
+        t_step = duration_s / 4.0
+        tier_boundaries = [
+            (0.0, t_step, "Tier 7 UEs", "#f8fafc", "#e2e8f0"),
+            (t_step, t_step * 2, "Tier 14 UEs", "#eff6ff", "#bfdbfe"),
+            (t_step * 2, t_step * 3, "Tier 21 UEs", "#fef3c7", "#fde68a"),
+            (t_step * 3, duration_s, "Tier 28 UEs", "#fef2f2", "#fecaca"),
+        ]
+    else:
+        # Standard 3 tiers: 7, 14, 21 UEs (~1225s total)
+        tier_boundaries = [
+            (0.0, 335.0, "Tier 7 UEs", "#f8fafc", "#e2e8f0"),
+            (335.0, 750.0, "Tier 14 UEs", "#eff6ff", "#bfdbfe"),
+            (750.0, duration_s, "Tier 21 UEs", "#fef2f2", "#fecaca"),
+        ]
     for st, et, label, bg_color, line_color in tier_boundaries:
         if st < duration_s:
             ax.axvspan(st, min(et, duration_s), color=bg_color, alpha=0.65, zorder=0)

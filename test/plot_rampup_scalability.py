@@ -196,7 +196,7 @@ def plot_01_p90_scissor(base: dict[int, dict], prop: dict[int, dict], out_file: 
             bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor="#3b82f6", lw=0.9),
         )
 
-    # Scissor Callout at 21 UE placed safely at x=17.2, y=5400 to prevent label collisions
+    # Scissor Callout at highest UE placed dynamically
     if len(ues) >= 2:
         high_ue = ues[-1]
         delta_p90 = base_p90[-1] - prop_p90[-1]
@@ -210,7 +210,7 @@ def plot_01_p90_scissor(base: dict[int, dict], prop: dict[int, dict], out_file: 
             f"• Proposed tail latency: {prop_p90[-1]:.0f} ms\n"
             f"{diff_str}",
             xy=(high_ue, prop_p90[-1]),
-            xytext=(17.2, 5400),
+            xytext=(high_ue * 0.78, max(5400.0, max(base_p90) * 0.85)),
             arrowprops=dict(arrowstyle="->", color="#059669", lw=1.2),
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor="#10b981", lw=1.1),
             fontsize=8.0, fontweight="bold", color="#065f46", ha="center", zorder=7,
@@ -285,13 +285,14 @@ def plot_02_p50_median(base: dict[int, dict], prop: dict[int, dict], out_file: P
             bbox=dict(boxstyle="round,pad=0.20", facecolor="#ecfdf5", edgecolor="#10b981", lw=0.9),
         )
 
-    # Highlight 14 UE & 21 UE victory
+    # Highlight median compliance
+    mid_idx = min(1, len(ues) - 1)
     ax.annotate(
         "Strict Median SLO Compliance:\n"
         "Proposed P50 stays strictly under 3,000 ms\n"
-        "across ALL tested workloads (7, 14, & 21 UEs)!",
-        xy=(14, prop_p50[1]),
-        xytext=(14.0, 4200),
+        f"across tested workloads ({', '.join(f'{u}' for u in ues)} UEs)!",
+        xy=(ues[mid_idx], prop_p50[mid_idx]),
+        xytext=(ues[mid_idx], max(4200.0, max(base_p50) * 0.85)),
         arrowprops=dict(arrowstyle="->", color="#059669", lw=1.2),
         bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor="#10b981", lw=1.1),
         fontsize=8.0, fontweight="bold", color="#065f46", ha="center", zorder=7,
@@ -543,10 +544,15 @@ def plot_05_mobility_phases(base_json: Path, prop_json: Path, out_file: Path) ->
 
 def _plot_per_phase_metric_standalone(b_data: list[dict], p_data: list[dict], metric: str, title_metric: str,
                                       fig_num: str, ymax: float, cap: float | None, out_file: Path) -> None:
-    """Helper to plot a 3-panel figure showing per-phase metrics across 7, 14, and 21 UE workloads."""
-    fig, axes = plt.subplots(1, 3, figsize=(18.0, 6.8), sharey=True, dpi=300)
+    """Helper to plot a multi-panel figure showing per-phase metrics across UE workloads."""
+    tiers = sorted(list(set(int(p["workload_ue"]) for p in (b_data + p_data) if p.get("workload_ue"))))
+    if not tiers:
+        tiers = [7, 14, 21]
+    n_tiers = len(tiers)
+    fig, axes = plt.subplots(1, n_tiers, figsize=(5.8 * n_tiers, 6.8), sharey=True, dpi=300)
     fig.patch.set_facecolor("#ffffff")
-    tiers = [7, 14, 21]
+    if n_tiers == 1:
+        axes = [axes]
     phase_names = [
         "Phase T1\n(80:20 Split)",
         "Phase T2\n(50:50 Split)",
@@ -642,9 +648,12 @@ def plot_08_full_phases_latency_dashboard(base_json: Path, prop_json: Path, out_
     if not b_data or not p_data:
         return
 
-    fig, axes = plt.subplots(2, 3, figsize=(18.0, 11.5), dpi=300)
+    tiers = sorted(list(set(int(p["workload_ue"]) for p in (b_data + p_data) if p.get("workload_ue"))))
+    if not tiers:
+        tiers = [7, 14, 21]
+    n_tiers = len(tiers)
+    fig, axes = plt.subplots(2, n_tiers, figsize=(5.8 * n_tiers, 11.5), dpi=300)
     fig.patch.set_facecolor("#ffffff")
-    tiers = [7, 14, 21]
     phase_names = ["T1 (80:20)", "T2 (50:50)", "T3 (20:80)", "T4 (10:90)"]
 
     metrics = [
@@ -654,7 +663,7 @@ def plot_08_full_phases_latency_dashboard(base_json: Path, prop_json: Path, out_
 
     for row_idx, (metric, title_m, ymax, cap) in enumerate(metrics):
         for col_idx, tier in enumerate(tiers):
-            ax = axes[row_idx, col_idx]
+            ax = axes[row_idx, col_idx] if n_tiers > 1 else axes[row_idx]
             b_tier = [p for p in b_data if p.get("workload_ue") == tier]
             p_tier = [p for p in p_data if p.get("workload_ue") == tier]
             x = np.arange(4)
@@ -720,22 +729,31 @@ def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file
     if not b_data or not p_data:
         return
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(17.0, 10.5), sharex=True, dpi=300)
+    n_phases = len(b_data)
+    if n_phases == 0:
+        return
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(max(17.0, 1.2 * n_phases), 10.5), sharex=True, dpi=300)
     fig.patch.set_facecolor("#ffffff")
 
-    x = np.arange(12)
-    phase_labels = [
-        "T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)",
-        "T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)",
-        "T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)"
-    ]
+    x = np.arange(n_phases)
+    base_split_labels = ["T1\n(80:20)", "T2\n(50:50)", "T3\n(20:80)", "T4\n(10:90)"]
+    phase_labels = [base_split_labels[i % 4] for i in range(n_phases)]
+
+    tiers = sorted(list(set(int(p["workload_ue"]) for p in (b_data + p_data) if p.get("workload_ue"))))
+    if not tiers:
+        tiers = [7, 14, 21]
+
+    bg_tier_colors = ["#f8fafc", "#eff6ff", "#fef2f2", "#fff7ed", "#faf5ff"]
+    tier_colors = ["#475569", "#1e40af", "#991b1b", "#c2410c", "#6b21a8"]
+    tier_borders = ["#94a3b8", "#3b82f6", "#ef4444", "#f97316", "#a855f7"]
 
     for ax in (ax1, ax2):
-        ax.axvspan(-0.5, 3.5, color="#f8fafc", alpha=0.9, zorder=0)
-        ax.axvspan(3.5, 7.5, color="#eff6ff", alpha=0.6, zorder=0)
-        ax.axvspan(7.5, 11.5, color="#fef2f2", alpha=0.5, zorder=0)
-        ax.axvline(3.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
-        ax.axvline(7.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
+        for k in range(len(tiers)):
+            bg = bg_tier_colors[k % len(bg_tier_colors)]
+            ax.axvspan(k * 4 - 0.5, (k + 1) * 4 - 0.5, color=bg, alpha=0.6, zorder=0)
+            if k > 0:
+                ax.axvline(k * 4 - 0.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
         ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)", zorder=4)
 
     # Panel 1: P90
@@ -745,16 +763,17 @@ def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file
     ax1.plot(x, b_p90, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4, label="K3s Default Baseline - P90", zorder=5)
     ax1.plot(x, p_p90, marker="o", markersize=8.0, color="#1d4ed8", linewidth=2.4, label="Proposed Controller - P90", zorder=5)
 
-    for i in range(12):
+    max_p90 = max(b_p90 + p_p90) if (b_p90 + p_p90) else 5000.0
+    for i in range(n_phases):
         ax1.annotate(f"{b_p90[i]:.0f}", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
                      ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        y_off = -17 if p_p90[i] < 12000 else 10
+        y_off = -17 if p_p90[i] < (max_p90 * 0.85) else 10
         ax1.annotate(f"{p_p90[i]:.0f}", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_off),
                      ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
 
     ax1.set_ylabel("P90 Tail Latency (ms)", fontweight="bold")
-    ax1.set_title("[Panel A: P90 Tail Latency Progression Across All 12 Mobility Phases]", fontweight="bold", fontsize=11)
-    ax1.set_ylim(1000, 13500)
+    ax1.set_title(f"[Panel A: P90 Tail Latency Progression Across All {n_phases} Mobility Phases]", fontweight="bold", fontsize=11)
+    ax1.set_ylim(800, max(13500.0, max_p90 * 1.15))
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left")
 
@@ -765,28 +784,29 @@ def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file
     ax2.plot(x, b_p50, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4, label="K3s Default Baseline - P50", zorder=5)
     ax2.plot(x, p_p50, marker="o", markersize=8.0, color="#1d4ed8", linewidth=2.4, label="Proposed Controller - P50", zorder=5)
 
-    for i in range(12):
+    max_p50 = max(b_p50 + p_p50) if (b_p50 + p_p50) else 3500.0
+    for i in range(n_phases):
         ax2.annotate(f"{b_p50[i]:.0f}", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
                      ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
         ax2.annotate(f"{p_p50[i]:.0f}", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
                      ha="center", fontsize=7.5, fontweight="bold", color="#065f46")
 
     ax2.set_ylabel("P50 Median Latency (ms)", fontweight="bold")
-    ax2.set_title("[Panel B: P50 Median Latency Progression Across All 12 Mobility Phases]", fontweight="bold", fontsize=11)
+    ax2.set_title(f"[Panel B: P50 Median Latency Progression Across All {n_phases} Mobility Phases]", fontweight="bold", fontsize=11)
     ax2.set_xticks(x)
     ax2.set_xticklabels(phase_labels, fontweight="bold")
-    ax2.set_ylim(800, 5200)
+    ax2.set_ylim(800, max(5200.0, max_p50 * 1.15))
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend(loc="upper left")
 
     # Tier banners
-    for ax, y_pos in [(ax1, 12600), (ax2, 4800)]:
-        ax.text(1.5, y_pos, "Tier 1: 7 UEs", ha="center", va="center", fontsize=9.5, fontweight="bold", color="#475569",
-                bbox=dict(facecolor="#ffffff", edgecolor="#94a3b8", boxstyle="round,pad=0.25", alpha=0.9))
-        ax.text(5.5, y_pos, "Tier 2: 14 UEs (Handover Target)", ha="center", va="center", fontsize=9.5, fontweight="bold", color="#1e40af",
-                bbox=dict(facecolor="#eff6ff", edgecolor="#3b82f6", boxstyle="round,pad=0.25", alpha=0.9))
-        ax.text(9.5, y_pos, "Tier 3: 21 UEs (Overload)", ha="center", va="center", fontsize=9.5, fontweight="bold", color="#991b1b",
-                bbox=dict(facecolor="#fef2f2", edgecolor="#ef4444", boxstyle="round,pad=0.25", alpha=0.9))
+    y1_banner = max(12600.0, max_p90 * 1.08)
+    y2_banner = max(4800.0, max_p50 * 1.08)
+    for ax, y_pos in [(ax1, y1_banner), (ax2, y2_banner)]:
+        for k, tier in enumerate(tiers):
+            c_idx = k % len(tier_colors)
+            ax.text(k * 4 + 1.5, y_pos, f"Tier {k+1}: {tier} UEs", ha="center", va="center", fontsize=9.0, fontweight="bold", color=tier_colors[c_idx],
+                    bbox=dict(facecolor=bg_tier_colors[c_idx], edgecolor=tier_borders[c_idx], boxstyle="round,pad=0.25", alpha=0.9))
 
     fig.suptitle("Figure 9: Continuous Timeline Progression (P90 Tail & P50 Median Latency Across Full Phases)",
                  fontsize=13.0, fontweight="bold", y=0.98, color="#0f172a")
@@ -831,7 +851,7 @@ def plot_00_comprehensive_dashboard(base: dict[int, dict], prop: dict[int, dict]
     ax1.set_ylabel("P90 Latency (ms)", fontweight="bold")
     ax1.set_xticks(x)
     ax1.set_xticklabels([f"{u} UEs" for u in x], fontweight="bold")
-    ax1.set_ylim(0, 6800)
+    ax1.set_ylim(0, max(6800.0, max(base_p90 + prop_p90) * 1.15))
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left")
 
