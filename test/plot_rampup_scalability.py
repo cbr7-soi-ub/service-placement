@@ -196,17 +196,21 @@ def plot_01_p90_scissor(base: dict[int, dict], prop: dict[int, dict], out_file: 
             bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor="#3b82f6", lw=0.9),
         )
 
-    # Scissor Callout at 21 UE placed safely at x=18.5, y=4700 to prevent label collisions
+    # Scissor Callout at 21 UE placed safely at x=17.2, y=5400 to prevent label collisions
     if len(ues) >= 2:
         high_ue = ues[-1]
         delta_p90 = base_p90[-1] - prop_p90[-1]
+        if delta_p90 >= 0:
+            diff_str = f"★ Δ = -{delta_p90:.0f} ms Lower Tail Latency (-{delta_p90/base_p90[-1]*100:.1f}%)!"
+        else:
+            diff_str = f"★ Δ = +{abs(delta_p90):.0f} ms Tail Latency (+{abs(delta_p90)/base_p90[-1]*100:.1f}%)"
         ax.annotate(
-            f"Scalability Scissor Divergence @ {high_ue} UEs:\n"
-            f"• Baseline queue explosion: {base_p90[-1]:.0f} ms\n"
-            f"• Proposed dual-edge scale-out: {prop_p90[-1]:.0f} ms\n"
-            f"★ Δ = -{delta_p90:.0f} ms Lower Tail Latency (-{delta_p90/base_p90[-1]*100:.1f}%)!",
+            f"Scalability Divergence @ {high_ue} UEs:\n"
+            f"• Baseline tail latency: {base_p90[-1]:.0f} ms\n"
+            f"• Proposed tail latency: {prop_p90[-1]:.0f} ms\n"
+            f"{diff_str}",
             xy=(high_ue, prop_p90[-1]),
-            xytext=(18.4, 4600),
+            xytext=(17.2, 5400),
             arrowprops=dict(arrowstyle="->", color="#059669", lw=1.2),
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor="#10b981", lw=1.1),
             fontsize=8.0, fontweight="bold", color="#065f46", ha="center", zorder=7,
@@ -579,8 +583,10 @@ def _plot_per_phase_metric_standalone(b_data: list[dict], p_data: list[dict], me
                         bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6))
             else:
                 pass_str = "✓ PASS\n" if p_vals[i] <= 3000 else ""
+                # Avoid collision with neighboring baseline label above bar when heights are close
+                y_offset = 380 if (abs(p_vals[i] - b_vals[i]) < 600 and display_p_vals[i] > 1000) else 190
                 # Inside proposed bar near top
-                ax.text(x[i] + width/2, display_p_vals[i] - 190, f"{pass_str}{p_vals[i]:.0f} ms",
+                ax.text(x[i] + width/2, display_p_vals[i] - y_offset, f"{pass_str}{p_vals[i]:.0f} ms",
                         ha="center", va="top", fontsize=7.8, fontweight="bold", color="#ffffff")
 
         status = "(Light Load - Empirical Control)" if tier == 7 else ("(Moderate Load - Handover Target)" if tier == 14 else "(Heavy Overload Tier)")
@@ -678,7 +684,8 @@ def plot_08_full_phases_latency_dashboard(base_json: Path, prop_json: Path, out_
                             bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6))
                 else:
                     pass_str = "✓ PASS\n" if p_vals[i] <= 3000 else ""
-                    ax.text(x[i] + width/2, display_p_vals[i] - 190, f"{pass_str}{p_vals[i]:.0f} ms",
+                    y_offset = 380 if (abs(p_vals[i] - b_vals[i]) < 600 and display_p_vals[i] > 1000) else 190
+                    ax.text(x[i] + width/2, display_p_vals[i] - y_offset, f"{pass_str}{p_vals[i]:.0f} ms",
                             ha="center", va="top", fontsize=7.6, fontweight="bold", color="#ffffff")
 
             status = "(Light Load)" if tier == 7 else ("(Handover Target)" if tier == 14 else "(Overload Tier)")

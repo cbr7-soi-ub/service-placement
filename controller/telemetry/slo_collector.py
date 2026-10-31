@@ -10,6 +10,12 @@ import urllib.request
 import json
 import re
 
+try:
+    from kubernetes import client as k8s_client, config as k8s_config
+except ImportError:
+    k8s_client = None
+    k8s_config = None
+
 from config.settings import PrometheusSettings
 from telemetry.base import MetricCollector
 
@@ -60,13 +66,53 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             logger.debug("Prometheus query failed for '%s': %s", query, exc)
         return []
 
+    def _discover_ready_vllm_pod_endpoints(self) -> list[tuple[str, str]]:
+        """Discover ready vLLM pod endpoints via Kubernetes API with fallback."""
+        default_fallback = [("cluster", "http://10.34.211.140:30088/metrics")]
+        if k8s_client is None or k8s_config is None:
+            return default_fallback
+
+        try:
+            try:
+                k8s_config.load_incluster_config()
+            except Exception:
+                try:
+                    k8s_config.load_kube_config()
+                except Exception:
+                    return default_fallback
+
+            v1 = k8s_client.CoreV1Api()
+            ret = v1.list_namespaced_pod(
+                namespace="services",
+                label_selector="app=vllm-edge-inference",
+                _request_timeout=1.5,
+            )
+
+            endpoints = []
+            for pod in ret.items:
+                if not pod.status or pod.status.phase != "Running":
+                    continue
+                if pod.metadata and pod.metadata.deletion_timestamp is not None:
+                    continue
+                if not pod.status.pod_ip:
+                    continue
+                if not pod.status.container_statuses or not all(cs.ready for cs in pod.status.container_statuses):
+                    continue
+
+                node_name = (pod.spec.node_name if pod.spec else None) or (pod.metadata.name if pod.metadata else None) or "vllm-pod"
+                ip = pod.status.pod_ip
+                endpoints.append((node_name, f"http://{ip}:8000/metrics"))
+
+            if endpoints:
+                return endpoints
+        except Exception:
+            pass
+
+        return default_fallback
+
     def _scrape_vllm_direct_telemetry(self) -> dict[str, Any]:
         """Directly query vLLM Prometheus metrics endpoints when Envoy recording rules are idle."""
-        endpoints = [
-            ("gnb-2", "http://10.34.211.196:30090/metrics"),
-            ("gnb-3", "http://10.34.210.3:30090/metrics"),
-            ("core-5g", "http://10.34.211.140:30088/metrics"),
-        ]
+        endpoints = self._discover_ready_vllm_pod_endpoints()
         total_running = 0.0
         total_waiting = 0.0
         node_active: dict[str, int] = {}
