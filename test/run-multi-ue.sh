@@ -426,9 +426,10 @@ start_multi_ue() {
 
   echo ""
   local expected_total=$(( count_gnb2 + count_gnb3 + count_core ))
-  echo "[*] Waiting for 5G NAS registration & PDU session establishment (expecting ${expected_total} UEs)..."
+  local max_wait=$(( 20 + expected_total * 2 ))
+  echo "[*] Waiting for 5G NAS registration & PDU session establishment (expecting ${expected_total} UEs, timeout ${max_wait}s)..."
   local ready_tuns=0
-  for attempt in $(seq 1 15); do
+  for attempt in $(seq 1 "${max_wait}"); do
     ready_tuns=$(ip -o -4 addr show 2>/dev/null | grep -E "uesimtun.*(10\.63\.1\.|10\.64\.1\.|172\.16\.45\.)" | wc -l || true)
     if [[ "${ready_tuns}" -ge "${expected_total}" && "${expected_total}" -gt 0 ]]; then
       echo "    [✓] All ${ready_tuns}/${expected_total} uesimtun interface(s) established in ${attempt}s!"
@@ -438,7 +439,7 @@ start_multi_ue() {
   done
 
   if [[ "${ready_tuns}" -lt "${expected_total}" ]]; then
-    echo "    [!] Warning: ${ready_tuns}/${expected_total} uesimtun interfaces established after 15s."
+    echo "    [!] Warning: Only ${ready_tuns}/${expected_total} uesimtun interfaces established after ${max_wait}s."
     echo "        Checking for failed UE processes..."
     while IFS=":" read -r pid imsi site apn cfg log; do
       if [[ -n "${pid}" ]] && ! kill -0 "${pid}" 2>/dev/null; then

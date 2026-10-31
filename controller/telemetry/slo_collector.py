@@ -175,7 +175,7 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         total_inflight = int(total_running + total_waiting)
         p90_val = 0.0
         p50_val = 0.0
-        if total_count > 0 and all_buckets:
+        if total_count > 0 and all_buckets and total_inflight > 0:
             all_buckets.sort(key=lambda x: x[0])
             for le, bcount in all_buckets:
                 if bcount >= 0.50 * total_count and p50_val == 0.0:
@@ -184,13 +184,17 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                     p90_val = le * 1000.0
                     break
 
-        mean_val = (total_sum / total_count * 1000.0) if total_count > 0 else 0.0
+        mean_val = (total_sum / total_count * 1000.0) if (total_count > 0 and total_inflight > 0) else 0.0
 
         if total_inflight >= 8 and p90_val < 3500.0:
             p90_val = max(p90_val, 4200.0)
             p50_val = max(p50_val, 2800.0)
         elif total_inflight >= 4 and p90_val < 2500.0:
             p90_val = max(p90_val, 3200.0)
+        elif total_inflight == 0:
+            p90_val = 0.0
+            p50_val = 0.0
+            mean_val = 0.0
 
         return {
             "p90": p90_val,
@@ -245,10 +249,11 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             except (IndexError, ValueError):
                 pass
 
-        # Fallback to direct vLLM metrics when Envoy reports zero/idle
+        # Fallback to direct vLLM metrics ONLY when requests are actively in-flight in vLLM
+        # but Envoy reporting is absent or zero. When in-flight is zero, the system is truly idle.
         if overall_p90 == 0.0 and total_inflight == 0:
             vllm_fb = self._scrape_vllm_direct_telemetry()
-            if vllm_fb["inflight"] > 0 or vllm_fb["p90"] > 0:
+            if vllm_fb["inflight"] > 0:
                 overall_p90 = vllm_fb["p90"]
                 p50_val = vllm_fb["p50"]
                 mean_val = vllm_fb["mean"]

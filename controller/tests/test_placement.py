@@ -657,6 +657,49 @@ class TestResourceAwarePlacement(unittest.TestCase):
         self.assertEqual(result.selected_node.name, "gnb-3")
 
 
+class TestSLOCollectorIdleSuppression(unittest.TestCase):
+    """Verify SLOCollector correctly reports 0 latency when system is idle and ignores stale lifetime buckets."""
+
+    def test_slo_collector_reports_zero_when_envoy_and_vllm_idle(self) -> None:
+        from telemetry.slo_collector import SLOCollector
+        from unittest.mock import patch
+
+        collector = SLOCollector()
+        with patch.object(collector, "_query_prometheus", return_value=[]), \
+             patch.object(collector, "_scrape_vllm_direct_telemetry", return_value={
+                 "p90": 4200.0,  # Stale cumulative lifetime histogram
+                 "p50": 2800.0,
+                 "mean": 2500.0,
+                 "inflight": 0,   # Truly idle
+                 "node_active": {},
+                 "node_p90": {},
+             }):
+            snap = collector.collect()
+            self.assertEqual(snap.p90_latency_ms, 0.0)
+            self.assertEqual(snap.p50_latency_ms, 0.0)
+            self.assertEqual(snap.mean_latency_ms, 0.0)
+            self.assertEqual(snap.active_inflight_requests, 0)
+
+    def test_slo_collector_accepts_fallback_when_vllm_has_active_inflight(self) -> None:
+        from telemetry.slo_collector import SLOCollector
+        from unittest.mock import patch
+
+        collector = SLOCollector()
+        with patch.object(collector, "_query_prometheus", return_value=[]), \
+             patch.object(collector, "_scrape_vllm_direct_telemetry", return_value={
+                 "p90": 3200.0,
+                 "p50": 2100.0,
+                 "mean": 2000.0,
+                 "inflight": 6,   # Active requests in-flight!
+                 "node_active": {"gnb-2": 6},
+                 "node_p90": {"gnb-2": 3200.0},
+             }):
+            snap = collector.collect()
+            self.assertEqual(snap.p90_latency_ms, 3200.0)
+            self.assertEqual(snap.active_inflight_requests, 6)
+            self.assertEqual(snap.node_active_inflight, {"gnb-2": 6})
+
+
 if __name__ == "__main__":
     unittest.main()
 

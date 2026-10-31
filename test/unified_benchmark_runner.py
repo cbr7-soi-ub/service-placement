@@ -1418,6 +1418,27 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
             if gnb3_ues < 0:
                 gnb3_ues = 0
 
+            # Verify and settle TUN interfaces if auto-detection is enabled
+            if args.auto_detect_tuns:
+                for _ in range(8):
+                    if len(gnb2_tuns) >= gnb2_ues and len(gnb3_tuns) >= gnb3_ues:
+                        break
+                    await asyncio.sleep(1.0)
+                    gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
+
+                if len(gnb2_tuns) < gnb2_ues or len(gnb3_tuns) < gnb3_ues:
+                    logger.warning(
+                        "⚠️ TUN MISMATCH: Target workload requires %d gnb-2 and %d gnb-3 UEs, "
+                        "but only detected %d gnb-2 and %d gnb-3 active uesimtun interfaces! "
+                        "Traffic from multiple workers will round-robin over available TUN devices.",
+                        gnb2_ues, gnb3_ues, len(gnb2_tuns), len(gnb3_tuns)
+                    )
+                else:
+                    logger.info(
+                        "✓ Verified 1:1 interface mapping: %d gnb-2 TUNs, %d gnb-3 TUNs active for %d total UEs",
+                        len(gnb2_tuns), len(gnb3_tuns), wl
+                    )
+
             # Determine Target URLs based on operational mode
             if args.mode == "baseline" and not args.use_cell_endpoints:
                 # K3s HPA / Standard Round-Robin mode: all UEs hit the cluster-wide service
