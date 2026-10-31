@@ -124,80 +124,65 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
             if k > 0:
                 ax.axvline(k * 4 - 0.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
 
-    # Panel 1: TTFT Comparison by Cell Site
-    # Proposed gNB-2 UEs (Local gNB-2) vs Proposed gNB-3 UEs (Local gNB-3) vs Baseline Core Backhaul
+    # Panel 1: gNB-2 Cell Site UEs (TTFT P50: Baseline vs Proposed)
+    b_g2_ttft = [p.get("gnb2_ttft_p50_ms", 0) for p in b_data[:n_phases]]
     p_g2_ttft = [p.get("gnb2_ttft_p50_ms", 0) for p in p_data[:n_phases]]
-    p_g3_ttft = [p.get("gnb3_ttft_p50_ms", 0) for p in p_data[:n_phases]]
-    b_ttft = [p.get("ttft_p50_ms", 0) for p in b_data[:n_phases]]
 
-    ax1.plot(x, b_ttft, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4,
-             label="Baseline: 100% Remote 5G Backhaul Traversal (core-5g pod)", zorder=5)
-    ax1.plot(x, p_g2_ttft, marker="o", markersize=7.5, color="#2563eb", linewidth=2.0, linestyle="-",
-             label="Proposed: UEs served at gNB-2 Edge Site", zorder=6)
-    ax1.plot(x, p_g3_ttft, marker="^", markersize=7.5, color="#7c3aed", linewidth=2.0, linestyle="-",
-             label="Proposed: UEs served at gNB-3 Edge Site", zorder=6)
+    ax1.plot(x, b_g2_ttft, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4,
+             label="Baseline: UEs at gNB-2 (Subject to core-5g backhaul & queuing)", zorder=5)
+    ax1.plot(x, p_g2_ttft, marker="o", markersize=8.0, color="#2563eb", linewidth=2.4,
+             label="Proposed: UEs at gNB-2 (Served by local edge GPU on gNB-2)", zorder=6)
 
     ax1.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
     ax1.axhline(1500, color="#dc2626", linestyle="--", linewidth=1.6, label="Derived TTFT Budget for 3.0s SLO (1,500 ms)", zorder=4)
 
-    # Annotations
     for i in range(n_phases):
-        ax1.annotate(f"{b_ttft[i]:.0f}", (x[i], b_ttft[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.2, fontweight="bold", color="#9a3412")
-        # annotate g2 and g3
-        if abs(p_g2_ttft[i] - p_g3_ttft[i]) > 250:
-            ax1.annotate(f"{p_g2_ttft[i]:.0f}", (x[i], p_g2_ttft[i]), textcoords="offset points", xytext=(-10, -16),
-                         ha="center", fontsize=7.0, fontweight="bold", color="#1d4ed8")
-            ax1.annotate(f"{p_g3_ttft[i]:.0f}", (x[i], p_g3_ttft[i]), textcoords="offset points", xytext=(10, -16),
-                         ha="center", fontsize=7.0, fontweight="bold", color="#6d28d9")
-        else:
-            ax1.annotate(f"{p_g2_ttft[i]:.0f}", (x[i], p_g2_ttft[i]), textcoords="offset points", xytext=(0, -16),
-                         ha="center", fontsize=7.0, fontweight="bold", color="#1d4ed8")
+        ax1.annotate(f"{b_g2_ttft[i]:.0f}", (x[i], b_g2_ttft[i]), textcoords="offset points", xytext=(0, 9),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        y_off = -17 if p_g2_ttft[i] < (max(b_g2_ttft + p_g2_ttft) * 0.85) else 10
+        ax1.annotate(f"{p_g2_ttft[i]:.0f}", (x[i], p_g2_ttft[i]), textcoords="offset points", xytext=(0, y_off),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
 
-    max_p1 = max(b_ttft + p_g2_ttft + p_g3_ttft) if (b_ttft + p_g2_ttft + p_g3_ttft) else 4000.0
-    ax1.set_ylabel("TTFT Median Latency (ms)", fontweight="bold")
-    ax1.set_title("[Panel A: Cell-Site Interactive TTFT Progression: 5G Backhaul Penalty vs Local Edge Breakout]", fontweight="bold", fontsize=11.5)
-    ax1.set_ylim(0, max(5400.0, max_p1 * 1.15))
+    max_p1 = max(b_g2_ttft + p_g2_ttft) if (b_g2_ttft + p_g2_ttft) else 4000.0
+    ax1.set_ylabel("gNB-2 TTFT P50 (ms)", fontweight="bold")
+    ax1.set_title("[Panel A: Cell Site 1 (gNodeB-2) Responsiveness: Local Edge GPU vs Remote Backhaul Queuing]",
+                  fontweight="bold", fontsize=11.5)
+    ax1.set_ylim(0, max(5200.0, max_p1 * 1.15))
     ax1.grid(True, linestyle="--", alpha=0.45)
     ax1.legend(loc="upper left", fontsize=8.5)
 
-    # Panel 2: 5G Core Backhaul Traversal Rate (%) & Local Edge Breakout
-    # In Baseline, only core-5g has a pod, forcing 100% of traffic from gnb-2 & gnb-3 across the 5G backhaul.
-    # In Proposed, edge pods on gnb-2 & gnb-3 provide 100% local breakout (0% backhaul) once deployed!
-    b_backhaul_pct = [100.0] * n_phases
-    p_backhaul_pct = []
-    for p in p_data[:n_phases]:
-        wl = int(p.get("workload_ue", 0))
-        ph = p.get("phase", "").lower()
-        # In Tier 1 (7 UE), gnb-3 pod is not yet deployed, so gnb-3 UEs traverse backhaul
-        if wl == 7:
-            p_backhaul_pct.append(100.0 - float(p.get("split_str", "80:20").split(":")[0]))
-        else:
-            # Tiers 14, 21, 28 have edge pods on both gnb-2 and gnb-3 (0% cross-backhaul!)
-            p_backhaul_pct.append(0.0)
+    # Panel 2: gNB-3 Cell Site UEs (TTFT P50: Baseline vs Proposed)
+    b_g3_ttft = [p.get("gnb3_ttft_p50_ms", 0) for p in b_data[:n_phases]]
+    p_g3_ttft = [p.get("gnb3_ttft_p50_ms", 0) for p in p_data[:n_phases]]
 
-    bar_w = 0.35
-    ax2.bar(x - bar_w/2, b_backhaul_pct, width=bar_w, color="#fca5a5", edgecolor="#dc2626", linewidth=1.2,
-            label="Baseline: 5G Core Backhaul Traversal Rate (%) [100% Forced Cross-WAN to core-5g]", zorder=4)
-    ax2.bar(x + bar_w/2, p_backhaul_pct, width=bar_w, color="#86efac", edgecolor="#16a34a", linewidth=1.2,
-            label="Proposed: 5G Core Backhaul Traversal Rate (%) [0% Cross-WAN / 100% Local Edge Breakout]", zorder=4)
+    ax2.plot(x, b_g3_ttft, marker="s", markersize=8.0, color="#ea580c", linewidth=2.4,
+             label="Baseline: UEs at gNB-3 (No local pod; 100% remote backhaul)", zorder=5)
+    ax2.plot(x, p_g3_ttft, marker="^", markersize=8.0, color="#7c3aed", linewidth=2.4,
+             label="Proposed: UEs at gNB-3 (Dynamic spatial placement on gNB-3)", zorder=6)
+
+    ax2.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
+    ax2.axhline(1500, color="#dc2626", linestyle="--", linewidth=1.6, label="Derived TTFT Budget for 3.0s SLO (1,500 ms)", zorder=4)
 
     for i in range(n_phases):
-        ax2.text(x[i] - bar_w/2, b_backhaul_pct[i] + 2.0, f"{b_backhaul_pct[i]:.0f}%", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color="#b91c1c")
-        p_txt = f"{p_backhaul_pct[i]:.0f}%" if p_backhaul_pct[i] > 0 else "0% (Local)"
-        ax2.text(x[i] + bar_w/2, p_backhaul_pct[i] + 2.0, p_txt, ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#15803d")
+        ax2.annotate(f"{b_g3_ttft[i]:.0f}", (x[i], b_g3_ttft[i]), textcoords="offset points", xytext=(0, 9),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        y_off = -17 if p_g3_ttft[i] < (max(b_g3_ttft + p_g3_ttft) * 0.85) else 10
+        ax2.annotate(f"{p_g3_ttft[i]:.0f}", (x[i], p_g3_ttft[i]), textcoords="offset points", xytext=(0, y_off),
+                     ha="center", fontsize=7.5, fontweight="bold", color="#6d28d9")
 
-    ax2.set_ylabel("Backhaul Traversal Rate (%)", fontweight="bold")
-    ax2.set_title("[Panel B: 5G Core Backhaul Traversal Rate (% of Total Requests Crossing Inter-Edge WAN to Remote Pod)]", fontweight="bold", fontsize=11.5)
+    max_p2 = max(b_g3_ttft + p_g3_ttft) if (b_g3_ttft + p_g3_ttft) else 4000.0
+    ax2.set_ylabel("gNB-3 TTFT P50 (ms)", fontweight="bold")
+    ax2.set_title("[Panel B: Cell Site 2 (gNodeB-3) Responsiveness: Hotspot Ingress & Backhaul Traversal]",
+                  fontweight="bold", fontsize=11.5)
     ax2.set_xticks(x)
     ax2.set_xticklabels(phase_labels, fontweight="bold")
-    ax2.set_ylim(0, 125)
+    ax2.set_ylim(0, max(5200.0, max_p2 * 1.15))
     ax2.grid(True, linestyle="--", alpha=0.45)
-    ax2.legend(loc="upper right", fontsize=8.5)
+    ax2.legend(loc="upper left", fontsize=8.5)
 
     # Tier banners
-    y1_banner = max(4900.0, max_p1 * 1.08)
-    y2_banner = 114.0
+    y1_banner = max(4800.0, max_p1 * 1.08)
+    y2_banner = max(4800.0, max_p2 * 1.08)
     for ax, y_pos in [(ax1, y1_banner), (ax2, y2_banner)]:
         for k, tier in enumerate(tiers):
             c_idx = k % len(tier_colors)
