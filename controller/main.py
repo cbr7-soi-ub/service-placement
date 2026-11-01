@@ -171,7 +171,9 @@ class MECPlacementController:
                 "pods_per_node": pod_counts,
                 "nodes": {
                     node.name: {
-                        "gpu_util_pct": round(float(node.used.gpu), 1),
+                        "gpu_util_pct": round(float(node.gpu_utilization * 100.0), 1),
+                        "gpu_cores_used": round(float(node.used.gpu), 1),
+                        "gpu_cores_total": round(float(node.capacity.gpu), 1),
                         "vram_used_gb": round(float(node.used.vram), 2),
                         "vram_total_gb": round(float(node.capacity.vram), 2),
                         "cpu_cores_used": round(float(node.used.cpu), 2),
@@ -288,7 +290,9 @@ class MECPlacementController:
             "pods_per_node": pod_counts,
             "nodes": {
                 node.name: {
-                    "gpu_util_pct": round(float(node.used.gpu), 1),
+                    "gpu_util_pct": round(float(node.gpu_utilization * 100.0), 1),
+                    "gpu_cores_used": round(float(node.used.gpu), 1),
+                    "gpu_cores_total": round(float(node.capacity.gpu), 1),
                     "vram_used_gb": round(float(node.used.vram), 2),
                     "vram_total_gb": round(float(node.capacity.vram), 2),
                     "cpu_cores_used": round(float(node.used.cpu), 2),

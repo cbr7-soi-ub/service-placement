@@ -147,9 +147,12 @@ def parse_telemetry_file(jsonl_path: Path) -> dict[str, Any]:
         nodes_data = s.get("nodes", {})
         for n in nodes:
             nd = nodes_data.get(n, {})
-            # gpu_util_pct in json is raw used CUDA cores out of 4608; convert to true percentage (0-100%)
+            # Handle both normalized gpu_util_pct (with gpu_cores_total) and legacy raw CUDA core dumps
             raw_gpu = float(nd.get("gpu_util_pct", 0.0))
-            gpu_pct = min(100.0, raw_gpu / (CUDA_CORES_PER_GPU / 100.0))
+            if "gpu_cores_total" in nd:
+                gpu_pct = min(100.0, max(0.0, raw_gpu))
+            else:
+                gpu_pct = min(100.0, raw_gpu / (CUDA_CORES_PER_GPU / 100.0))
             vram_val = float(nd.get("vram_used_gb", 0.0))
             cpu_val = float(nd.get("cpu_cores_used", 0.0))
             ram_val = float(nd.get("ram_used_gb", 0.0))

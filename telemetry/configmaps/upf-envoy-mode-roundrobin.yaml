@@ -77,6 +77,14 @@ data:
                             key: "x-serving-gnb"
                             value: "%REQ(X-SERVING-GNB)%"
                           append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-host"
+                            value: "%UPSTREAM_HOST%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-cluster"
+                            value: "%UPSTREAM_CLUSTER%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
                       virtual_hosts:
                         - name: vllm_backend
                           domains: ["*"]
@@ -292,6 +300,14 @@ data:
                         - header:
                             key: "x-serving-gnb"
                             value: "%REQ(X-SERVING-GNB)%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-host"
+                            value: "%UPSTREAM_HOST%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-cluster"
+                            value: "%UPSTREAM_CLUSTER%"
                           append_action: OVERWRITE_IF_EXISTS_OR_ADD
                       virtual_hosts:
                         - name: vllm_backend
@@ -509,6 +525,14 @@ data:
                         - header:
                             key: "x-serving-gnb"
                             value: "%REQ(X-SERVING-GNB)%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-host"
+                            value: "%UPSTREAM_HOST%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-cluster"
+                            value: "%UPSTREAM_CLUSTER%"
                           append_action: OVERWRITE_IF_EXISTS_OR_ADD
                       virtual_hosts:
                         - name: vllm_backend

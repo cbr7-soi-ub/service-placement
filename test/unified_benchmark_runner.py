@@ -113,6 +113,9 @@ class RequestRecord(NamedTuple):
     upf_site: str
     is_warmup: bool
     slo_violated: bool
+    ttft_slo_violated: bool = False
+    failure_type: str = "none"
+    upstream_host: str = ""
     error_msg: str = ""
     think_time_ms: float = 0.0
 
@@ -140,9 +143,12 @@ class RequestRecord(NamedTuple):
             "tokens_produced": self.tokens_produced,
             "tokens_per_sec": round(self.tokens_per_sec, 2),
             "backend_server": self.backend_server,
+            "upstream_host": self.upstream_host,
             "upf_site": self.upf_site,
             "is_warmup": self.is_warmup,
             "slo_violated": self.slo_violated,
+            "ttft_slo_violated": self.ttft_slo_violated,
+            "failure_type": self.failure_type,
             "error_msg": self.error_msg,
             "think_time_ms": round(self.think_time_ms, 2),
         }
@@ -481,6 +487,7 @@ async def send_streaming_request(
     ue_ip: str,
     origin_iface: str = "",
     slo_threshold_ms: float = 3000.0,
+    ttft_slo_threshold_ms: float = 1000.0,
     is_warmup: bool = False,
     timeout_sec: float = 35.0,
     think_time_ms: float = 0.0,
@@ -495,6 +502,7 @@ async def send_streaming_request(
     tokens_produced = 0
     http_status = 0
     backend_server = "unknown"
+    upstream_host = ""
     upf_site = target_gnb
     error_msg = ""
     accumulated_content: list[str] = []
@@ -512,7 +520,13 @@ async def send_streaming_request(
     try:
         async with session.post(url, json=payload, headers=headers, timeout=client_timeout) as resp:
             http_status = resp.status
-            backend_server = resp.headers.get("server", "unknown")
+            server_hdr = resp.headers.get("server", "unknown")
+            u_host = resp.headers.get("x-upstream-host", "").strip()
+            if u_host and u_host != "-":
+                upstream_host = u_host
+                backend_server = f"{server_hdr}({u_host})"
+            else:
+                backend_server = server_hdr
             upf_hdr = resp.headers.get("x-upf-site")
             if upf_hdr:
                 upf_site = upf_hdr
@@ -564,6 +578,21 @@ async def send_streaming_request(
     ttft_ms = max(0.0, (t_first_chunk - t_start) * 1000.0) if t_first_chunk is not None else rtt_ms
     tokens_per_sec = (tokens_produced / (rtt_ms / 1000.0)) if rtt_ms > 0 else 0.0
     slo_violated = rtt_ms > slo_threshold_ms
+    ttft_slo_violated = ttft_ms > ttft_slo_threshold_ms
+
+    if http_status == 200:
+        failure_type = "none"
+    elif http_status == 503:
+        failure_type = "http_503_shed"
+    elif http_status == 0:
+        if "ConnectionTimeout" in error_msg:
+            failure_type = "conn_timeout"
+        elif "SocketTimeout" in error_msg:
+            failure_type = "socket_timeout"
+        else:
+            failure_type = "timeout"
+    else:
+        failure_type = f"http_{http_status}"
 
     itl_mean = float(np.mean(token_latencies)) if token_latencies else 0.0
     itl_p50 = float(np.percentile(token_latencies, 50)) if token_latencies else 0.0
@@ -592,9 +621,12 @@ async def send_streaming_request(
         tokens_produced=tokens_produced,
         tokens_per_sec=tokens_per_sec,
         backend_server=backend_server,
+        upstream_host=upstream_host,
         upf_site=upf_site,
         is_warmup=is_warmup,
         slo_violated=slo_violated,
+        ttft_slo_violated=ttft_slo_violated,
+        failure_type=failure_type,
         error_msg=error_msg,
         think_time_ms=think_time_ms,
     )
@@ -617,6 +649,7 @@ async def run_ue_worker(
     conv_counter: list[int],
     model: str = DEFAULT_MODEL,
     slo_threshold_ms: float = 3000.0,
+    ttft_slo_threshold_ms: float = 1000.0,
     warmup_count: int = 1,
     multi_turn: bool = False,
     turn1_tokens: int = 64,
@@ -681,6 +714,7 @@ async def run_ue_worker(
             ue_ip=ue_ip,
             origin_iface=origin_iface,
             slo_threshold_ms=slo_threshold_ms,
+            ttft_slo_threshold_ms=ttft_slo_threshold_ms,
             is_warmup=True,
             timeout_sec=45.0,
         )
@@ -730,6 +764,7 @@ async def run_ue_worker(
                 ue_ip=ue_ip,
                 origin_iface=origin_iface,
                 slo_threshold_ms=slo_threshold_ms,
+                ttft_slo_threshold_ms=ttft_slo_threshold_ms,
                 is_warmup=False,
                 think_time_ms=think_ms,
             )
@@ -763,6 +798,7 @@ async def run_ue_worker(
                 ue_ip=ue_ip,
                 origin_iface=origin_iface,
                 slo_threshold_ms=slo_threshold_ms,
+                ttft_slo_threshold_ms=ttft_slo_threshold_ms,
                 is_warmup=False,
                 think_time_ms=think_ms,
             )
@@ -803,6 +839,7 @@ async def run_ue_worker(
                 ue_ip=ue_ip,
                 origin_iface=origin_iface,
                 slo_threshold_ms=slo_threshold_ms,
+                ttft_slo_threshold_ms=ttft_slo_threshold_ms,
                 is_warmup=False,
                 think_time_ms=0.0,
             )
@@ -830,6 +867,7 @@ def compute_phase_statistics(
     split_str: str,
     mode: str,
     slo_threshold_ms: float = 3000.0,
+    ttft_slo_threshold_ms: float = 1000.0,
     telemetry_summary: dict[str, float] | None = None,
     hardware_deltas: dict[str, float] | None = None,
     server_metrics: dict[str, float] | None = None,
@@ -841,6 +879,8 @@ def compute_phase_statistics(
     total_count = len(all_steady)
     success_count = len(steady)
     failed_count = total_count - success_count
+    failed_503_count = sum(1 for r in all_steady if r.http_status == 503)
+    failed_timeout_count = sum(1 for r in all_steady if r.http_status == 0)
 
     if steady:
         rtts = np.array([r.rtt_ms for r in steady])
@@ -852,6 +892,12 @@ def compute_phase_statistics(
         duration_s = max(1.0, end_ts - start_ts)
         slo_violations = sum(1 for r in steady if r.rtt_ms > slo_threshold_ms)
         slo_violation_pct = round((slo_violations / success_count) * 100.0, 2)
+        ttft_slo_violations = sum(1 for r in steady if r.ttft_ms > ttft_slo_threshold_ms)
+        ttft_slo_violation_pct = round((ttft_slo_violations / success_count) * 100.0, 2)
+        goodput_slo_requests = sum(
+            1 for r in steady if (r.ttft_ms <= ttft_slo_threshold_ms and r.rtt_ms <= slo_threshold_ms)
+        )
+        goodput_slo_rps = round(goodput_slo_requests / duration_s, 2)
         rate_rps = round(success_count / duration_s, 2)
         rate_tok_per_sec = round(total_tokens / duration_s, 2)
 
@@ -878,6 +924,10 @@ def compute_phase_statistics(
         itl_p90 = 0.0
         slo_violations = 0
         slo_violation_pct = 100.0 if total_count > 0 else 0.0
+        ttft_slo_violations = 0
+        ttft_slo_violation_pct = 100.0 if total_count > 0 else 0.0
+        goodput_slo_requests = 0
+        goodput_slo_rps = 0.0
 
     stats: dict[str, Any] = {
         "mode": mode,
@@ -887,6 +937,8 @@ def compute_phase_statistics(
         "total_requests": total_count,
         "success_requests": success_count,
         "failed_requests": failed_count,
+        "failed_503_requests": failed_503_count,
+        "failed_timeout_requests": failed_timeout_count,
         "duration_s": round(duration_s, 2),
         "rate_rps": rate_rps,
         "total_tokens": total_tokens,
@@ -903,6 +955,11 @@ def compute_phase_statistics(
         "slo_violation_pct": slo_violation_pct,
         "slo_threshold_ms": slo_threshold_ms,
         "slo_pct_of_target": round((rtt_p90 / slo_threshold_ms) * 100.0, 1) if slo_threshold_ms > 0 else 0.0,
+        "ttft_slo_violations": ttft_slo_violations,
+        "ttft_slo_violation_pct": ttft_slo_violation_pct,
+        "ttft_slo_threshold_ms": ttft_slo_threshold_ms,
+        "goodput_slo_requests": goodput_slo_requests,
+        "goodput_slo_rps": goodput_slo_rps,
     }
 
     # Per-GNB Origin Breakdown
@@ -912,6 +969,8 @@ def compute_phase_statistics(
         stats[f"{prefix}_requests"] = len(origin_all)
         stats[f"{prefix}_success"] = len(origin_succ)
         stats[f"{prefix}_failed"] = len(origin_all) - len(origin_succ)
+        stats[f"{prefix}_failed_503"] = sum(1 for r in origin_all if r.http_status == 503)
+        stats[f"{prefix}_failed_timeout"] = sum(1 for r in origin_all if r.http_status == 0)
 
         if origin_succ:
             o_rtts = np.array([r.rtt_ms for r in origin_succ])
@@ -923,6 +982,9 @@ def compute_phase_statistics(
             stats[f"{prefix}_ttft_p90_ms"] = round(float(np.percentile(o_ttfts, 90)), 1)
             v = sum(1 for r in origin_succ if r.rtt_ms > slo_threshold_ms)
             stats[f"{prefix}_slo_violation_pct"] = round((v / len(origin_succ)) * 100.0, 2)
+            v_ttft = sum(1 for r in origin_succ if r.ttft_ms > ttft_slo_threshold_ms)
+            stats[f"{prefix}_ttft_slo_violations"] = v_ttft
+            stats[f"{prefix}_ttft_slo_violation_pct"] = round((v_ttft / len(origin_succ)) * 100.0, 2)
         else:
             stats[f"{prefix}_rtt_p50_ms"] = 0.0
             stats[f"{prefix}_rtt_p90_ms"] = 0.0
@@ -930,6 +992,8 @@ def compute_phase_statistics(
             stats[f"{prefix}_ttft_p50_ms"] = 0.0
             stats[f"{prefix}_ttft_p90_ms"] = 0.0
             stats[f"{prefix}_slo_violation_pct"] = 100.0 if origin_all else 0.0
+            stats[f"{prefix}_ttft_slo_violations"] = 0
+            stats[f"{prefix}_ttft_slo_violation_pct"] = 100.0 if origin_all else 0.0
 
     # Multi-Turn Analysis (Addition 2 in Plan)
     if multi_turn:
@@ -998,15 +1062,18 @@ def compute_phase_statistics(
 def print_phase_telemetry(s: dict[str, Any]) -> None:
     """Print clean terminal telemetry summary banner for each completed phase."""
     slo_flag = "✓ PASS" if s["rtt_p90_ms"] <= s["slo_threshold_ms"] else "✗ BREACH"
+    ttft_slo_flag = "✓ PASS" if s["ttft_p90_ms"] <= s.get("ttft_slo_threshold_ms", 1000.0) else "✗ BREACH"
     print("\n" + "=" * 90)
     print(f"  PHASE COMPLETE: {s['phase'].upper()} ({s['split_str']}) | WORKLOAD: {s['workload_ue']} UEs | MODE: {s['mode'].upper()}")
     print("=" * 90)
     print(
         f"  [Latency & Quality]\n"
         f"    RTT P50: {s['rtt_p50_ms']:.1f}ms | RTT P90: {s['rtt_p90_ms']:.1f}ms [{slo_flag}] | RTT P99: {s['rtt_p99_ms']:.1f}ms\n"
-        f"    TTFT P50: {s['ttft_p50_ms']:.1f}ms | TTFT P90: {s['ttft_p90_ms']:.1f}ms | ITL P50: {s['itl_p50_ms']:.1f}ms | ITL Mean: {s['itl_mean_ms']:.1f}ms\n"
-        f"    SLO Violations: {s['slo_violation_pct']:.1f}% ({s['slo_violations']}/{s['success_requests']} reqs) | Knee % of SLO: {s['slo_pct_of_target']:.1f}%\n"
-        f"    Throughput: {s['rate_rps']:.2f} rps ({s['rate_tok_per_sec']:.1f} tok/s, {s['total_tokens']} tokens)"
+        f"    TTFT P50: {s['ttft_p50_ms']:.1f}ms | TTFT P90: {s['ttft_p90_ms']:.1f}ms [{ttft_slo_flag}] | ITL P50: {s['itl_p50_ms']:.1f}ms | ITL Mean: {s['itl_mean_ms']:.1f}ms\n"
+        f"    RTT SLO Violations (>{s['slo_threshold_ms']:.0f}ms): {s['slo_violation_pct']:.1f}% ({s['slo_violations']}/{s['success_requests']} reqs) | Knee % of SLO: {s['slo_pct_of_target']:.1f}%\n"
+        f"    TTFT SLO Violations (>{s.get('ttft_slo_threshold_ms', 1000.0):.0f}ms): {s.get('ttft_slo_violation_pct', 0.0):.1f}% ({s.get('ttft_slo_violations', 0)}/{s['success_requests']} reqs)\n"
+        f"    Admission & Errors: 200={s['success_requests']} | 503={s.get('failed_503_requests', 0)} | Timeout(0)={s.get('failed_timeout_requests', 0)}\n"
+        f"    Throughput: {s['rate_rps']:.2f} rps ({s['rate_tok_per_sec']:.1f} tok/s, {s['total_tokens']} tokens) | SLO Goodput: {s.get('goodput_slo_rps', 0.0):.2f} rps ({s.get('goodput_slo_requests', 0)} reqs)"
     )
     if "turn1_ttft_p90_ms" in s:
         print(
@@ -1529,6 +1596,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                             conv_counter=conv_counter,
                             model=args.model,
                             slo_threshold_ms=args.slo_threshold_ms,
+                            ttft_slo_threshold_ms=args.ttft_slo_threshold_ms,
                             warmup_count=args.warmup,
                             multi_turn=args.multi_turn,
                             turn1_tokens=args.turn1_max_tokens,
@@ -1565,6 +1633,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                             conv_counter=conv_counter,
                             model=args.model,
                             slo_threshold_ms=args.slo_threshold_ms,
+                            ttft_slo_threshold_ms=args.ttft_slo_threshold_ms,
                             warmup_count=args.warmup,
                             multi_turn=args.multi_turn,
                             turn1_tokens=args.turn1_max_tokens,
@@ -1648,6 +1717,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                 split_str=split_str,
                 mode=args.mode,
                 slo_threshold_ms=args.slo_threshold_ms,
+                ttft_slo_threshold_ms=args.ttft_slo_threshold_ms,
                 telemetry_summary=telemetry_summary,
                 hardware_deltas=hardware_deltas,
                 multi_turn=args.multi_turn,
@@ -1734,7 +1804,13 @@ def parse_args() -> argparse.Namespace:
         "--slo-threshold-ms",
         type=float,
         default=3000.0,
-        help="Target P90 latency SLO threshold in ms (default: 3000.0 ms)",
+        help="Target P90 RTT latency SLO threshold in ms (default: 3000.0 ms)",
+    )
+    parser.add_argument(
+        "--ttft-slo-threshold-ms",
+        type=float,
+        default=1000.0,
+        help="Target P90 TTFT latency SLO threshold in ms (default: 1000.0 ms)",
     )
     parser.add_argument(
         "--wait-ready-sec",
