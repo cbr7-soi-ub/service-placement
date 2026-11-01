@@ -7,13 +7,17 @@ test/
 ├── run_rampup_benchmark.sh                 # Primary multi-tier UE ramp-up benchmark runner
 ├── run-multi-ue.sh                         # UERANSIM UE process lifecycle & policy routing manager
 ├── unified_benchmark_runner.py             # Core benchmark workload engine & client telemetry collector
-├── plot_rampup_scalability.py              # Primary publication plotter: Scalability & Tail Latency (00-09)
+├── plot_rampup_scalability.py              # Primary publication plotter: Scalability & Tail Latency (00-09b)
 ├── plot_telemetry_resource_usage.py        # Primary publication plotter: Infrastructure & Replicas (10-11)
+├── plot_locality_network_and_placement.py  # Primary publication plotter: Network & Locality Proof (15-16)
+├── plot_goodput_and_fairness.py            # Primary publication plotter: Goodput & Fairness (20-21)
 ├── plot_response_time_composition_breakdown.py # Compute vs propagation breakdown visualizer
 ├── runbooks/                               # Step-by-step benchmark execution runbooks
 │   ├── RUNBOOK_ENVOY_BENCHMARKS.md         # Active: Unified Envoy Round-Robin & Spillover
 │   ├── RUNBOOK_EXP1_ROUND_ROBIN_MAX3.md    # Reference: 3-Tier Round-Robin (7, 14, 21 UEs)
-│   └── RUNBOOK_EXP2_ROUND_ROBIN_TIER28.md  # Reference: 4-Tier Stress Test (7, 14, 21, 28 UEs)
+│   ├── RUNBOOK_EXP2_ROUND_ROBIN_TIER28.md  # Reference: 4-Tier Stress Test (7, 14, 21, 28 UEs)
+│   ├── 26_11_01_ACTION_PLAN.md             # Action Plan: Nov 1 benchmark stabilization
+│   └── 26_11_02_ACTION_PLAN.md             # Action Plan: Nov 2 final repetition & pilot
 ├── scripts/                                # Organized helper and archived scripts
 │   ├── legacy_plotters/                    # Historical one-off and consultation plotters (19 scripts)
 │   └── legacy_tests/                       # Historical load tests, calibration & single-pod scripts (14 scripts)
