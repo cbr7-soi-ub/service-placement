@@ -97,6 +97,7 @@ run_single_mode() {
     --wait-ready-sec "${WAIT_RAMP_UP}" \
     --ramp-up-wait "${WAIT_RAMP_UP}" \
     --slo-threshold-ms 3000.0 \
+    --ttft-slo-threshold-ms 1000.0 \
     --auto-switch-ues \
     --output-dir "${RESULTS_DIR}" \
     --run-name "${run_subfolder}" \
