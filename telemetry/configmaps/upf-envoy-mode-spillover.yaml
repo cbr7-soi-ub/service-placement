@@ -104,6 +104,11 @@ data:
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
+                                  retry_priority:
+                                    name: envoy.retry_priorities.previous_priorities
+                                    typed_config:
+                                      "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
+                                      update_frequency: 1
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
@@ -188,6 +193,12 @@ data:
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
           dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 6
+                max_pending_requests: 2
+                max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
             endpoints:
@@ -331,6 +342,11 @@ data:
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
+                                  retry_priority:
+                                    name: envoy.retry_priorities.previous_priorities
+                                    typed_config:
+                                      "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
+                                      update_frequency: 1
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
@@ -415,6 +431,12 @@ data:
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
           dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 6
+                max_pending_requests: 2
+                max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
             endpoints:
@@ -559,6 +581,11 @@ data:
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
+                                  retry_priority:
+                                    name: envoy.retry_priorities.previous_priorities
+                                    typed_config:
+                                      "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
+                                      update_frequency: 1
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
@@ -643,6 +670,12 @@ data:
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
           dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 6
+                max_pending_requests: 2
+                max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
             endpoints:

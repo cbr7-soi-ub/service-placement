@@ -488,6 +488,142 @@ class TestPolicies(unittest.TestCase):
         self.assertEqual(dec.current_replicas, 1)
         self.assertEqual(dec.pending_replicas, 1)
 
+    def test_gpu_hpa_policy_scale_down_when_idle_zero_gpu_util(self) -> None:
+        """GPUHpaPolicy scales down when GPU util drops to 0.0% (e.g. after tests end)."""
+        policy = GPUHpaPolicy(
+            target_gpu_util_pct=80.0,
+            tolerance=0.10,
+            min_replicas=1,
+            max_replicas=3,
+            cooldown_down_sec=0.0,  # Immediate downscale for test
+        )
+        slo = SLOMetricsSnapshot(p90_latency_ms=50.0)
+        mobility = MobilityMetricsSnapshot()
+
+        # Nodes with 0.0 GPU utilization (completely idle)
+        idle_nodes = [
+            Node(
+                name="core-5g",
+                tier="Cloud-Core",
+                capacity=ResourceVector(cpu=24.0, ram=128.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=1.0, ram=12.0, gpu=0.0, vram=6.7),
+            ),
+            Node(
+                name="gnb-2",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=24.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=0.5, ram=8.0, gpu=0.0, vram=6.7),
+            ),
+        ]
+        cluster = ClusterState.from_nodes(idle_nodes)
+
+        # Currently 2 replicas running on core-5g and gnb-2
+        dec = policy.evaluate(
+            cluster,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["core-5g", "gnb-2"],
+        )
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.scale_direction, "DOWN")
+        self.assertEqual(dec.target_nodes, ["core-5g"])
+        self.assertIn("Scaling DOWN from 2 to 1", dec.scale_reason)
+
+    def test_gpu_hpa_policy_scale_down_stabilization_window(self) -> None:
+        """GPUHpaPolicy respects the stabilization window before downscaling."""
+        policy = GPUHpaPolicy(
+            target_gpu_util_pct=80.0,
+            tolerance=0.10,
+            min_replicas=1,
+            max_replicas=3,
+            cooldown_down_sec=90.0,
+        )
+        slo = SLOMetricsSnapshot(p90_latency_ms=50.0)
+        mobility = MobilityMetricsSnapshot()
+
+        idle_nodes = [
+            Node(
+                name="core-5g",
+                tier="Cloud-Core",
+                capacity=ResourceVector(cpu=24.0, ram=128.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=1.0, ram=12.0, gpu=0.0, vram=6.7),
+            ),
+            Node(
+                name="gnb-2",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=24.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=0.5, ram=8.0, gpu=0.0, vram=6.7),
+            ),
+        ]
+        cluster = ClusterState.from_nodes(idle_nodes)
+
+        # First evaluation: candidate time is set, stays at 2 replicas
+        dec1 = policy.evaluate(
+            cluster,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["core-5g", "gnb-2"],
+        )
+        self.assertEqual(dec1.target_replicas, 2)
+        self.assertEqual(dec1.scale_direction, "NONE")
+        self.assertIn("Stabilizing for 90s before downscaling", dec1.scale_reason)
+
+        # Simulate 91s passing
+        policy._last_scale_down_candidate_time -= 91.0
+        dec2 = policy.evaluate(
+            cluster,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["core-5g", "gnb-2"],
+        )
+        self.assertEqual(dec2.target_replicas, 1)
+        self.assertEqual(dec2.scale_direction, "DOWN")
+        self.assertEqual(dec2.target_nodes, ["core-5g"])
+
+    def test_gpu_hpa_multi_pod_same_node_aggregation(self) -> None:
+        """GPUHpaPolicy correctly averages GPU utilization across pod replicas on the same node."""
+        policy = GPUHpaPolicy(
+            target_gpu_util_pct=80.0,
+            tolerance=0.10,
+            min_replicas=1,
+            max_replicas=3,
+        )
+        slo = SLOMetricsSnapshot(p90_latency_ms=100.0)
+        mobility = MobilityMetricsSnapshot()
+
+        nodes = [
+            Node(
+                name="gnb-2",
+                tier="RAN-MEC",
+                capacity=ResourceVector(cpu=24.0, ram=32.0, gpu=4608.0, vram=16.0),
+                used=ResourceVector(cpu=4.0, ram=16.0, gpu=3686.4, vram=13.4),  # 3686.4 / 4608 = 80.0%
+            ),
+        ]
+        cluster = ClusterState.from_nodes(nodes)
+
+        # 2 pods running on gnb-2
+        dec = policy.evaluate(
+            cluster,
+            self.workload,
+            slo,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-2"],
+        )
+        self.assertEqual(dec.metrics["avg_gpu_util_pct"], 80.0)
+        self.assertEqual(dec.target_replicas, 2)
+        self.assertEqual(dec.scale_direction, "NONE")
+
     def test_adaptive_guarded_proactive_queue_scale_up(self) -> None:
         """AdaptiveGuardedPolicy scales up proactively on Little's Law queue saturation before Prometheus P90 lags."""
         policy = AdaptiveGuardedPolicy(

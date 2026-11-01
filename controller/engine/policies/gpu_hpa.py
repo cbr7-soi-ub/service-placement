@@ -68,7 +68,7 @@ class GPUHpaPolicy(BasePolicy):
         pending_replicas: int,
         current_nodes: list[str] | None = None,
     ) -> PolicyDecision:
-        now = time.monotonic()
+        now = time.time()
         effective_replicas = max(1, current_replicas + pending_replicas)
         curr_set = set(current_nodes or [])
 
@@ -85,12 +85,15 @@ class GPUHpaPolicy(BasePolicy):
             util_pct = (n.used.gpu / cap_gpu) * 100.0
             node_gpu_utils[n.name] = round(util_pct, 1)
 
-        # Average GPU utilization across active replica nodes
-        active_gpu_nodes = [n for n in gpu_nodes if n.name in curr_set]
-        if active_gpu_nodes:
-            avg_gpu_util = sum(node_gpu_utils[n.name] for n in active_gpu_nodes) / len(active_gpu_nodes)
+        # Average GPU utilization across active replica nodes (weighted per pod replica)
+        if current_nodes:
+            avg_gpu_util = sum(node_gpu_utils.get(node_name, 0.0) for node_name in current_nodes) / len(current_nodes)
         elif gpu_nodes:
-            avg_gpu_util = max(node_gpu_utils.values()) if node_gpu_utils else 0.0
+            active_gpu_nodes = [n for n in gpu_nodes if n.name in curr_set]
+            if active_gpu_nodes:
+                avg_gpu_util = sum(node_gpu_utils[n.name] for n in active_gpu_nodes) / len(active_gpu_nodes)
+            else:
+                avg_gpu_util = max(node_gpu_utils.values()) if node_gpu_utils else 0.0
         else:
             avg_gpu_util = 0.0
 
@@ -101,7 +104,7 @@ class GPUHpaPolicy(BasePolicy):
             raw_target = effective_replicas
         elif ratio > 1.0 + self._tolerance:
             raw_target = int(math.ceil(effective_replicas * ratio))
-        elif ratio < 1.0 - self._tolerance and avg_gpu_util > 0.0:
+        elif ratio < 1.0 - self._tolerance:
             raw_target = int(math.ceil(effective_replicas * ratio))
         else:
             raw_target = effective_replicas
@@ -122,16 +125,10 @@ class GPUHpaPolicy(BasePolicy):
             )
         elif bounded_raw_target < effective_replicas and pending_replicas == 0:
             # Scale DOWN requires stabilization window (behavior.scaleDown.stabilizationWindowSeconds)
-            if self._last_scale_down_candidate_time is None:
-                self._last_scale_down_candidate_time = now
-                target_replicas = effective_replicas
-                scale_direction = "NONE"
-                scale_reason = (
-                    f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
-                    f"-> ratio={ratio:.2f}. Lower recommendation ({bounded_raw_target}) observed. "
-                    f"Stabilizing for {self._cooldown_down_sec:.0f}s before downscaling."
-                )
-            elif (now - self._last_scale_down_candidate_time) >= self._cooldown_down_sec:
+            if self._cooldown_down_sec == 0.0 or (
+                self._last_scale_down_candidate_time is not None
+                and (now - self._last_scale_down_candidate_time) >= self._cooldown_down_sec
+            ):
                 target_replicas = bounded_raw_target
                 scale_direction = "DOWN"
                 self._last_scale_action_time = now
@@ -139,6 +136,15 @@ class GPUHpaPolicy(BasePolicy):
                 scale_reason = (
                     f"K8s GPU-HPA rule: sustained low GPU util ({avg_gpu_util:.1f}%) for {self._cooldown_down_sec:.0f}s "
                     f"-> Scaling DOWN from {current_replicas} to {target_replicas} replica(s)."
+                )
+            elif self._last_scale_down_candidate_time is None:
+                self._last_scale_down_candidate_time = now
+                target_replicas = effective_replicas
+                scale_direction = "NONE"
+                scale_reason = (
+                    f"K8s GPU-HPA rule: avg(GPU_util)={avg_gpu_util:.1f}% / target={self._target_gpu_util_pct:.1f}% "
+                    f"-> ratio={ratio:.2f}. Lower recommendation ({bounded_raw_target}) observed. "
+                    f"Stabilizing for {self._cooldown_down_sec:.0f}s before downscaling."
                 )
             else:
                 target_replicas = effective_replicas
