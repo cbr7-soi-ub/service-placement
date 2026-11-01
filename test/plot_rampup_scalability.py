@@ -165,9 +165,9 @@ def plot_01_p90_scissor(base: dict[int, dict], prop: dict[int, dict], out_file: 
 
     max_y = 6800.0
     ax.set_ylim(0, max_y)
-    ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.60, label="SLO Compliant Region (< 3,000 ms)", zorder=0)
-    ax.axhspan(3000, max_y, color="#fef2f2", alpha=0.50, label="SLO Violation Region (> 3,000 ms)", zorder=0)
-    ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=2.0, label="Target SLO Threshold (3,000 ms)", zorder=2)
+    ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.60, label="RTT SLO Compliant Region (< 3,000 ms)", zorder=0)
+    ax.axhspan(3000, max_y, color="#fef2f2", alpha=0.50, label="RTT SLO Violation Region (> 3,000 ms)", zorder=0)
+    ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=2.0, label="Target RTT SLO Threshold (3,000 ms)", zorder=2)
 
     ax.plot(x, prop_p90, marker="o", markersize=9.5, linewidth=2.6, color="#1d4ed8",
             label="Proposed 5G Controller - P90", zorder=5)
@@ -257,9 +257,9 @@ def plot_02_p50_median(base: dict[int, dict], prop: dict[int, dict], out_file: P
 
     max_y = 5600.0
     ax.set_ylim(0, max_y)
-    ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.60, label="SLO Compliant Region (< 3,000 ms)", zorder=0)
-    ax.axhspan(3000, max_y, color="#fef2f2", alpha=0.50, label="SLO Violation Region (> 3,000 ms)", zorder=0)
-    ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=2.0, label="Target SLO Threshold (3,000 ms)", zorder=2)
+    ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.60, label="RTT SLO Compliant Region (< 3,000 ms)", zorder=0)
+    ax.axhspan(3000, max_y, color="#fef2f2", alpha=0.50, label="RTT SLO Violation Region (> 3,000 ms)", zorder=0)
+    ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=2.0, label="Target RTT SLO Threshold (3,000 ms)", zorder=2)
 
     ax.plot(x, prop_p50, marker="o", markersize=9.5, linewidth=2.6, color="#1d4ed8",
             label="Proposed 5G Controller - P50 (Median)", zorder=5)
@@ -479,7 +479,7 @@ def plot_05_mobility_phases(base_json: Path, prop_json: Path, out_file: Path) ->
     b_p90 = [p.get("rtt_p90_ms", 0) for p in b_14]
     p_p90 = [p.get("rtt_p90_ms", 0) for p in p_14]
 
-    ax1.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)")
+    ax1.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target RTT SLO Threshold (3,000 ms)")
     ax1.axhspan(0, 3000, color="#f0fdf4", alpha=0.55, zorder=0)
     ax1.axhspan(3000, 5000, color="#fef2f2", alpha=0.50, zorder=0)
 
@@ -510,7 +510,7 @@ def plot_05_mobility_phases(base_json: Path, prop_json: Path, out_file: Path) ->
     b_p50 = [p.get("rtt_p50_ms", 0) for p in b_14]
     p_p50 = [p.get("rtt_p50_ms", 0) for p in p_14]
 
-    ax2.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)")
+    ax2.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target RTT SLO Threshold (3,000 ms)")
     ax2.axhspan(0, 3000, color="#f0fdf4", alpha=0.55, zorder=0)
     ax2.axhspan(3000, 4000, color="#fef2f2", alpha=0.50, zorder=0)
 
@@ -573,7 +573,7 @@ def _plot_per_phase_metric_standalone(b_data: list[dict], p_data: list[dict], me
         b_vals = [p.get(metric, 0.0) for p in b_tier]
         p_vals = [p.get(metric, 0.0) for p in p_tier]
 
-        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)" if idx == 0 else "", zorder=4)
+        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target RTT SLO Threshold (3,000 ms)" if idx == 0 else "", zorder=4)
         ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.55, zorder=0)
         ax.axhspan(3000, ymax, color="#fef2f2", alpha=0.50, zorder=0)
 
@@ -759,7 +759,7 @@ def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file
             ax.axvspan(k * 4 - 0.5, (k + 1) * 4 - 0.5, color=bg, alpha=0.6, zorder=0)
             if k > 0:
                 ax.axvline(k * 4 - 0.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
-        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)", zorder=4)
+        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target RTT SLO Threshold (3,000 ms)", zorder=4)
 
     # Panel 1: P90
     b_p90 = [p.get("rtt_p90_ms", 0) for p in b_data]
@@ -855,7 +855,7 @@ def plot_09b_continuous_phase_ttft_timeline(base_json: Path, prop_json: Path, ou
             ax.axvspan(k * 4 - 0.5, (k + 1) * 4 - 0.5, color=bg, alpha=0.6, zorder=0)
             if k > 0:
                 ax.axvline(k * 4 - 0.5, color="#94a3b8", linestyle="--", linewidth=1.5, zorder=2)
-        ax.axhline(1500, color="#dc2626", linestyle="--", linewidth=1.8, label="Derived TTFT Budget for 3.0s SLO (1,500 ms)", zorder=4)
+        ax.axhline(1000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target TTFT SLO Threshold (1,000 ms)", zorder=4)
         ax.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
 
     # Panel 1: TTFT P90
@@ -943,7 +943,7 @@ def plot_00_comprehensive_dashboard(base: dict[int, dict], prop: dict[int, dict]
     fig.patch.set_facecolor("#ffffff")
 
     # Panel 1: P90 Tail
-    ax1.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)")
+    ax1.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target RTT SLO Threshold (3,000 ms)")
     ax1.plot(x, prop_p90, marker="o", markersize=8.5, linewidth=2.4, color="#1d4ed8", label="Proposed P90")
     ax1.plot(x, base_p90, marker="s", markersize=8.5, linewidth=2.4, color="#ea580c", label="Baseline P90")
     for i in range(len(x)):
@@ -958,7 +958,7 @@ def plot_00_comprehensive_dashboard(base: dict[int, dict], prop: dict[int, dict]
     ax1.legend(loc="upper left")
 
     # Panel 2: P50 Median
-    ax2.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="SLO Threshold (3,000 ms)")
+    ax2.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.8, label="Target RTT SLO Threshold (3,000 ms)")
     ax2.plot(x, prop_p50, marker="o", markersize=8.5, linewidth=2.4, color="#1d4ed8", label="Proposed P50")
     ax2.plot(x, base_p50, marker="s", markersize=8.5, linewidth=2.4, color="#ea580c", label="Baseline P50")
     for i in range(len(x)):

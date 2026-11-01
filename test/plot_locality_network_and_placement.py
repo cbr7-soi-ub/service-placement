@@ -134,7 +134,7 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
              label="Proposed: UEs at gNB-2 (Served by local edge GPU on gNB-2)", zorder=6)
 
     ax1.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
-    ax1.axhline(1500, color="#dc2626", linestyle="--", linewidth=1.6, label="Derived TTFT Budget for 3.0s SLO (1,500 ms)", zorder=4)
+    ax1.axhline(1000, color="#dc2626", linestyle="--", linewidth=1.6, label="Target TTFT SLO Threshold (1,000 ms)", zorder=4)
 
     for i in range(n_phases):
         ax1.annotate(f"{b_g2_ttft[i]:.0f}", (x[i], b_g2_ttft[i]), textcoords="offset points", xytext=(0, 9),
@@ -161,7 +161,7 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
              label="Proposed: UEs at gNB-3 (Dynamic spatial placement on gNB-3)", zorder=6)
 
     ax2.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
-    ax2.axhline(1500, color="#dc2626", linestyle="--", linewidth=1.6, label="Derived TTFT Budget for 3.0s SLO (1,500 ms)", zorder=4)
+    ax2.axhline(1000, color="#dc2626", linestyle="--", linewidth=1.6, label="Target TTFT SLO Threshold (1,000 ms)", zorder=4)
 
     for i in range(n_phases):
         ax2.annotate(f"{b_g3_ttft[i]:.0f}", (x[i], b_g3_ttft[i]), textcoords="offset points", xytext=(0, 9),

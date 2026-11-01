@@ -172,7 +172,7 @@ def plot_12_composition_by_tier_and_phase(
         ax.set_ylim(0, y_max)
 
         # SLO reference line & regions
-        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.6, zorder=4)
+        ax.axhline(3000, color="#dc2626", linestyle="--", linewidth=1.6, label="Target RTT SLO (3,000 ms)", zorder=4)
         ax.axhspan(0, 3000, color="#f0fdf4", alpha=0.35, zorder=0)
         ax.axhspan(3000, y_max, color="#fef2f2", alpha=0.35, zorder=0)
 
