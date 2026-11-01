@@ -90,6 +90,9 @@ class StaticPolicy(BasePolicy):
             estimated_mu_rps=17.0,
             metrics={
                 "p90_ms": slo_snapshot.p90_latency_ms,
+                "active_metric": getattr(slo_snapshot, "active_metric", "rtt"),
+                "rtt_p90_ms": getattr(slo_snapshot, "rtt_p90_ms", slo_snapshot.p90_latency_ms),
+                "ttft_p90_ms": getattr(slo_snapshot, "ttft_p90_ms", 0.0),
                 "chosen_nodes": chosen_nodes,
                 "node_breakdowns": node_breakdowns,
                 "workload_requests": workload.requests.to_dict(),

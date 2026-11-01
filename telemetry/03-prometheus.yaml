@@ -228,6 +228,43 @@ data:
                 (sum by (node, upf, pod) (envoy_http_downstream_rq_time_count{envoy_http_conn_manager_prefix=~"upf_.*"}) > 0)
               )
 
+          # Time-to-First-Token (TTFT) Recording Rules in ms (drops to 0 when idle)
+          - record: upf:ttft_ms:p90
+            expr: |
+              (
+                histogram_quantile(
+                  0.90,
+                  sum by (le, node, pod) (rate(vllm:time_to_first_token_seconds_bucket[30s]))
+                ) * 1000.0
+                and on(node, pod)
+                (sum by (node, pod) (rate(vllm:time_to_first_token_seconds_count[30s])) > 0)
+              )
+              or
+              (0 * sum by (node, pod) (vllm:time_to_first_token_seconds_count))
+
+          - record: upf:ttft_ms:p50
+            expr: |
+              (
+                histogram_quantile(
+                  0.50,
+                  sum by (le, node, pod) (rate(vllm:time_to_first_token_seconds_bucket[30s]))
+                ) * 1000.0
+                and on(node, pod)
+                (sum by (node, pod) (rate(vllm:time_to_first_token_seconds_count[30s])) > 0)
+              )
+              or
+              (0 * sum by (node, pod) (vllm:time_to_first_token_seconds_count))
+
+          - record: upf:ttft_ms:mean
+            expr: |
+              (
+                sum by (node, pod) (rate(vllm:time_to_first_token_seconds_sum[30s]))
+                /
+                (sum by (node, pod) (rate(vllm:time_to_first_token_seconds_count[30s])) > 0)
+              ) * 1000.0
+              or
+              (0 * sum by (node, pod) (vllm:time_to_first_token_seconds_count))
+
           # UE Request Arrival Rate lambda_n (req/s) forwarded to vLLM (15s sliding window; drops to 0 when idle)
           - record: upf:request_rate:lambda
             expr: |
@@ -448,6 +485,27 @@ data:
             target_label: node
           - source_labels: [__meta_kubernetes_pod_label_app]
             target_label: upf
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+
+      # Scrape vLLM Inference Endpoints on GPU-enabled pods in services namespace
+      - job_name: 'vllm-edge'
+        metrics_path: /metrics
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - services
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: vllm-edge-inference
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: (.+)
+            target_label: __address__
+            replacement: ${1}:8000
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
 ---

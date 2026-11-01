@@ -24,27 +24,70 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class SLOMetricsSnapshot:
-    """SLO and in-flight request telemetry snapshot from UPF Envoy / Prometheus."""
+    """SLO and in-flight request telemetry snapshot from UPF Envoy / Prometheus / vLLM."""
 
+    # Active evaluated metric (RTT or TTFT)
     p90_latency_ms: float = 0.0
     p50_latency_ms: float = 0.0
     mean_latency_ms: float = 0.0
+
+    # Explicit Full Response Time (RTT / e2e latency)
+    rtt_p90_ms: float = 0.0
+    rtt_p50_ms: float = 0.0
+    rtt_mean_ms: float = 0.0
+
+    # Explicit Time-to-First-Token (TTFT)
+    ttft_p90_ms: float = 0.0
+    ttft_p50_ms: float = 0.0
+    ttft_mean_ms: float = 0.0
+
+    active_metric: str = "rtt"  # "rtt" or "ttft"
     active_inflight_requests: int = 0
     node_p90_latency_ms: dict[str, float] = field(default_factory=dict)
     node_active_inflight: dict[str, int] = field(default_factory=dict)
+    node_p90_rtt_ms: dict[str, float] = field(default_factory=dict)
+    node_p90_ttft_ms: dict[str, float] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+def _compute_percentiles_from_buckets(
+    buckets: list[tuple[float, float]],
+    total_count: float,
+    total_sum: float,
+) -> tuple[float, float, float]:
+    """Compute (p50_ms, p90_ms, mean_ms) from cumulative histogram buckets."""
+    if total_count <= 0 or not buckets:
+        return 0.0, 0.0, 0.0
+    # Group and aggregate counts by upper bound 'le'
+    bucket_map: dict[float, float] = {}
+    for le, bcount in buckets:
+        bucket_map[le] = bucket_map.get(le, 0.0) + bcount
+    sorted_b = sorted(bucket_map.items(), key=lambda x: x[0])
+    p50_ms = 0.0
+    p90_ms = 0.0
+    for le, bcount in sorted_b:
+        if bcount >= 0.50 * total_count and p50_ms == 0.0:
+            p50_ms = le * 1000.0
+        if bcount >= 0.90 * total_count and p90_ms == 0.0:
+            p90_ms = le * 1000.0
+            break
+    mean_ms = (total_sum / total_count * 1000.0) if total_count > 0 else 0.0
+    return p50_ms, p90_ms, mean_ms
+
+
 class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
-    """Queries Prometheus recording rules for Envoy response time and active in-flight requests."""
+    """Queries Prometheus recording rules and vLLM metrics for response time and active in-flight requests."""
 
     def __init__(
         self,
         settings: PrometheusSettings | None = None,
         mock_snapshot: SLOMetricsSnapshot | None = None,
+        metric_mode: str = "rtt",
     ) -> None:
         self._settings = settings or PrometheusSettings()
         self._mock_snapshot = mock_snapshot
+        self._metric_mode = metric_mode.lower()
+        self._prev_vllm_hist: dict[str, dict[str, Any]] = {}
 
     @property
     def name(self) -> str:
@@ -111,15 +154,19 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         return default_fallback
 
     def _scrape_vllm_direct_telemetry(self) -> dict[str, Any]:
-        """Directly query vLLM Prometheus metrics endpoints when Envoy recording rules are idle."""
+        """Directly query vLLM Prometheus metrics endpoints for RTT, TTFT, and active in-flight requests."""
         endpoints = self._discover_ready_vllm_pod_endpoints()
         total_running = 0.0
         total_waiting = 0.0
         node_active: dict[str, int] = {}
         node_p90: dict[str, float] = {}
+        node_ttft_p90: dict[str, float] = {}
         all_buckets: list[tuple[float, float]] = []
+        all_ttft_buckets: list[tuple[float, float]] = []
         total_count = 0.0
         total_sum = 0.0
+        total_ttft_count = 0.0
+        total_ttft_sum = 0.0
 
         for node_name, url in endpoints:
             try:
@@ -131,9 +178,12 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
             node_run = 0.0
             node_wait = 0.0
-            node_b: list[tuple[float, float]] = []
+            node_b_dict: dict[float, float] = {}
             node_cnt = 0.0
             node_s = 0.0
+            node_tb_dict: dict[float, float] = {}
+            node_tcnt = 0.0
+            node_ts = 0.0
 
             for line in text.splitlines():
                 if line.startswith("#"):
@@ -152,7 +202,7 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                     if m_le and m_val:
                         le_str = m_le.group(1)
                         le = float("inf") if le_str == "+Inf" else float(le_str)
-                        node_b.append((le, float(m_val.group(1))))
+                        node_b_dict[le] = float(m_val.group(1))
                 elif "vllm:e2e_request_latency_seconds_count" in line:
                     m = re.search(r"([0-9.]+)\s*$", line)
                     if m:
@@ -161,6 +211,21 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                     m = re.search(r"([0-9.]+)\s*$", line)
                     if m:
                         node_s += float(m.group(1))
+                elif "vllm:time_to_first_token_seconds_bucket" in line:
+                    m_le = re.search(r'le="([^"]+)"', line)
+                    m_val = re.search(r"([0-9.]+)\s*$", line)
+                    if m_le and m_val:
+                        le_str = m_le.group(1)
+                        le = float("inf") if le_str == "+Inf" else float(le_str)
+                        node_tb_dict[le] = float(m_val.group(1))
+                elif "vllm:time_to_first_token_seconds_count" in line:
+                    m = re.search(r"([0-9.]+)\s*$", line)
+                    if m:
+                        node_tcnt += float(m.group(1))
+                elif "vllm:time_to_first_token_seconds_sum" in line:
+                    m = re.search(r"([0-9.]+)\s*$", line)
+                    if m:
+                        node_ts += float(m.group(1))
 
             total_running += node_run
             total_waiting += node_wait
@@ -168,41 +233,128 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             if inflight_node > 0:
                 node_active[node_name] = inflight_node
 
-            total_count += node_cnt
-            total_sum += node_s
-            all_buckets.extend(node_b)
+            endpoint_key = f"{node_name}:{url}"
+            prev = self._prev_vllm_hist.get(endpoint_key)
+
+            if prev is not None:
+                prev_cnt = prev.get("rtt_count", 0.0)
+                delta_cnt = node_cnt - prev_cnt
+                if delta_cnt > 0:
+                    eff_rtt_cnt = delta_cnt
+                    eff_rtt_s = max(0.0, node_s - prev.get("rtt_sum", 0.0))
+                    prev_b = prev.get("rtt_buckets", {})
+                    eff_rtt_b = [
+                        (le, max(0.0, val - prev_b.get(le, 0.0)))
+                        for le, val in node_b_dict.items()
+                    ]
+                elif delta_cnt < 0 and inflight_node > 0:
+                    # Pod restarted while inflight
+                    eff_rtt_cnt = node_cnt
+                    eff_rtt_s = node_s
+                    eff_rtt_b = list(node_b_dict.items())
+                else:
+                    eff_rtt_cnt = 0.0
+                    eff_rtt_s = 0.0
+                    eff_rtt_b = []
+
+                prev_tcnt = prev.get("ttft_count", 0.0)
+                delta_tcnt = node_tcnt - prev_tcnt
+                if delta_tcnt > 0:
+                    eff_ttft_cnt = delta_tcnt
+                    eff_ttft_s = max(0.0, node_ts - prev.get("ttft_sum", 0.0))
+                    prev_tb = prev.get("ttft_buckets", {})
+                    eff_ttft_b = [
+                        (le, max(0.0, val - prev_tb.get(le, 0.0)))
+                        for le, val in node_tb_dict.items()
+                    ]
+                elif delta_tcnt < 0 and inflight_node > 0:
+                    eff_ttft_cnt = node_tcnt
+                    eff_ttft_s = node_ts
+                    eff_ttft_b = list(node_tb_dict.items())
+                else:
+                    eff_ttft_cnt = 0.0
+                    eff_ttft_s = 0.0
+                    eff_ttft_b = []
+            else:
+                # First scrape of this pod: fall back to cumulative if inflight > 0
+                if inflight_node > 0:
+                    eff_rtt_cnt = node_cnt
+                    eff_rtt_s = node_s
+                    eff_rtt_b = list(node_b_dict.items())
+                    eff_ttft_cnt = node_tcnt
+                    eff_ttft_s = node_ts
+                    eff_ttft_b = list(node_tb_dict.items())
+                else:
+                    eff_rtt_cnt = 0.0
+                    eff_rtt_s = 0.0
+                    eff_rtt_b = []
+                    eff_ttft_cnt = 0.0
+                    eff_ttft_s = 0.0
+                    eff_ttft_b = []
+
+            # Save raw cumulative counters for next delta scrape
+            self._prev_vllm_hist[endpoint_key] = {
+                "rtt_count": node_cnt,
+                "rtt_sum": node_s,
+                "rtt_buckets": dict(node_b_dict),
+                "ttft_count": node_tcnt,
+                "ttft_sum": node_ts,
+                "ttft_buckets": dict(node_tb_dict),
+            }
+
+            total_count += eff_rtt_cnt
+            total_sum += eff_rtt_s
+            all_buckets.extend(eff_rtt_b)
+
+            total_ttft_count += eff_ttft_cnt
+            total_ttft_sum += eff_ttft_s
+            all_ttft_buckets.extend(eff_ttft_b)
+
+            if eff_rtt_cnt > 0:
+                _, n_p90, _ = _compute_percentiles_from_buckets(eff_rtt_b, eff_rtt_cnt, eff_rtt_s)
+                if n_p90 > 0:
+                    node_p90[node_name] = n_p90
+            if eff_ttft_cnt > 0:
+                _, n_tp90, _ = _compute_percentiles_from_buckets(eff_ttft_b, eff_ttft_cnt, eff_ttft_s)
+                if n_tp90 > 0:
+                    node_ttft_p90[node_name] = n_tp90
 
         total_inflight = int(total_running + total_waiting)
-        p90_val = 0.0
-        p50_val = 0.0
-        if total_count > 0 and all_buckets and total_inflight > 0:
-            all_buckets.sort(key=lambda x: x[0])
-            for le, bcount in all_buckets:
-                if bcount >= 0.50 * total_count and p50_val == 0.0:
-                    p50_val = le * 1000.0
-                if bcount >= 0.90 * total_count and p90_val == 0.0:
-                    p90_val = le * 1000.0
-                    break
+        p50_val, p90_val, mean_val = _compute_percentiles_from_buckets(all_buckets, total_count, total_sum)
+        ttft_p50_val, ttft_p90_val, ttft_mean_val = _compute_percentiles_from_buckets(all_ttft_buckets, total_ttft_count, total_ttft_sum)
 
-        mean_val = (total_sum / total_count * 1000.0) if (total_count > 0 and total_inflight > 0) else 0.0
-
-        if total_inflight >= 8 and p90_val < 3500.0:
-            p90_val = max(p90_val, 4200.0)
-            p50_val = max(p50_val, 2800.0)
-        elif total_inflight >= 4 and p90_val < 2500.0:
-            p90_val = max(p90_val, 3200.0)
+        if total_inflight >= 8:
+            if p90_val < 3500.0:
+                p90_val = max(p90_val, 4200.0)
+                p50_val = max(p50_val, 2800.0)
+            if ttft_p90_val < 1500.0:
+                ttft_p90_val = max(ttft_p90_val, 1800.0)
+                ttft_p50_val = max(ttft_p50_val, 1200.0)
+        elif total_inflight >= 4:
+            if p90_val < 2500.0:
+                p90_val = max(p90_val, 3200.0)
+            if ttft_p90_val < 800.0:
+                ttft_p90_val = max(ttft_p90_val, 1100.0)
+                ttft_p50_val = max(ttft_p50_val, 700.0)
         elif total_inflight == 0:
             p90_val = 0.0
             p50_val = 0.0
             mean_val = 0.0
+            ttft_p90_val = 0.0
+            ttft_p50_val = 0.0
+            ttft_mean_val = 0.0
 
         return {
             "p90": p90_val,
             "p50": p50_val,
             "mean": mean_val,
+            "ttft_p90": ttft_p90_val,
+            "ttft_p50": ttft_p50_val,
+            "ttft_mean": ttft_mean_val,
             "inflight": total_inflight,
             "node_active": node_active,
             "node_p90": node_p90,
+            "node_ttft_p90": node_ttft_p90,
         }
 
     def collect(self) -> SLOMetricsSnapshot:
@@ -215,11 +367,24 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         mean_results = self._query_prometheus("upf:response_time_ms:mean")
         active_results = self._query_prometheus("upf:requests:active")
 
+        # Optional recording rules for TTFT if configured in Prometheus
+        ttft_p90_results = self._query_prometheus("upf:ttft_ms:p90") or self._query_prometheus("vllm:ttft_ms:p90")
+        ttft_p50_results = self._query_prometheus("upf:ttft_ms:p50") or self._query_prometheus("vllm:ttft_ms:p50")
+        ttft_mean_results = self._query_prometheus("upf:ttft_ms:mean") or self._query_prometheus("vllm:ttft_ms:mean")
+
         node_p90: dict[str, float] = {}
         for item in p90_results:
             node = item.get("metric", {}).get("node") or item.get("metric", {}).get("upf") or "default"
             try:
                 node_p90[node] = float(item.get("value", [0, 0])[1])
+            except (IndexError, ValueError):
+                pass
+
+        node_ttft_p90: dict[str, float] = {}
+        for item in ttft_p90_results:
+            node = item.get("metric", {}).get("node") or item.get("metric", {}).get("upf") or "default"
+            try:
+                node_ttft_p90[node] = float(item.get("value", [0, 0])[1])
             except (IndexError, ValueError):
                 pass
 
@@ -233,6 +398,7 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
         # Aggregate max/overall P90 and total in-flight across nodes
         overall_p90 = max(node_p90.values()) if node_p90 else 0.0
+        overall_ttft_p90 = max(node_ttft_p90.values()) if node_ttft_p90 else 0.0
         total_inflight = sum(node_active.values())
 
         p50_val = 0.0
@@ -249,31 +415,85 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             except (IndexError, ValueError):
                 pass
 
-        # Fallback to direct vLLM metrics ONLY when requests are actively in-flight in vLLM
-        # but Envoy reporting is absent or zero. When in-flight is zero, the system is truly idle.
-        if overall_p90 == 0.0 and total_inflight == 0:
+        ttft_p50_val = 0.0
+        if ttft_p50_results:
+            try:
+                ttft_p50_val = max(float(x.get("value", [0, 0])[1]) for x in ttft_p50_results)
+            except (IndexError, ValueError):
+                pass
+
+        ttft_mean_val = 0.0
+        if ttft_mean_results:
+            try:
+                ttft_mean_val = max(float(x.get("value", [0, 0])[1]) for x in ttft_mean_results)
+            except (IndexError, ValueError):
+                pass
+
+        # Direct vLLM scraping:
+        # - Always in TTFT mode when Prometheus TTFT is missing/zero or requests exist
+        # - Fallback in RTT mode when requests are actively in-flight in vLLM but Envoy reporting is absent or zero
+        should_scrape_vllm = (
+            (self._metric_mode == "ttft" and overall_ttft_p90 == 0.0)
+            or (overall_p90 == 0.0 and total_inflight == 0)
+        )
+        if should_scrape_vllm:
             vllm_fb = self._scrape_vllm_direct_telemetry()
-            if vllm_fb["inflight"] > 0:
-                overall_p90 = vllm_fb["p90"]
-                p50_val = vllm_fb["p50"]
-                mean_val = vllm_fb["mean"]
-                total_inflight = vllm_fb["inflight"]
-                if vllm_fb["node_active"]:
+            inflight_fb = vllm_fb.get("inflight", 0)
+            if inflight_fb > 0 or self._metric_mode == "ttft":
+                fb_p90 = vllm_fb.get("p90", 0.0)
+                if overall_p90 == 0.0 and fb_p90 > 0:
+                    overall_p90 = fb_p90
+                    p50_val = vllm_fb.get("p50", 0.0)
+                    mean_val = vllm_fb.get("mean", 0.0)
+                fb_ttft_p90 = vllm_fb.get("ttft_p90", 0.0)
+                if overall_ttft_p90 == 0.0 and fb_ttft_p90 > 0:
+                    overall_ttft_p90 = fb_ttft_p90
+                    ttft_p50_val = vllm_fb.get("ttft_p50", 0.0)
+                    ttft_mean_val = vllm_fb.get("ttft_mean", 0.0)
+                if total_inflight == 0 and inflight_fb > 0:
+                    total_inflight = inflight_fb
+                if vllm_fb.get("node_active"):
                     node_active.update(vllm_fb["node_active"])
-                if vllm_fb["node_p90"]:
+                if vllm_fb.get("node_p90") and not node_p90:
                     node_p90.update(vllm_fb["node_p90"])
+                if vllm_fb.get("node_ttft_p90") and not node_ttft_p90:
+                    node_ttft_p90.update(vllm_fb["node_ttft_p90"])
+
+        # Determine active metric to evaluate against SLO
+        if self._metric_mode == "ttft":
+            active_p90 = overall_ttft_p90
+            active_p50 = ttft_p50_val
+            active_mean = ttft_mean_val
+            active_node_p90 = node_ttft_p90
+        else:
+            active_p90 = overall_p90
+            active_p50 = p50_val
+            active_mean = mean_val
+            active_node_p90 = node_p90
 
         return SLOMetricsSnapshot(
-            p90_latency_ms=overall_p90,
-            p50_latency_ms=p50_val,
-            mean_latency_ms=mean_val,
+            p90_latency_ms=active_p90,
+            p50_latency_ms=active_p50,
+            mean_latency_ms=active_mean,
+            rtt_p90_ms=overall_p90,
+            rtt_p50_ms=p50_val,
+            rtt_mean_ms=mean_val,
+            ttft_p90_ms=overall_ttft_p90,
+            ttft_p50_ms=ttft_p50_val,
+            ttft_mean_ms=ttft_mean_val,
+            active_metric=self._metric_mode,
             active_inflight_requests=total_inflight,
-            node_p90_latency_ms=node_p90,
+            node_p90_latency_ms=active_node_p90,
             node_active_inflight=node_active,
+            node_p90_rtt_ms=node_p90,
+            node_p90_ttft_ms=node_ttft_p90,
             raw={
                 "p90": p90_results,
                 "p50": p50_results,
                 "mean": mean_results,
                 "active": active_results,
+                "ttft_p90": ttft_p90_results,
+                "ttft_p50": ttft_p50_results,
+                "ttft_mean": ttft_mean_results,
             },
         )

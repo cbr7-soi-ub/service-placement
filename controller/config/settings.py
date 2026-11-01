@@ -144,7 +144,7 @@ class LMCacheSettings:
     registry_path: str | None = field(
         default_factory=lambda: os.getenv("LMCACHE_REGISTRY_PATH", None)
     )
-    chunk_size: int = 256
+    chunk_size: int = int(os.getenv("LMCACHE_CHUNK_SIZE", "128"))
     kv_bytes_per_token: int = 147456
     verify_timeout: float = 30.0
     cache_salt: str = ""
@@ -167,6 +167,7 @@ class ControllerSettings:
     kubernetes: KubernetesSettings = field(default_factory=KubernetesSettings)
     lmcache: LMCacheSettings = field(default_factory=LMCacheSettings)
     poll_interval_seconds: float = 10.0
+    metric_mode: str = "rtt"  # "rtt" or "ttft"
     # Hysteresis multiplier for rescheduling an already-placed workload
     reschedule_improvement_factor: float = 1.5
     # Scorer pipeline weights: 0.70 resource headroom, 0.30 UE mobility locality

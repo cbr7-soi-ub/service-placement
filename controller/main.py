@@ -152,6 +152,13 @@ class MECPlacementController:
 
             # Capture telemetry snapshot for experimental plotting
             pod_counts = {node.name: actual_pod_nodes.count(node.name) for node in nodes}
+            active_m = getattr(slo_snapshot, "active_metric", "rtt")
+            p90_active = round(float(getattr(slo_snapshot, "p90_latency_ms", 0.0)), 1)
+            rtt_p90 = round(float(getattr(slo_snapshot, "rtt_p90_ms", p90_active if active_m == "rtt" else 0.0)), 1)
+            ttft_p90 = round(float(getattr(slo_snapshot, "ttft_p90_ms", p90_active if active_m == "ttft" else 0.0)), 1)
+            rtt_p50 = round(float(getattr(slo_snapshot, "rtt_p50_ms", 0.0)), 1)
+            ttft_p50 = round(float(getattr(slo_snapshot, "ttft_p50_ms", 0.0)), 1)
+
             self._last_snapshot = {
                 "timestamp": time.time(),
                 "datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -176,7 +183,12 @@ class MECPlacementController:
                     for node in nodes
                 },
                 "slo": {
-                    "p90_ms": round(float(getattr(slo_snapshot, "p90_latency_ms", 0.0)), 1),
+                    "active_metric": active_m,
+                    "p90_ms": p90_active,
+                    "rtt_p90_ms": rtt_p90,
+                    "rtt_p50_ms": rtt_p50,
+                    "ttft_p90_ms": ttft_p90,
+                    "ttft_p50_ms": ttft_p50,
                     "inflight": int(getattr(slo_snapshot, "active_inflight_requests", 0)),
                 },
                 "mobility": {
@@ -184,6 +196,7 @@ class MECPlacementController:
                 },
                 "decision": {
                     "policy": policy_decision.policy_name,
+                    "active_metric": active_m,
                     "scale_direction": policy_decision.scale_direction,
                     "target_replicas": policy_decision.target_replicas,
                     "target_nodes": policy_decision.target_nodes,
@@ -256,6 +269,13 @@ class MECPlacementController:
             actual_pod_nodes = [decision.selected_node.name] if decision.selected_node else []
 
         pod_counts = {node.name: actual_pod_nodes.count(node.name) for node in nodes}
+        active_m = getattr(slo_snapshot, "active_metric", "rtt")
+        p90_active = round(float(getattr(slo_snapshot, "p90_latency_ms", 0.0)), 1)
+        rtt_p90 = round(float(getattr(slo_snapshot, "rtt_p90_ms", p90_active if active_m == "rtt" else 0.0)), 1)
+        ttft_p90 = round(float(getattr(slo_snapshot, "ttft_p90_ms", p90_active if active_m == "ttft" else 0.0)), 1)
+        rtt_p50 = round(float(getattr(slo_snapshot, "rtt_p50_ms", 0.0)), 1)
+        ttft_p50 = round(float(getattr(slo_snapshot, "ttft_p50_ms", 0.0)), 1)
+
         self._last_snapshot = {
             "timestamp": time.time(),
             "datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -280,7 +300,12 @@ class MECPlacementController:
                 for node in nodes
             },
             "slo": {
-                "p90_ms": round(float(getattr(slo_snapshot, "p90_latency_ms", 0.0)), 1),
+                "active_metric": active_m,
+                "p90_ms": p90_active,
+                "rtt_p90_ms": rtt_p90,
+                "rtt_p50_ms": rtt_p50,
+                "ttft_p90_ms": ttft_p90,
+                "ttft_p50_ms": ttft_p50,
                 "inflight": int(getattr(slo_snapshot, "active_inflight_requests", 0)),
             },
             "mobility": {
@@ -288,6 +313,7 @@ class MECPlacementController:
             },
             "decision": {
                 "policy": "pipeline",
+                "active_metric": active_m,
                 "scale_direction": "NONE",
                 "target_replicas": len(actual_pod_nodes),
                 "target_nodes": [decision.selected_node.name] if decision.selected_node else [],
@@ -412,6 +438,7 @@ class MECPlacementController:
                 import json
                 snapshot = dict(self._last_snapshot)
                 snapshot["iteration"] = iteration
+                telemetry_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(telemetry_path, "a", encoding="utf-8") as tf:
                     tf.write(json.dumps(snapshot) + "\n")
 
@@ -451,18 +478,20 @@ def build_default_controller(
     settings: ControllerSettings | None = None,
     mock_nodes: list[Node] | None = None,
     policy: BasePolicy | None = None,
+    metric_mode: str = "rtt",
 ) -> MECPlacementController:
     """Factory wiring all modular components via dependency injection."""
-    cfg = settings or ControllerSettings()
+    cfg = settings or ControllerSettings(metric_mode=metric_mode)
+    active_metric = getattr(cfg, "metric_mode", metric_mode)
 
     node_collector = PrometheusNodeCollector(
         settings=cfg.prometheus,
         mock_nodes=mock_nodes,
     )
     slo_collector = (
-        SLOCollector(mock_snapshot=SLOMetricsSnapshot())
+        SLOCollector(mock_snapshot=SLOMetricsSnapshot(), metric_mode=active_metric)
         if mock_nodes is not None
-        else SLOCollector(settings=cfg.prometheus)
+        else SLOCollector(settings=cfg.prometheus, metric_mode=active_metric)
     )
     mobility_collector = (
         MobilityCollector(mock_snapshot=MobilityMetricsSnapshot())
@@ -559,6 +588,9 @@ def print_policy_decision_summary(
     p90 = m.get("p90_ms", 0.0)
     slo = m.get("slo_target_ms", 3000.0)
     ratio = decision.latency_ratio
+    active_m = m.get("active_metric", "rtt").upper()
+    rtt_p90 = m.get("rtt_p90_ms", 0.0)
+    ttft_p90 = m.get("ttft_p90_ms", 0.0)
 
     if decision.policy_name == "gpu-hpa":
         avg_gpu = m.get("avg_gpu_util_pct", 0.0)
@@ -568,7 +600,7 @@ def print_policy_decision_summary(
         metric_str = f"GPU Target : {avg_gpu:.1f}/{tgt_gpu:.0f}% [{ratio:.2f}x] {gpu_badge}"
     else:
         slo_badge = "[OK]" if ratio <= 1.0 else "[SLO VIOLATION]"
-        metric_str = f"SLO Target : {p90:.1f}/{slo:.0f}ms [{ratio:.2f}x] {slo_badge}"
+        metric_str = f"SLO ({active_m}) : {p90:.1f}/{slo:.0f}ms [{ratio:.2f}x] {slo_badge}"
 
     inflight = m.get("inflight_total", 0)
     lam = m.get("total_lambda", 0.0)
@@ -583,6 +615,11 @@ def print_policy_decision_summary(
 
     print(_format_row([metric_str, traffic_str], w_stat))
     print(_format_row([model_str, rep_str], w_stat))
+
+    if rtt_p90 > 0 or ttft_p90 > 0:
+        telemetry_detail = f"Latency Split  : TTFT={ttft_p90:.1f}ms | RTT={rtt_p90:.1f}ms"
+        active_indicator = f"Active Metric  : {active_m} against SLO ({slo:.0f}ms)"
+        print(_format_row([telemetry_detail, active_indicator], w_stat))
     print(div_b)
 
     # 2. Hardware Telemetry & Baseline Headroom Table
@@ -1031,6 +1068,17 @@ def parse_args() -> argparse.Namespace:
         help="Timeout in seconds for LMCache prefetch and directory verification (default: 30.0)",
     )
     parser.add_argument(
+        "--metric",
+        choices=["rtt", "ttft"],
+        default="rtt",
+        help="Active SLO evaluation latency metric: 'rtt' (full response time) or 'ttft' (Time-to-First-Token) (default: 'rtt')",
+    )
+    parser.add_argument(
+        "--use-ttft",
+        action="store_true",
+        help="Run controller in TTFT mode (convenience flag equivalent to --metric ttft)",
+    )
+    parser.add_argument(
         "--initial-mu-rps",
         type=float,
         default=3.8,
@@ -1045,6 +1093,8 @@ def main() -> None:
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     )
     args = parse_args()
+    metric_mode = "ttft" if args.use_ttft else args.metric
+    logger.info("Operating SLO Latency Metric: %s (Target SLO: %.1fms)", metric_mode.upper(), args.slo_ms)
 
     enable_lmcache = args.enable_lmcache
     if args.policy == "gpu_hpa":
@@ -1083,6 +1133,7 @@ def main() -> None:
             verify_timeout=args.lmcache_verify_timeout,
         ),
         poll_interval_seconds=args.poll_interval,
+        metric_mode=metric_mode,
         resource_scorer_weight=args.resource_weight,
         locality_scorer_weight=args.locality_weight,
     )
@@ -1134,7 +1185,7 @@ def main() -> None:
     elif args.policy == "pipeline_only":
         policy = None
 
-    controller = build_default_controller(settings=settings, policy=policy)
+    controller = build_default_controller(settings=settings, policy=policy, metric_mode=metric_mode)
 
     if args.deschedule:
         logger.info("Executing on-demand descheduler run...")

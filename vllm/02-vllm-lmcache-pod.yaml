@@ -70,6 +70,10 @@ spec:
           value: "all"
         - name: LMCACHE_LOG_LEVEL
           value: "DEBUG"
+        - name: LMCACHE_CHUNK_SIZE
+          value: "128"
+        - name: LMCACHE_SAVE_DECODE_CACHE
+          value: "true"
         - name: POD_IP
           valueFrom:
             fieldRef:
@@ -90,6 +94,7 @@ spec:
               --port 6555 \
               --http-host 0.0.0.0 \
               --http-port 8080 \
+              --chunk-size 128 \
               --l1-size-gb 2 \
               --eviction-policy LRU \
               --instance-id "${POD_NAME}" \
@@ -144,6 +149,10 @@ spec:
           value: "1"
         - name: TRANSFORMERS_OFFLINE
           value: "1"
+        - name: LMCACHE_CHUNK_SIZE
+          value: "128"
+        - name: LMCACHE_SAVE_DECODE_CACHE
+          value: "true"
         command: ["/bin/bash", "-c"]
         args:
           - |
@@ -169,7 +178,9 @@ spec:
               "kv_load_failure_policy":"recompute",
               "kv_connector_extra_config":{
                 "lmcache.mp.host":"tcp://127.0.0.1",
-                "lmcache.mp.port":6555
+                "lmcache.mp.port":6555,
+                "lmcache.chunk_size":128,
+                "lmcache.save_decode_cache":true
               }
             }'
         ports:

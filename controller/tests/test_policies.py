@@ -515,6 +515,61 @@ class TestPolicies(unittest.TestCase):
         self.assertEqual(dec.target_replicas, 2)
         self.assertIn("Proactive queueing scale-up", dec.scale_reason)
 
+    def test_adaptive_policy_ttft_slo_evaluation(self) -> None:
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=1500.0,
+            startup_lag_sec=60.0,
+            cooldown_down_sec=90.0,
+            min_replicas=1,
+            max_replicas=3,
+            initial_mu_rps=3.8,
+        )
+        mobility = MobilityMetricsSnapshot(total_lambda=10.0)
+        # Snapshot in TTFT mode with TTFT breach (1800ms > 1500ms SLO)
+        slo_breach = SLOMetricsSnapshot(
+            p90_latency_ms=1800.0,
+            active_metric="ttft",
+            ttft_p90_ms=1800.0,
+            rtt_p90_ms=3600.0,
+            active_inflight_requests=25,
+        )
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_breach,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=["gnb-3"],
+        )
+        self.assertEqual(dec.scale_direction, "UP")
+        self.assertGreaterEqual(dec.target_replicas, 2)
+        self.assertEqual(dec.metrics.get("active_metric"), "ttft")
+        self.assertEqual(dec.metrics.get("ttft_p90_ms"), 1800.0)
+        self.assertEqual(dec.metrics.get("rtt_p90_ms"), 3600.0)
+        self.assertEqual(dec.metrics.get("slo_target_ms"), 1500.0)
+
+        # Snapshot within TTFT SLO (400ms <= 1500ms)
+        slo_ok = SLOMetricsSnapshot(
+            p90_latency_ms=400.0,
+            active_metric="ttft",
+            ttft_p90_ms=400.0,
+            rtt_p90_ms=2000.0,
+            active_inflight_requests=2,
+        )
+        dec_ok = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_ok,
+            mobility,
+            current_replicas=1,
+            pending_replicas=0,
+            current_nodes=["gnb-3"],
+        )
+        self.assertEqual(dec_ok.scale_direction, "NONE")
+        self.assertEqual(dec_ok.target_replicas, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

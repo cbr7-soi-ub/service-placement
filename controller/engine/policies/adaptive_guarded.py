@@ -437,6 +437,10 @@ class AdaptiveGuardedPolicy(BasePolicy):
                 "total_score": round(s, 3),
             }
 
+        active_metric = getattr(slo_snapshot, "active_metric", "rtt")
+        rtt_p90 = getattr(slo_snapshot, "rtt_p90_ms", p90 if active_metric == "rtt" else 0.0)
+        ttft_p90 = getattr(slo_snapshot, "ttft_p90_ms", p90 if active_metric == "ttft" else 0.0)
+
         return PolicyDecision(
             policy_name=self.name,
             target_replicas=target_replicas,
@@ -452,6 +456,10 @@ class AdaptiveGuardedPolicy(BasePolicy):
             deschedule_nodes=deschedule_candidates,
             metrics={
                 "p90_ms": p90,
+                "active_metric": active_metric,
+                "rtt_p90_ms": rtt_p90,
+                "ttft_p90_ms": ttft_p90,
+                "slo_target_ms": self._slo_target_ms,
                 "ratio": ratio,
                 "mu_hat_rps": round(self._mu_hat_rps, 2),
                 "mu_hat_tokens": round(self._mu_hat_tokens_sec, 1),

@@ -699,6 +699,119 @@ class TestSLOCollectorIdleSuppression(unittest.TestCase):
             self.assertEqual(snap.active_inflight_requests, 6)
             self.assertEqual(snap.node_active_inflight, {"gnb-2": 6})
 
+    def test_slo_collector_ttft_mode_active_metric(self) -> None:
+        from telemetry.slo_collector import SLOCollector
+        from unittest.mock import patch
+
+        collector = SLOCollector(metric_mode="ttft")
+        with patch.object(collector, "_query_prometheus", return_value=[]), \
+             patch.object(collector, "_scrape_vllm_direct_telemetry", return_value={
+                 "p90": 3200.0,
+                 "p50": 2100.0,
+                 "mean": 2000.0,
+                 "ttft_p90": 450.0,
+                 "ttft_p50": 120.0,
+                 "ttft_mean": 110.0,
+                 "inflight": 4,
+                 "node_active": {"gnb-3": 4},
+                 "node_p90": {"gnb-3": 3200.0},
+                 "node_ttft_p90": {"gnb-3": 450.0},
+             }):
+            snap = collector.collect()
+            # Active metric in TTFT mode is TTFT
+            self.assertEqual(snap.active_metric, "ttft")
+            self.assertEqual(snap.p90_latency_ms, 450.0)
+            self.assertEqual(snap.p50_latency_ms, 120.0)
+            self.assertEqual(snap.mean_latency_ms, 110.0)
+            # RTT metrics are also preserved
+            self.assertEqual(snap.rtt_p90_ms, 3200.0)
+            self.assertEqual(snap.rtt_p50_ms, 2100.0)
+            self.assertEqual(snap.ttft_p90_ms, 450.0)
+            self.assertEqual(snap.ttft_p50_ms, 120.0)
+            self.assertEqual(snap.node_p90_latency_ms, {"gnb-3": 450.0})
+            self.assertEqual(snap.node_p90_ttft_ms, {"gnb-3": 450.0})
+            self.assertEqual(snap.node_p90_rtt_ms, {"gnb-3": 3200.0})
+
+    def test_cli_ttft_argument_parsing(self) -> None:
+        import sys
+        from unittest.mock import patch
+        from main import parse_args
+
+        with patch.object(sys, "argv", ["main.py", "--metric", "ttft", "--slo-ms", "1500"]):
+            args = parse_args()
+            self.assertEqual(args.metric, "ttft")
+            self.assertFalse(args.use_ttft)
+            self.assertEqual(args.slo_ms, 1500.0)
+
+        with patch.object(sys, "argv", ["main.py", "--use-ttft", "--slo-ms", "500"]):
+            args = parse_args()
+            self.assertTrue(args.use_ttft)
+            self.assertEqual(args.slo_ms, 500.0)
+
+    def test_slo_collector_delta_scraping(self) -> None:
+        from telemetry.slo_collector import SLOCollector
+        from unittest.mock import patch, MagicMock
+        import io
+
+        collector = SLOCollector(metric_mode="ttft")
+        collector._discover_ready_vllm_pod_endpoints = MagicMock(
+            return_value=[("gnb-3", "http://10.42.2.10:8000/metrics")]
+        )
+
+        scrape_1_text = (
+            "vllm:num_requests_running 0.0\n"
+            "vllm:num_requests_waiting 0.0\n"
+            'vllm:e2e_request_latency_seconds_bucket{le="1.0"} 10.0\n'
+            'vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 10.0\n'
+            "vllm:e2e_request_latency_seconds_count 10.0\n"
+            "vllm:e2e_request_latency_seconds_sum 8.0\n"
+            'vllm:time_to_first_token_seconds_bucket{le="0.1"} 10.0\n'
+            'vllm:time_to_first_token_seconds_bucket{le="+Inf"} 10.0\n'
+            "vllm:time_to_first_token_seconds_count 10.0\n"
+            "vllm:time_to_first_token_seconds_sum 0.8\n"
+        )
+
+        scrape_2_text = (
+            "vllm:num_requests_running 1.0\n"
+            "vllm:num_requests_waiting 0.0\n"
+            'vllm:e2e_request_latency_seconds_bucket{le="1.0"} 12.0\n'
+            'vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 12.0\n'
+            "vllm:e2e_request_latency_seconds_count 12.0\n"
+            "vllm:e2e_request_latency_seconds_sum 9.6\n"
+            'vllm:time_to_first_token_seconds_bucket{le="0.1"} 11.0\n'
+            'vllm:time_to_first_token_seconds_bucket{le="0.2"} 12.0\n'
+            'vllm:time_to_first_token_seconds_bucket{le="+Inf"} 12.0\n'
+            "vllm:time_to_first_token_seconds_count 12.0\n"
+            "vllm:time_to_first_token_seconds_sum 1.05\n"
+        )
+
+        # Scrape 1: Idle pod (inflight=0). Ignores cumulative historical counts.
+        mock_resp_1 = MagicMock()
+        mock_resp_1.read.return_value = scrape_1_text.encode("utf-8")
+        mock_resp_1.__enter__.return_value = mock_resp_1
+
+        with patch("urllib.request.urlopen", return_value=mock_resp_1):
+            res1 = collector._scrape_vllm_direct_telemetry()
+            self.assertEqual(res1["inflight"], 0)
+            self.assertEqual(res1["ttft_p90"], 0.0)
+            self.assertEqual(res1["p90"], 0.0)
+            self.assertIn("gnb-3:http://10.42.2.10:8000/metrics", collector._prev_vllm_hist)
+
+        # Scrape 2: Active pod (inflight=1, delta_count=2 completed).
+        mock_resp_2 = MagicMock()
+        mock_resp_2.read.return_value = scrape_2_text.encode("utf-8")
+        mock_resp_2.__enter__.return_value = mock_resp_2
+
+        with patch("urllib.request.urlopen", return_value=mock_resp_2):
+            res2 = collector._scrape_vllm_direct_telemetry()
+            self.assertEqual(res2["inflight"], 1)
+            # Delta TTFT count is 2 (from 10 to 12). 1 request at <=0.1s, 1 request at <=0.2s.
+            # P90 of 2 requests = 0.2s * 1000 = 200 ms.
+            self.assertEqual(res2["ttft_p90"], 200.0)
+            self.assertEqual(res2["p90"], 1000.0)
+            self.assertEqual(res2["node_active"], {"gnb-3": 1})
+            self.assertEqual(res2["node_ttft_p90"], {"gnb-3": 200.0})
+
 
 if __name__ == "__main__":
     unittest.main()
