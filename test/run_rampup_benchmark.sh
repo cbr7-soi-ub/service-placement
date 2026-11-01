@@ -141,6 +141,6 @@ echo "   RAMP-UP BENCHMARK RUN COMPLETE!                                      "
 echo "   Results directory: ${RESULTS_DIR}"
 echo "========================================================================"
 echo "To generate the scalability and tail-latency comparison charts, run:"
-echo "   ${PYTHON_BIN} ${SCRIPT_DIR}/plot_rampup_scalability.py --results-dir ${RESULTS_DIR}"
+echo "   ${PYTHON_BIN} ${SCRIPT_DIR}/scripts/legacy_plotters/plot_rampup_scalability.py --results-dir ${RESULTS_DIR}"
 echo "========================================================================"
 
