@@ -204,9 +204,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 64
-                max_pending_requests: 32
-                max_requests: 64
+                max_connections: 6
+                max_pending_requests: 2
+                max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
             endpoints:
@@ -450,9 +450,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 64
-                max_pending_requests: 32
-                max_requests: 64
+                max_connections: 6
+                max_pending_requests: 2
+                max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
             endpoints:
@@ -697,9 +697,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 64
-                max_pending_requests: 32
-                max_requests: 64
+                max_connections: 6
+                max_pending_requests: 2
+                max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
             endpoints:
