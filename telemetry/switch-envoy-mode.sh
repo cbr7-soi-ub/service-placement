@@ -71,6 +71,19 @@ case "${MODE}" in
     echo "[✓] All UPF Envoys now operating in LOCALITY + SPILLOVER mode."
     ;;
 
+  strict_local|local|sl)
+    echo "========================================================================"
+    echo "  Applying UPF Envoy Mode: STRICT LOCAL BREAKOUT ONLY (Core, gnb-2, gnb-3)"
+    echo "========================================================================"
+    kubectl apply -f "${CONFIG_DIR}/upf-envoy-mode-local.yaml"
+    echo "[*] Restarting UPF Envoy pods on core-5g, gnb-2, and gnb-3..."
+    kubectl -n open5gs delete pod upf-0 upf-gnb-2-0 upf-gnb-3-0
+    echo "[*] Waiting for all UPF Envoy pods to become Ready..."
+    if ! kubectl -n open5gs wait --for=condition=Ready pod/upf-0 pod/upf-gnb-2-0 pod/upf-gnb-3-0 --timeout=90s; then
+      echo "[!] Warning: Some UPF Envoy pods did not report Ready within 90s (continuing to health check)..."
+    fi
+    echo "[✓] All UPF Envoys now operating in STRICT LOCAL mode."
+    ;;
   status)
     echo "========================================================================"
     echo "  CURRENT UPF ENVOY ROUTING STATUS"
@@ -91,12 +104,12 @@ case "${MODE}" in
     ;;
 
   help|-h|--help)
-    echo "Usage: $0 [roundrobin | spillover | status] [timeout_sec]"
+    echo "Usage: $0 [roundrobin | spillover | strict_local | status] [timeout_sec]"
     exit 0
     ;;
 
   *)
-    echo "Usage: $0 [roundrobin | spillover | status] [timeout_sec]"
+    echo "Usage: $0 [roundrobin | spillover | strict_local | status] [timeout_sec]"
     exit 1
     ;;
 esac

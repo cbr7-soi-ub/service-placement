@@ -1,0 +1,693 @@
+# ==============================================================================
+# UPF Envoy Configuration: Mode 3 - Strict Local Execution Only
+#
+# Routes traffic exclusively to the node-local GPU pod:
+#   - Primary: Node-Local GPU pod (via per-site Headless Service: 7 slots max)
+#   - No Remote Backhaul Spillover: Excess traffic is shed cleanly with HTTP 503
+# ==============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: upf-gnb-2-envoy-config
+  namespace: open5gs
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: listener_vllm_proxy
+          address:
+            socket_address:
+              address: 0.0.0.0
+              port_value: 8000
+          listener_filters:
+            - name: envoy.filters.listener.original_dst
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: upf_gnb_2_ingress
+                    use_remote_address: true
+                    xff_num_trusted_hops: 0
+                    generate_request_id: true
+                    stream_idle_timeout: 300s
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              timestamp: "%START_TIME%"
+                              upf_site: "gnb-2"
+                              ue_ip: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                              serving_gnb: "%REQ(X-SERVING-GNB)%"
+                              xff: "%REQ(X-FORWARDED-FOR)%"
+                              method: "%REQ(:METHOD)%"
+                              path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+                              status: "%RESPONSE_CODE%"
+                              total_duration_ms: "%DURATION%"
+                              upstream_ttfb_ms: "%RESPONSE_DURATION%"
+                              streaming_tx_ms: "%RESPONSE_TX_DURATION%"
+                              upstream_service_time_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+                              upstream_host: "%UPSTREAM_HOST%"
+                    route_config:
+                      name: vllm_route
+                      request_headers_to_add:
+                        - header:
+                            key: "x-ue-ip"
+                            value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upf-site"
+                            value: "gnb-2"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      response_headers_to_add:
+                        - header:
+                            key: "x-ue-ip"
+                            value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upf-site"
+                            value: "gnb-2"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-serving-gnb"
+                            value: "%REQ(X-SERVING-GNB)%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-host"
+                            value: "%UPSTREAM_HOST%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-cluster"
+                            value: "%UPSTREAM_CLUSTER%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      virtual_hosts:
+                        - name: vllm_backend
+                          domains: ["*"]
+                          virtual_clusters:
+                            - name: from_gnb_2
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-2"
+                            - name: from_gnb_3
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-3"
+                          routes:
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: vllm_local_primary
+                                timeout: 300s
+                                idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
+                    http_filters:
+                      - name: envoy.filters.http.lua
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                          default_source_code:
+                            inline_string: |
+                              local dnn_to_gnb = {
+                                gnb2 = "gnb-2",
+                                gnb3 = "gnb-3"
+                              }
+                              local last_fetch = 0
+                              local CACHE_TTL_SEC = 3
+
+                              local function extract_dnn_to_gnb(body)
+                                local map = {}
+                                for item in string.gmatch(body, '{"supi".-pdu_sessions_count') do
+                                  local gnb_id = string.match(item, '"gnb_id"%s*:%s*(%d+)')
+                                  if gnb_id then
+                                    for dnn in string.gmatch(item, '"dnn"%s*:%s*"([^"]+)"') do
+                                      if string.find(dnn, "gnb2") then
+                                        map["gnb2"] = "gnb-" .. gnb_id
+                                      elseif string.find(dnn, "gnb3") then
+                                        map["gnb3"] = "gnb-" .. gnb_id
+                                      end
+                                      map[dnn] = "gnb-" .. gnb_id
+                                    end
+                                  end
+                                end
+                                return map
+                              end
+
+                              function envoy_on_request(request_handle)
+                                local ue_ip = request_handle:headers():get("x-ue-ip")
+                                if not ue_ip or ue_ip == "" then
+                                  local downstream_ip = request_handle:streamInfo():downstreamRemoteAddress()
+                                  if downstream_ip then
+                                    ue_ip = string.match(downstream_ip, "^([^:]+)")
+                                  end
+                                end
+
+                                local now = os.time()
+                                if (now - last_fetch) > CACHE_TTL_SEC then
+                                  local headers, body = request_handle:httpCall(
+                                    "core_amf_cluster",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/ue-info",
+                                      [":authority"] = "10.34.211.140:9005"
+                                    },
+                                    "",
+                                    1000
+                                  )
+                                  if headers and headers[":status"] == "200" and body then
+                                    local new_map = extract_dnn_to_gnb(body)
+                                    if new_map["gnb2"] or new_map["gnb3"] then
+                                      for k, v in pairs(new_map) do
+                                        dnn_to_gnb[k] = v
+                                      end
+                                      last_fetch = now
+                                    end
+                                  end
+                                end
+
+                                local serving_gnb = "gnb-2"
+                                if ue_ip and string.match(ue_ip, "^10%.64%.") then
+                                  serving_gnb = dnn_to_gnb["gnb3"] or "gnb-3"
+                                elseif ue_ip and string.match(ue_ip, "^10%.63%.") then
+                                  serving_gnb = dnn_to_gnb["gnb2"] or "gnb-2"
+                                end
+
+                                request_handle:headers():add("x-serving-gnb", serving_gnb)
+                                request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+                              end
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+      clusters:
+        - name: vllm_local_primary
+          connect_timeout: 1s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 7
+                max_requests: 7
+                max_pending_requests: 2
+          load_assignment:
+            cluster_name: vllm_local_primary
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-gnb2.services.svc.cluster.local
+                          port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
+
+        - name: core_amf_cluster
+          connect_timeout: 1s
+          type: STATIC
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: core_amf_cluster
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: 10.34.211.140
+                          port_value: 9005
+
+    admin:
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 9901
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: upf-gnb-3-envoy-config
+  namespace: open5gs
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: listener_vllm_proxy
+          address:
+            socket_address:
+              address: 0.0.0.0
+              port_value: 8000
+          listener_filters:
+            - name: envoy.filters.listener.original_dst
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: upf_gnb_3_ingress
+                    use_remote_address: true
+                    xff_num_trusted_hops: 0
+                    generate_request_id: true
+                    stream_idle_timeout: 300s
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              timestamp: "%START_TIME%"
+                              upf_site: "gnb-3"
+                              ue_ip: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                              serving_gnb: "%REQ(X-SERVING-GNB)%"
+                              xff: "%REQ(X-FORWARDED-FOR)%"
+                              method: "%REQ(:METHOD)%"
+                              path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+                              status: "%RESPONSE_CODE%"
+                              total_duration_ms: "%DURATION%"
+                              upstream_ttfb_ms: "%RESPONSE_DURATION%"
+                              streaming_tx_ms: "%RESPONSE_TX_DURATION%"
+                              upstream_service_time_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+                              upstream_host: "%UPSTREAM_HOST%"
+                    route_config:
+                      name: vllm_route
+                      request_headers_to_add:
+                        - header:
+                            key: "x-ue-ip"
+                            value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upf-site"
+                            value: "gnb-3"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      response_headers_to_add:
+                        - header:
+                            key: "x-ue-ip"
+                            value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upf-site"
+                            value: "gnb-3"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-serving-gnb"
+                            value: "%REQ(X-SERVING-GNB)%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-host"
+                            value: "%UPSTREAM_HOST%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-cluster"
+                            value: "%UPSTREAM_CLUSTER%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      virtual_hosts:
+                        - name: vllm_backend
+                          domains: ["*"]
+                          virtual_clusters:
+                            - name: from_gnb_2
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-2"
+                            - name: from_gnb_3
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-3"
+                          routes:
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: vllm_local_primary
+                                timeout: 300s
+                                idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
+                    http_filters:
+                      - name: envoy.filters.http.lua
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                          default_source_code:
+                            inline_string: |
+                              local dnn_to_gnb = {
+                                gnb2 = "gnb-2",
+                                gnb3 = "gnb-3"
+                              }
+                              local last_fetch = 0
+                              local CACHE_TTL_SEC = 3
+
+                              local function extract_dnn_to_gnb(body)
+                                local map = {}
+                                for item in string.gmatch(body, '{"supi".-pdu_sessions_count') do
+                                  local gnb_id = string.match(item, '"gnb_id"%s*:%s*(%d+)')
+                                  if gnb_id then
+                                    for dnn in string.gmatch(item, '"dnn"%s*:%s*"([^"]+)"') do
+                                      if string.find(dnn, "gnb2") then
+                                        map["gnb2"] = "gnb-" .. gnb_id
+                                      elseif string.find(dnn, "gnb3") then
+                                        map["gnb3"] = "gnb-" .. gnb_id
+                                      end
+                                      map[dnn] = "gnb-" .. gnb_id
+                                    end
+                                  end
+                                end
+                                return map
+                              end
+
+                              function envoy_on_request(request_handle)
+                                local ue_ip = request_handle:headers():get("x-ue-ip")
+                                if not ue_ip or ue_ip == "" then
+                                  local downstream_ip = request_handle:streamInfo():downstreamRemoteAddress()
+                                  if downstream_ip then
+                                    ue_ip = string.match(downstream_ip, "^([^:]+)")
+                                  end
+                                end
+
+                                local now = os.time()
+                                if (now - last_fetch) > CACHE_TTL_SEC then
+                                  local headers, body = request_handle:httpCall(
+                                    "core_amf_cluster",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/ue-info",
+                                      [":authority"] = "10.34.211.140:9005"
+                                    },
+                                    "",
+                                    1000
+                                  )
+                                  if headers and headers[":status"] == "200" and body then
+                                    local new_map = extract_dnn_to_gnb(body)
+                                    if new_map["gnb2"] or new_map["gnb3"] then
+                                      for k, v in pairs(new_map) do
+                                        dnn_to_gnb[k] = v
+                                      end
+                                      last_fetch = now
+                                    end
+                                  end
+                                end
+
+                                local serving_gnb = "gnb-3"
+                                if ue_ip and string.match(ue_ip, "^10%.64%.") then
+                                  serving_gnb = dnn_to_gnb["gnb3"] or "gnb-3"
+                                elseif ue_ip and string.match(ue_ip, "^10%.63%.") then
+                                  serving_gnb = dnn_to_gnb["gnb2"] or "gnb-2"
+                                end
+
+                                request_handle:headers():add("x-serving-gnb", serving_gnb)
+                                request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+                              end
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+      clusters:
+        - name: vllm_local_primary
+          connect_timeout: 1s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 7
+                max_requests: 7
+                max_pending_requests: 2
+          load_assignment:
+            cluster_name: vllm_local_primary
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-gnb3.services.svc.cluster.local
+                          port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
+
+        - name: core_amf_cluster
+          connect_timeout: 1s
+          type: STATIC
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: core_amf_cluster
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: 10.34.211.140
+                          port_value: 9005
+
+    admin:
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 9901
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: upf-envoy-config
+  namespace: open5gs
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: listener_vllm_proxy
+          address:
+            socket_address:
+              address: 0.0.0.0
+              port_value: 8000
+          listener_filters:
+            - name: envoy.filters.listener.original_dst
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: upf_core_ingress
+                    use_remote_address: true
+                    xff_num_trusted_hops: 0
+                    generate_request_id: true
+                    stream_idle_timeout: 300s
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              timestamp: "%START_TIME%"
+                              upf_site: "core"
+                              ue_ip: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                              serving_gnb: "%REQ(X-SERVING-GNB)%"
+                              xff: "%REQ(X-FORWARDED-FOR)%"
+                              method: "%REQ(:METHOD)%"
+                              path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+                              status: "%RESPONSE_CODE%"
+                              total_duration_ms: "%DURATION%"
+                              upstream_ttfb_ms: "%RESPONSE_DURATION%"
+                              streaming_tx_ms: "%RESPONSE_TX_DURATION%"
+                              upstream_service_time_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+                              upstream_host: "%UPSTREAM_HOST%"
+                    route_config:
+                      name: vllm_route
+                      request_headers_to_add:
+                        - header:
+                            key: "x-ue-ip"
+                            value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upf-site"
+                            value: "core"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      response_headers_to_add:
+                        - header:
+                            key: "x-ue-ip"
+                            value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upf-site"
+                            value: "core"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-serving-gnb"
+                            value: "%REQ(X-SERVING-GNB)%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-host"
+                            value: "%UPSTREAM_HOST%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: "x-upstream-cluster"
+                            value: "%UPSTREAM_CLUSTER%"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      virtual_hosts:
+                        - name: vllm_backend
+                          domains: ["*"]
+                          virtual_clusters:
+                            - name: from_gnb_2
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-2"
+                            - name: from_gnb_3
+                              headers:
+                                - name: "x-serving-gnb"
+                                  string_match:
+                                    exact: "gnb-3"
+                          routes:
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: vllm_local_primary
+                                timeout: 300s
+                                idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
+                    http_filters:
+                      - name: envoy.filters.http.lua
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                          default_source_code:
+                            inline_string: |
+                              local dnn_to_gnb = {
+                                gnb2 = "gnb-2",
+                                gnb3 = "gnb-3"
+                              }
+                              local last_fetch = 0
+                              local CACHE_TTL_SEC = 3
+
+                              local function extract_dnn_to_gnb(body)
+                                local map = {}
+                                for item in string.gmatch(body, '{"supi".-pdu_sessions_count') do
+                                  local gnb_id = string.match(item, '"gnb_id"%s*:%s*(%d+)')
+                                  if gnb_id then
+                                    for dnn in string.gmatch(item, '"dnn"%s*:%s*"([^"]+)"') do
+                                      if string.find(dnn, "gnb2") then
+                                        map["gnb2"] = "gnb-" .. gnb_id
+                                      elseif string.find(dnn, "gnb3") then
+                                        map["gnb3"] = "gnb-" .. gnb_id
+                                      end
+                                      map[dnn] = "gnb-" .. gnb_id
+                                    end
+                                  end
+                                end
+                                return map
+                              end
+
+                              function envoy_on_request(request_handle)
+                                local ue_ip = request_handle:headers():get("x-ue-ip")
+                                if not ue_ip or ue_ip == "" then
+                                  local downstream_ip = request_handle:streamInfo():downstreamRemoteAddress()
+                                  if downstream_ip then
+                                    ue_ip = string.match(downstream_ip, "^([^:]+)")
+                                  end
+                                end
+
+                                local now = os.time()
+                                if (now - last_fetch) > CACHE_TTL_SEC then
+                                  local headers, body = request_handle:httpCall(
+                                    "core_amf_cluster",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/ue-info",
+                                      [":authority"] = "10.34.211.140:9005"
+                                    },
+                                    "",
+                                    1000
+                                  )
+                                  if headers and headers[":status"] == "200" and body then
+                                    local new_map = extract_dnn_to_gnb(body)
+                                    if new_map["gnb2"] or new_map["gnb3"] then
+                                      for k, v in pairs(new_map) do
+                                        dnn_to_gnb[k] = v
+                                      end
+                                      last_fetch = now
+                                    end
+                                  end
+                                end
+
+                                local serving_gnb = "core"
+                                if ue_ip and string.match(ue_ip, "^10%.64%.") then
+                                  serving_gnb = dnn_to_gnb["gnb3"] or "gnb-3"
+                                elseif ue_ip and string.match(ue_ip, "^10%.63%.") then
+                                  serving_gnb = dnn_to_gnb["gnb2"] or "gnb-2"
+                                end
+
+                                request_handle:headers():add("x-serving-gnb", serving_gnb)
+                                request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+                              end
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+      clusters:
+        - name: vllm_local_primary
+          connect_timeout: 1s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 7
+                max_requests: 7
+                max_pending_requests: 2
+          load_assignment:
+            cluster_name: vllm_local_primary
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-core5g.services.svc.cluster.local
+                          port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
+
+        - name: core_amf_cluster
+          connect_timeout: 1s
+          type: STATIC
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: core_amf_cluster
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: 10.34.211.140
+                          port_value: 9005
+
+    admin:
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 9901

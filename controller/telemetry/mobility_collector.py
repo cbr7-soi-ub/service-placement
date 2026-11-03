@@ -151,15 +151,14 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
                 node_lambda["core-5g"] = 0.0
                 total_lambda = sum(node_lambda.values())
             else:
-                # In 5G MEC, UEs attach to radio edge sites (gnb-2, gnb-3) and NEVER to core data center
+                # In 5G MEC, when traffic stops completely, report 0.0 req/s with neutral shares
                 shares["gnb-2"] = 0.50
                 shares["gnb-3"] = 0.50
                 shares["core-5g"] = 0.0
-                node_lambda["gnb-2"] = 2.0
-                node_lambda["gnb-3"] = 2.0
+                node_lambda["gnb-2"] = 0.0
+                node_lambda["gnb-3"] = 0.0
                 node_lambda["core-5g"] = 0.0
-                total_lambda = 4.0
-
+                total_lambda = 0.0
         return MobilityMetricsSnapshot(
             node_arrival_rates_lambda=node_lambda,
             total_lambda=total_lambda,

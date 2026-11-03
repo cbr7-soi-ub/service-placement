@@ -323,20 +323,8 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         p50_val, p90_val, mean_val = _compute_percentiles_from_buckets(all_buckets, total_count, total_sum)
         ttft_p50_val, ttft_p90_val, ttft_mean_val = _compute_percentiles_from_buckets(all_ttft_buckets, total_ttft_count, total_ttft_sum)
 
-        if total_inflight >= 8:
-            if p90_val < 3500.0:
-                p90_val = max(p90_val, 4200.0)
-                p50_val = max(p50_val, 2800.0)
-            if ttft_p90_val < 1500.0:
-                ttft_p90_val = max(ttft_p90_val, 1800.0)
-                ttft_p50_val = max(ttft_p50_val, 1200.0)
-        elif total_inflight >= 4:
-            if p90_val < 2500.0:
-                p90_val = max(p90_val, 3200.0)
-            if ttft_p90_val < 800.0:
-                ttft_p90_val = max(ttft_p90_val, 1100.0)
-                ttft_p50_val = max(ttft_p50_val, 700.0)
-        elif total_inflight == 0:
+        # Do not inject artificial latency floors; reflect true percentiles directly
+        if total_inflight == 0:
             p90_val = 0.0
             p50_val = 0.0
             mean_val = 0.0
@@ -372,6 +360,10 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         ttft_p50_results = self._query_prometheus("upf:ttft_ms:p50") or self._query_prometheus("vllm:ttft_ms:p50")
         ttft_mean_results = self._query_prometheus("upf:ttft_ms:mean") or self._query_prometheus("vllm:ttft_ms:mean")
 
+        active_results = self._query_prometheus("upf:requests:active")
+        envoy_pending_results = self._query_prometheus("sum(envoy_cluster_upstream_rq_pending_active)")
+        envoy_503_results = self._query_prometheus('sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[15s]))')
+
         node_p90: dict[str, float] = {}
         for item in p90_results:
             node = item.get("metric", {}).get("node") or item.get("metric", {}).get("upf") or "default"
@@ -379,7 +371,6 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                 node_p90[node] = float(item.get("value", [0, 0])[1])
             except (IndexError, ValueError):
                 pass
-
         node_ttft_p90: dict[str, float] = {}
         for item in ttft_p90_results:
             node = item.get("metric", {}).get("node") or item.get("metric", {}).get("upf") or "default"
@@ -400,6 +391,26 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         overall_p90 = max(node_p90.values()) if node_p90 else 0.0
         overall_ttft_p90 = max(node_ttft_p90.values()) if node_ttft_p90 else 0.0
         total_inflight = sum(node_active.values())
+
+        # Add Envoy pending queue requests to total in-flight
+        envoy_pending = 0
+        if envoy_pending_results:
+            try:
+                envoy_pending = int(float(envoy_pending_results[0].get("value", [0, 0])[1]))
+            except (IndexError, ValueError):
+                pass
+        total_inflight += max(0, envoy_pending)
+
+        # Check if Envoy is shedding requests due to saturation (503 rate > 0)
+        envoy_503_rate = 0.0
+        if envoy_503_results:
+            try:
+                envoy_503_rate = float(envoy_503_results[0].get("value", [0, 0])[1])
+            except (IndexError, ValueError):
+                pass
+        if envoy_503_rate > 0.05:
+            # Active shedding detected; ensure total_inflight reflects cluster saturation
+            total_inflight = max(total_inflight, 21)
 
         p50_val = 0.0
         if p50_results:

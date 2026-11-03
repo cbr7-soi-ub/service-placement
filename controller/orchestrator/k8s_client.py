@@ -1296,8 +1296,8 @@ class KubernetesPlacementClient:
 
         # Configure node placement so Kubernetes schedules pods specifically onto target_nodes
         # (e.g. ['gnb-2', 'gnb-3']) and prevents scheduling on non-target nodes (like core-5g).
-        # We apply this during scale UP when expanding to multi-node replicas, and only if the template does not already match.
-        if target_nodes and not template_matches_target and scale_direction == "UP" and target_replicas > 1:
+        # We apply this when expanding to multi-node replicas, or when scaling down to fewer nodes.
+        if target_nodes and not template_matches_target and target_replicas > 1:
             template_spec: dict[str, Any] = {
                 "nodeSelector": {
                     "hardware-type": "gpu",

@@ -100,8 +100,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
 
         # Observed completed throughput per ready replica
         observed_rps_per_replica = total_lambda / float(ready_replicas)
-        if 5.0 <= observed_rps_per_replica <= 50.0:
-            # Update EMA: mu_hat = beta * mu_hat + (1 - beta) * observed
+        if 1.0 <= observed_rps_per_replica <= 20.0:
             self._mu_hat_rps = (self._ema_beta * self._mu_hat_rps) + (
                 (1.0 - self._ema_beta) * observed_rps_per_replica
             )
@@ -137,11 +136,15 @@ class AdaptiveGuardedPolicy(BasePolicy):
             inflight=inflight,
         )
 
-        # Little's law knee estimate per replica: N_knee = mu_hat * W_slo
-        n_knee_per_replica = max(
-            10.0, self._mu_hat_rps * (self._slo_target_ms / 1000.0)
-        )
-        n_safe_per_replica = max(8.0, n_knee_per_replica * self._target_utilization)
+        # Little's law knee estimate per replica: N_knee = mu_hat * W_slo (calibrated to physical hardware)
+        knee_from_mu = self._mu_hat_rps * (self._slo_target_ms / 1000.0)
+        if self._mu_hat_rps <= 5.0:
+            # LLM decode regime: 7 slots physical capacity
+            n_knee_per_replica = 7.0
+            n_safe_per_replica = 6.0
+        else:
+            n_knee_per_replica = max(7.0, knee_from_mu)
+            n_safe_per_replica = max(6.0, n_knee_per_replica * self._target_utilization)
         inflight_per_replica = inflight / float(max(1, current_replicas))
 
         # Proactive Little's Law queue target based on active in-flight concurrency
@@ -162,6 +165,9 @@ class AdaptiveGuardedPolicy(BasePolicy):
         scale_direction = "NONE"
         scale_reason = "Operating within SLO boundaries."
         target_replicas = current_replicas + pending_replicas
+        # Unconditionally reset scale-down timer if load is high or queue requires current capacity
+        if ratio >= 0.60 or queue_target >= current_replicas:
+            self._last_scale_down_candidate_time = None
 
         # 2. Evaluate Scale-Up Conditions / Cold-Start Bootstrap
         time_since_last_action = now - self._last_scale_action_time

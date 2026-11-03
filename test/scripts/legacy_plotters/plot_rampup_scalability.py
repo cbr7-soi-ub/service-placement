@@ -102,9 +102,9 @@ def parse_workload_metrics_from_csv(csv_path: Path) -> dict[int, dict[str, Any]]
             try:
                 rtt = float(r.get("rtt_ms", 0.0))
                 ttft = float(r.get("ttft_ms", 0.0))
-                net = float(r.get("net_latency_ms", 20.0))
-                pref = float(r.get("prefill_ms", 40.0))
-
+                net = float(r.get("network_latency_ms", r.get("network_transport_ms", r.get("net_latency_ms", 20.0))))
+                server_ttft = float(r.get("server_ttft_ms", 0.0))
+                pref = server_ttft if server_ttft > 0 else 40.0
                 rtts.append(rtt)
                 ttfts.append(ttft)
                 decodes.append(max(0.0, rtt - ttft))

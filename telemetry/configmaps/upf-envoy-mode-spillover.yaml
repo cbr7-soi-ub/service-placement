@@ -1,13 +1,9 @@
 # ==============================================================================
 # UPF Envoy Configuration: Mode 2 - Locality-Preferred with Cluster Spillover
 #
-# Routes traffic through UPF Envoy with Prioritized Endpoints:
-#   - Priority 0: Node-Local GPU pod (via vllm-local; internalTrafficPolicy: Local)
-#   - Priority 1: Graceful Cluster Spillover (via vllm-service; internalTrafficPolicy: Cluster)
-#
-# When a local pod is present and healthy, 100% of traffic executes locally on the edge GPU.
-# When a local pod is absent (e.g. Baseline has no pod on gnb-3) or saturated/503,
-# Envoy automatically spills over to other available cluster pods across the 5G backhaul.
+# Routes traffic through UPF Envoy with Concurrency-Guarded Local Breakout:
+#   - Primary: Node-Local GPU pod (via per-site Headless Service: 7 slots max)
+#   - Spillover: Remote Backhaul pods (via remote site Headless Services: 0% self-loop)
 # ==============================================================================
 apiVersion: v1
 kind: ConfigMap
@@ -104,19 +100,32 @@ data:
                                     exact: "gnb-3"
                           routes:
                             - match:
-                                prefix: "/"
+                                path: "/health"
                               route:
-                                cluster: vllm_local_spillover
+                                cluster: vllm_local_primary
+                                timeout: 10s
+                            - match:
+                                prefix: "/"
+                                headers:
+                                  - name: "x-target-cluster"
+                                    string_match:
+                                      exact: "vllm_remote_backhaul"
+                              route:
+                                cluster: vllm_remote_backhaul
                                 timeout: 300s
                                 idle_timeout: 300s
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
-                                  retry_priority:
-                                    name: envoy.retry_priorities.previous_priorities
-                                    typed_config:
-                                      "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
-                                      update_frequency: 1
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: vllm_local_primary
+                                timeout: 300s
+                                idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
@@ -129,6 +138,11 @@ data:
                               }
                               local last_fetch = 0
                               local CACHE_TTL_SEC = 3
+
+                              local local_inflight = 0
+                              local local_healthy = true
+                              local last_health_check = 0
+                              local HEALTH_CHECK_INTERVAL = 2
 
                               local function extract_dnn_to_gnb(body)
                                 local map = {}
@@ -189,14 +203,55 @@ data:
 
                                 request_handle:headers():add("x-serving-gnb", serving_gnb)
                                 request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+
+                                local path = request_handle:headers():get(":path")
+                                if path == "/health" then
+                                  request_handle:headers():add("x-target-cluster", "vllm_local_primary")
+                                  return
+                                end
+
+                                if (now - last_health_check) >= HEALTH_CHECK_INTERVAL then
+                                  last_health_check = now
+                                  local h_headers, h_body = request_handle:httpCall(
+                                    "vllm_local_primary",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/health",
+                                      [":authority"] = "vllm-local-check"
+                                    },
+                                    "",
+                                    500
+                                  )
+                                  if h_headers and h_headers[":status"] == "200" then
+                                    local_healthy = true
+                                  else
+                                    local_healthy = false
+                                  end
+                                end
+
+                                if local_healthy and local_inflight < 7 then
+                                  local_inflight = local_inflight + 1
+                                  request_handle:headers():add("x-target-cluster", "vllm_local_primary")
+                                  request_handle:streamInfo():dynamicMetadata():set("envoy.lua", "routed_local", "true")
+                                else
+                                  request_handle:headers():add("x-target-cluster", "vllm_remote_backhaul")
+                                end
+                              end
+
+                              function envoy_on_response(response_handle)
+                                local meta = response_handle:streamInfo():dynamicMetadata():get("envoy.lua")
+                                if meta and meta["routed_local"] == "true" then
+                                  if local_inflight > 0 then
+                                    local_inflight = local_inflight - 1
+                                  end
+                                end
                               end
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
       clusters:
-        # Prioritized cluster: Priority 0 (Node-local GPU via vllm-local) -> Priority 1 (Cluster/Backhaul fallback via vllm-service)
-        - name: vllm_local_spillover
+        - name: vllm_local_primary
           connect_timeout: 1s
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
@@ -204,27 +259,17 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 6
-                max_pending_requests: 32
-                max_requests: 6
+                max_connections: 7
+                max_requests: 7
+                max_pending_requests: 2
           load_assignment:
-            cluster_name: vllm_local_spillover
+            cluster_name: vllm_local_primary
             endpoints:
-              # Priority 0: 100% Node-local execution via vllm-local (internalTrafficPolicy: Local)
-              - priority: 0
-                lb_endpoints:
+              - lb_endpoints:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-local.services.svc.cluster.local
-                          port_value: 8000
-              # Priority 1: Graceful Cluster / Backhaul fallback via vllm-service (internalTrafficPolicy: Cluster)
-              - priority: 1
-                lb_endpoints:
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-site-gnb2.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -234,7 +279,39 @@ data:
               http_health_check:
                 path: "/health"
 
-        # Cluster for 5G Core AMF ue-info lookup
+        - name: vllm_remote_backhaul
+          connect_timeout: 1s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 14
+                max_requests: 14
+                max_pending_requests: 4
+          load_assignment:
+            cluster_name: vllm_remote_backhaul
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-core5g.services.svc.cluster.local
+                          port_value: 8000
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-gnb3.services.svc.cluster.local
+                          port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
+
         - name: core_amf_cluster
           connect_timeout: 1s
           type: STATIC
@@ -350,19 +427,32 @@ data:
                                     exact: "gnb-3"
                           routes:
                             - match:
-                                prefix: "/"
+                                path: "/health"
                               route:
-                                cluster: vllm_local_spillover
+                                cluster: vllm_local_primary
+                                timeout: 10s
+                            - match:
+                                prefix: "/"
+                                headers:
+                                  - name: "x-target-cluster"
+                                    string_match:
+                                      exact: "vllm_remote_backhaul"
+                              route:
+                                cluster: vllm_remote_backhaul
                                 timeout: 300s
                                 idle_timeout: 300s
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
-                                  retry_priority:
-                                    name: envoy.retry_priorities.previous_priorities
-                                    typed_config:
-                                      "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
-                                      update_frequency: 1
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: vllm_local_primary
+                                timeout: 300s
+                                idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
@@ -375,6 +465,11 @@ data:
                               }
                               local last_fetch = 0
                               local CACHE_TTL_SEC = 3
+
+                              local local_inflight = 0
+                              local local_healthy = true
+                              local last_health_check = 0
+                              local HEALTH_CHECK_INTERVAL = 2
 
                               local function extract_dnn_to_gnb(body)
                                 local map = {}
@@ -435,14 +530,55 @@ data:
 
                                 request_handle:headers():add("x-serving-gnb", serving_gnb)
                                 request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+
+                                local path = request_handle:headers():get(":path")
+                                if path == "/health" then
+                                  request_handle:headers():add("x-target-cluster", "vllm_local_primary")
+                                  return
+                                end
+
+                                if (now - last_health_check) >= HEALTH_CHECK_INTERVAL then
+                                  last_health_check = now
+                                  local h_headers, h_body = request_handle:httpCall(
+                                    "vllm_local_primary",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/health",
+                                      [":authority"] = "vllm-local-check"
+                                    },
+                                    "",
+                                    500
+                                  )
+                                  if h_headers and h_headers[":status"] == "200" then
+                                    local_healthy = true
+                                  else
+                                    local_healthy = false
+                                  end
+                                end
+
+                                if local_healthy and local_inflight < 7 then
+                                  local_inflight = local_inflight + 1
+                                  request_handle:headers():add("x-target-cluster", "vllm_local_primary")
+                                  request_handle:streamInfo():dynamicMetadata():set("envoy.lua", "routed_local", "true")
+                                else
+                                  request_handle:headers():add("x-target-cluster", "vllm_remote_backhaul")
+                                end
+                              end
+
+                              function envoy_on_response(response_handle)
+                                local meta = response_handle:streamInfo():dynamicMetadata():get("envoy.lua")
+                                if meta and meta["routed_local"] == "true" then
+                                  if local_inflight > 0 then
+                                    local_inflight = local_inflight - 1
+                                  end
+                                end
                               end
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
       clusters:
-        # Prioritized cluster: Priority 0 (Node-local GPU via vllm-local) -> Priority 1 (Cluster/Backhaul fallback via vllm-service)
-        - name: vllm_local_spillover
+        - name: vllm_local_primary
           connect_timeout: 1s
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
@@ -450,27 +586,17 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 6
-                max_pending_requests: 32
-                max_requests: 6
+                max_connections: 7
+                max_requests: 7
+                max_pending_requests: 2
           load_assignment:
-            cluster_name: vllm_local_spillover
+            cluster_name: vllm_local_primary
             endpoints:
-              # Priority 0: 100% Node-local execution via vllm-local (internalTrafficPolicy: Local)
-              - priority: 0
-                lb_endpoints:
+              - lb_endpoints:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-local.services.svc.cluster.local
-                          port_value: 8000
-              # Priority 1: Graceful Cluster / Backhaul fallback via vllm-service (internalTrafficPolicy: Cluster)
-              - priority: 1
-                lb_endpoints:
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-site-gnb3.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -480,7 +606,39 @@ data:
               http_health_check:
                 path: "/health"
 
-        # Cluster for 5G Core AMF ue-info lookup
+        - name: vllm_remote_backhaul
+          connect_timeout: 1s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 14
+                max_requests: 14
+                max_pending_requests: 4
+          load_assignment:
+            cluster_name: vllm_remote_backhaul
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-core5g.services.svc.cluster.local
+                          port_value: 8000
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-gnb2.services.svc.cluster.local
+                          port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
+
         - name: core_amf_cluster
           connect_timeout: 1s
           type: STATIC
@@ -500,7 +658,6 @@ data:
         socket_address:
           address: 0.0.0.0
           port_value: 9901
-
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -597,19 +754,32 @@ data:
                                     exact: "gnb-3"
                           routes:
                             - match:
-                                prefix: "/"
+                                path: "/health"
                               route:
-                                cluster: vllm_local_spillover
+                                cluster: vllm_local_primary
+                                timeout: 10s
+                            - match:
+                                prefix: "/"
+                                headers:
+                                  - name: "x-target-cluster"
+                                    string_match:
+                                      exact: "vllm_remote_backhaul"
+                              route:
+                                cluster: vllm_remote_backhaul
                                 timeout: 300s
                                 idle_timeout: 300s
                                 retry_policy:
                                   retry_on: "503,connect-failure,refused-stream"
                                   num_retries: 2
-                                  retry_priority:
-                                    name: envoy.retry_priorities.previous_priorities
-                                    typed_config:
-                                      "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
-                                      update_frequency: 1
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: vllm_local_primary
+                                timeout: 300s
+                                idle_timeout: 300s
+                                retry_policy:
+                                  retry_on: "503,connect-failure,refused-stream"
+                                  num_retries: 2
                     http_filters:
                       - name: envoy.filters.http.lua
                         typed_config:
@@ -622,6 +792,11 @@ data:
                               }
                               local last_fetch = 0
                               local CACHE_TTL_SEC = 3
+
+                              local local_inflight = 0
+                              local local_healthy = true
+                              local last_health_check = 0
+                              local HEALTH_CHECK_INTERVAL = 2
 
                               local function extract_dnn_to_gnb(body)
                                 local map = {}
@@ -673,23 +848,64 @@ data:
                                   end
                                 end
 
-                                local serving_gnb = "gnb-3"
-                                if ue_ip and string.match(ue_ip, "^10%.63%.") then
-                                  serving_gnb = dnn_to_gnb["gnb2"] or "gnb-2"
-                                elseif ue_ip and string.match(ue_ip, "^10%.64%.") then
+                                local serving_gnb = "core"
+                                if ue_ip and string.match(ue_ip, "^10%.64%.") then
                                   serving_gnb = dnn_to_gnb["gnb3"] or "gnb-3"
+                                elseif ue_ip and string.match(ue_ip, "^10%.63%.") then
+                                  serving_gnb = dnn_to_gnb["gnb2"] or "gnb-2"
                                 end
 
                                 request_handle:headers():add("x-serving-gnb", serving_gnb)
                                 request_handle:headers():add("x-ue-ip", ue_ip or "unknown")
+
+                                local path = request_handle:headers():get(":path")
+                                if path == "/health" then
+                                  request_handle:headers():add("x-target-cluster", "vllm_local_primary")
+                                  return
+                                end
+
+                                if (now - last_health_check) >= HEALTH_CHECK_INTERVAL then
+                                  last_health_check = now
+                                  local h_headers, h_body = request_handle:httpCall(
+                                    "vllm_local_primary",
+                                    {
+                                      [":method"] = "GET",
+                                      [":path"] = "/health",
+                                      [":authority"] = "vllm-local-check"
+                                    },
+                                    "",
+                                    500
+                                  )
+                                  if h_headers and h_headers[":status"] == "200" then
+                                    local_healthy = true
+                                  else
+                                    local_healthy = false
+                                  end
+                                end
+
+                                if local_healthy and local_inflight < 7 then
+                                  local_inflight = local_inflight + 1
+                                  request_handle:headers():add("x-target-cluster", "vllm_local_primary")
+                                  request_handle:streamInfo():dynamicMetadata():set("envoy.lua", "routed_local", "true")
+                                else
+                                  request_handle:headers():add("x-target-cluster", "vllm_remote_backhaul")
+                                end
+                              end
+
+                              function envoy_on_response(response_handle)
+                                local meta = response_handle:streamInfo():dynamicMetadata():get("envoy.lua")
+                                if meta and meta["routed_local"] == "true" then
+                                  if local_inflight > 0 then
+                                    local_inflight = local_inflight - 1
+                                  end
+                                end
                               end
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
       clusters:
-        # Prioritized cluster: Priority 0 (Node-local GPU via vllm-local) -> Priority 1 (Cluster/Backhaul fallback via vllm-service)
-        - name: vllm_local_spillover
+        - name: vllm_local_primary
           connect_timeout: 1s
           type: STRICT_DNS
           lb_policy: ROUND_ROBIN
@@ -697,27 +913,17 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 6
-                max_pending_requests: 32
-                max_requests: 6
+                max_connections: 7
+                max_requests: 7
+                max_pending_requests: 2
           load_assignment:
-            cluster_name: vllm_local_spillover
+            cluster_name: vllm_local_primary
             endpoints:
-              # Priority 0: 100% Node-local execution via vllm-local (internalTrafficPolicy: Local)
-              - priority: 0
-                lb_endpoints:
+              - lb_endpoints:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-local.services.svc.cluster.local
-                          port_value: 8000
-              # Priority 1: Graceful Cluster / Backhaul fallback via vllm-service (internalTrafficPolicy: Cluster)
-              - priority: 1
-                lb_endpoints:
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-site-core5g.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -727,7 +933,39 @@ data:
               http_health_check:
                 path: "/health"
 
-        # Cluster for 5G Core AMF ue-info lookup
+        - name: vllm_remote_backhaul
+          connect_timeout: 1s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          dns_lookup_family: V4_ONLY
+          circuit_breakers:
+            thresholds:
+              - priority: DEFAULT
+                max_connections: 14
+                max_requests: 14
+                max_pending_requests: 4
+          load_assignment:
+            cluster_name: vllm_remote_backhaul
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-gnb2.services.svc.cluster.local
+                          port_value: 8000
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: vllm-site-gnb3.services.svc.cluster.local
+                          port_value: 8000
+          health_checks:
+            - timeout: 0.5s
+              interval: 2s
+              unhealthy_threshold: 1
+              healthy_threshold: 1
+              http_health_check:
+                path: "/health"
+
         - name: core_amf_cluster
           connect_timeout: 1s
           type: STATIC

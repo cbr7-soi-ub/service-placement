@@ -160,6 +160,8 @@ spec:
           - upf-core-envoy
           - --service-node
           - upf-core
+          - --concurrency
+          - "1"
         ports:
           - containerPort: 8000
             name: llm-proxy

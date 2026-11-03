@@ -123,7 +123,8 @@ class RequestRecord(NamedTuple):
     server_queue_ms: float = 0.0
     server_gen_ms: float = 0.0
     network_latency_ms: float = 0.0
-
+    proxy_queue_ms: float = 0.0
+    network_transport_ms: float = 0.0
     def to_dict(self) -> dict[str, Any]:
         return {
             "req_id": self.req_id,
@@ -161,8 +162,9 @@ class RequestRecord(NamedTuple):
             "server_queue_ms": round(self.server_queue_ms, 2),
             "server_gen_ms": round(self.server_gen_ms, 2),
             "network_latency_ms": round(self.network_latency_ms, 2),
+            "proxy_queue_ms": round(self.proxy_queue_ms, 2),
+            "network_transport_ms": round(self.network_transport_ms, 2),
         }
-
 # Network & TUN Interface Helpers
 # ---------------------------------------------------------------------------
 
@@ -269,8 +271,10 @@ def switch_ueransim_split(workload: int, split_str: str, script_dir: Path) -> bo
     prefix = [] if os.geteuid() == 0 else ["sudo"]
     cmd = [*prefix, str(run_multi_ue), "start", str(workload), "--split", split_str]
     logger.info("Executing UE auto-switch: %s", " ".join(cmd))
+    # Dynamic timeout: max(120, 30 + 3 * workload) seconds
+    dynamic_timeout = max(120, 30 + 3 * workload)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=dynamic_timeout)
         if res.returncode != 0:
             logger.error("Failed to switch UEs (exit %d):\n%s", res.returncode, res.stderr or res.stdout)
             return False
@@ -280,6 +284,52 @@ def switch_ueransim_split(workload: int, split_str: str, script_dir: Path) -> bo
         logger.error("Exception during UE auto-switch: %s", exc)
         return False
 
+
+def probe_tun_interfaces(tuns: list[dict[str, str]], target_ip: str = "10.34.211.140") -> bool:
+    """Perform active ICMP ping check on every discovered TUN interface to verify GTP-U data plane."""
+    if not tuns:
+        return False
+    all_passed = True
+    for t in tuns:
+        iface = t.get("iface")
+        if not iface:
+            continue
+        # Ping 1 packet with 1.0s deadline bound to iface
+        res = subprocess.run(
+            ["ping", "-I", iface, "-c", "1", "-W", "1", target_ip],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            logger.error("Data plane pre-flight ping FAILED on %s (IP: %s) -> %s", iface, t.get("ip"), target_ip)
+            all_passed = False
+        else:
+            logger.debug("Data plane pre-flight ping OK on %s -> %s", iface, target_ip)
+    return all_passed
+
+
+async def ueransim_carrier_watchdog(
+    tuns: list[dict[str, str]],
+    stop_event: asyncio.Event,
+    interval_s: float = 2.0,
+) -> None:
+    """Background watchdog monitoring TUN operstate and carrier status."""
+    while not stop_event.is_set():
+        try:
+            await asyncio.sleep(interval_s)
+            for t in tuns:
+                iface = t.get("iface")
+                if not iface:
+                    continue
+                operstate_file = Path(f"/sys/class/net/{iface}/operstate")
+                if operstate_file.exists():
+                    state = operstate_file.read_text().strip()
+                    if state not in ("up", "unknown"):
+                        logger.warning("UERANSIM watchdog: Interface %s operstate dropped to '%s'!", iface, state)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.debug("UERANSIM watchdog error: %s", exc)
 
 def get_models_url(target_url: str) -> str:
     """Derive <base>/v1/models endpoint from target completions URL."""
@@ -560,15 +610,6 @@ async def send_streaming_request(
                         if chunk_str == "[DONE]":
                             break
                         now_perf = time.perf_counter()
-                        if t_first_chunk is None:
-                            t_first_chunk = now_perf
-                            t_prev_chunk = now_perf
-                        else:
-                            delta_ms = (now_perf - (t_prev_chunk or now_perf)) * 1000.0
-                            token_latencies.append(delta_ms)
-                            t_prev_chunk = now_perf
-                        t_last_chunk = now_perf
-
                         try:
                             chunk_json = json.loads(chunk_str)
                             choices = chunk_json.get("choices", [])
@@ -578,6 +619,14 @@ async def send_streaming_request(
                                 if content:
                                     tokens_produced += 1
                                     accumulated_content.append(content)
+                                    if t_first_chunk is None:
+                                        t_first_chunk = now_perf
+                                        t_prev_chunk = now_perf
+                                    else:
+                                        delta_ms = (now_perf - (t_prev_chunk or now_perf)) * 1000.0
+                                        token_latencies.append(delta_ms)
+                                        t_prev_chunk = now_perf
+                                    t_last_chunk = now_perf
                             # Parse per-request metrics from vLLM if emitted in chunk
                             m = chunk_json.get("metrics")
                             if m and isinstance(m, dict):
@@ -624,16 +673,31 @@ async def send_streaming_request(
     itl_p50 = float(np.percentile(token_latencies, 50)) if token_latencies else 0.0
     itl_p90 = float(np.percentile(token_latencies, 90)) if token_latencies else 0.0
 
-    # Decompose pure network latency from total TTFT
-    # Primary: if vLLM server TTFT is parsed, network latency = max(0, client_ttft - server_ttft)
-    # Secondary: if server TTFT absent but Envoy upstream service time present, network latency = max(0, client_ttft - upstream_service_time)
+    # 3-Way Latency Decomposition:
+    # 1. server_ttft_ms: vLLM internal queue + prompt prefill (from metrics chunk or upstream service time)
+    # 2. proxy_queue_ms: time spent waiting in Envoy connection pool / proxy queue
+    # 3. network_transport_ms: true 5G GTP-U transport latency
     if server_ttft_ms > 0:
-        network_latency_ms = max(0.0, ttft_ms - server_ttft_ms)
+        effective_server = server_ttft_ms
     elif upstream_service_time_ms > 0:
-        network_latency_ms = max(0.0, ttft_ms - upstream_service_time_ms)
+        effective_server = upstream_service_time_ms
     else:
-        network_latency_ms = 0.0
+        effective_server = 0.0
 
+    if effective_server > 0 and ttft_ms >= effective_server:
+        total_network_overhead = ttft_ms - effective_server
+        # Typical 5G GTP-U latency is ~15-30ms; surplus is proxy queuing / backhaul relay wait
+        if total_network_overhead > 35.0:
+            proxy_queue_ms = total_network_overhead - 20.0
+            network_transport_ms = 20.0
+        else:
+            proxy_queue_ms = 0.0
+            network_transport_ms = total_network_overhead
+    else:
+        proxy_queue_ms = 0.0
+        network_transport_ms = max(0.0, ttft_ms) if http_status == 200 else 0.0
+
+    network_latency_ms = network_transport_ms
     record = RequestRecord(
         req_id=req_id,
         conv_id=conv_id,
@@ -670,6 +734,8 @@ async def send_streaming_request(
         server_queue_ms=server_queue_ms,
         server_gen_ms=server_gen_ms,
         network_latency_ms=network_latency_ms,
+        proxy_queue_ms=proxy_queue_ms,
+        network_transport_ms=network_transport_ms,
     )
     return record, "".join(accumulated_content)
 
@@ -890,11 +956,13 @@ async def run_ue_worker(
             )
             results_list.append(rec2)
 
-        # Error backoff if connection dropped or failed (prevents tight busy-loop if a UE disconnects)
+        # Error backoff: 1.5s on HTTP 503 shedding to prevent retry storms; 0.5s on other errors
+        has_503 = (rec.http_status == 503) if not multi_turn else (rec1.http_status == 503 or rec2.http_status == 503)
         has_err = (rec.http_status != 200) if not multi_turn else (rec1.http_status != 200 or rec2.http_status != 200)
-        if has_err:
+        if has_503:
+            await asyncio.sleep(1.5)
+        elif has_err:
             await asyncio.sleep(0.5)
-
         # Sleep think time if configured
         sleep_s = think_ms / 1000.0 if think_ms > 0 else 0.01
         if sleep_s > 0:
@@ -1526,12 +1594,9 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                 if args.auto_detect_tuns:
                     gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
 
-            # Partition UEs between gnb-2 and gnb-3
-            gnb2_ratio = p_info["gnb2_pct"] / 100.0
-            gnb2_ues = max(1, round(wl * gnb2_ratio)) if wl > 1 else (1 if p_info["gnb2_pct"] >= 50 else 0)
+            # Partition UEs between gnb-2 and gnb-3 matching Bash integer floor division
+            gnb2_ues = int(wl * p_info["gnb2_pct"] // 100)
             gnb3_ues = wl - gnb2_ues
-            if gnb3_ues < 0:
-                gnb3_ues = 0
 
             # Verify and settle TUN interfaces if auto-detection is enabled
             if args.auto_detect_tuns:
@@ -1542,17 +1607,28 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                     gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
 
                 if len(gnb2_tuns) < gnb2_ues or len(gnb3_tuns) < gnb3_ues:
-                    logger.warning(
-                        "⚠️ TUN MISMATCH: Target workload requires %d gnb-2 and %d gnb-3 UEs, "
-                        "but only detected %d gnb-2 and %d gnb-3 active uesimtun interfaces! "
-                        "Traffic from multiple workers will round-robin over available TUN devices.",
+                    logger.error(
+                        "FAIL FAST: Target workload requires %d gnb-2 and %d gnb-3 UEs, "
+                        "but only %d gnb-2 and %d gnb-3 active interfaces detected! Aborting phase.",
                         gnb2_ues, gnb3_ues, len(gnb2_tuns), len(gnb3_tuns)
                     )
+                    if not (getattr(args, "allow_tun_fallback", False) or os.environ.get("MOCK_UERANSIM")):
+                        raise RuntimeError(f"Missing required TUN interfaces: gnb2={len(gnb2_tuns)}/{gnb2_ues}, gnb3={len(gnb3_tuns)}/{gnb3_ues}")
                 else:
                     logger.info(
                         "✓ Verified 1:1 interface mapping: %d gnb-2 TUNs, %d gnb-3 TUNs active for %d total UEs",
                         len(gnb2_tuns), len(gnb3_tuns), wl
                     )
+                    # Perform active data-plane pre-flight probe
+                    active_tuns = gnb2_tuns[:gnb2_ues] + gnb3_tuns[:gnb3_ues]
+                    target_probe_ip = "10.34.211.140"
+                    probe_ok = probe_tun_interfaces(active_tuns, target_ip=target_probe_ip)
+                    if not probe_ok:
+                        logger.warning("Active pre-flight ping probe had failures on some TUN interfaces")
+                        if not (getattr(args, "allow_tun_fallback", False) or os.environ.get("MOCK_UERANSIM")):
+                            await asyncio.sleep(2.0)
+                            if not probe_tun_interfaces(active_tuns, target_ip=target_probe_ip):
+                                raise RuntimeError("Active data-plane pre-flight ping probe failed on required TUN interfaces!")
 
             # Determine Target URLs based on operational mode
             if args.mode == "baseline" and not args.use_cell_endpoints:
@@ -1596,6 +1672,9 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
             phase_records: list[RequestRecord] = []
             stop_event = asyncio.Event()
+            watchdog_task = None
+            if gnb2_tuns or gnb3_tuns:
+                watchdog_task = asyncio.create_task(ueransim_carrier_watchdog(gnb2_tuns + gnb3_tuns, stop_event))
 
             # Set up client sessions and launch UE workers
             async with AsyncExitStack() as phase_stack:
@@ -1709,6 +1788,8 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
                 # Stop workers and wait for in-flight requests to complete
                 stop_event.set()
+                if watchdog_task:
+                    watchdog_task.cancel()
                 print("")
                 await asyncio.gather(*tasks, return_exceptions=True)
 

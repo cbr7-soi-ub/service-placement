@@ -134,6 +134,8 @@ spec:
             - upf-gnb-3-envoy
             - --service-node
             - upf-gnb-3
+            - --concurrency
+            - "1"
           image: docker.io/envoyproxy/envoy:v1.31-latest
           imagePullPolicy: IfNotPresent
           name: envoy

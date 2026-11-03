@@ -259,7 +259,7 @@ def plot_16_pod_placement_stacked_bars(
                  fontsize=8.0, fontweight="bold", color="#1e293b")
 
     ax1.set_ylabel("Active Pod Replicas", fontweight="bold")
-    ax1.set_title("[Panel A: Baseline Placement (Kubernetes Default HPA) - Frozen at 1 Replica on core-5g]",
+    ax1.set_title("[Panel A: Baseline Placement (Kubernetes GPU HPA)]",
                   fontweight="bold", fontsize=11.5)
     ax1.set_ylim(0, 4.2)
     ax1.set_yticks([0, 1, 2, 3, 4])

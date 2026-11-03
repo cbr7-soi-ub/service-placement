@@ -737,6 +737,89 @@ class TestPolicies(unittest.TestCase):
         )
         self.assertEqual(dec_ok.scale_direction, "NONE")
         self.assertEqual(dec_ok.target_replicas, 1)
+    def test_adaptive_guarded_resets_scale_down_timer_when_overloaded_at_max_replicas(self) -> None:
+        """_last_scale_down_candidate_time must be reset when ratio >= 0.60 or when overloaded at max replicas."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=1000.0,
+            startup_lag_sec=10.0,
+            cooldown_down_sec=90.0,
+            min_replicas=1,
+            max_replicas=3,
+            initial_mu_rps=3.8,
+        )
+        mobility = MobilityMetricsSnapshot(total_lambda=1.0)
+        # Arm scale-down candidate with low load (P90 = 200ms < 600ms)
+        slo_low = SLOMetricsSnapshot(p90_latency_ms=200.0, active_inflight_requests=1)
+        dec_low = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_low,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-3"],
+        )
+        self.assertIsNotNone(policy._last_scale_down_candidate_time)
+
+        # Overload at max replicas (3 replicas, P90 = 2500ms > 1000ms, inflight = 21)
+        slo_overload = SLOMetricsSnapshot(p90_latency_ms=2500.0, active_inflight_requests=21)
+        dec_overload = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_overload,
+            mobility,
+            current_replicas=3,
+            pending_replicas=0,
+            current_nodes=["core-5g", "gnb-2", "gnb-3"],
+        )
+        # Timer must be wiped to None!
+        self.assertIsNone(policy._last_scale_down_candidate_time)
+        self.assertEqual(dec_overload.scale_direction, "NONE")
+        self.assertIn("already at max replicas", dec_overload.scale_reason)
+
+    def test_adaptive_guarded_scales_down_under_zero_traffic(self) -> None:
+        """AdaptiveGuardedPolicy allows 3 -> 2 -> 1 scale-down under 0.0 req/s traffic after cooldown."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=1000.0,
+            startup_lag_sec=10.0,
+            cooldown_down_sec=10.0,
+            min_replicas=1,
+            max_replicas=3,
+            initial_mu_rps=3.8,
+        )
+        # Zero traffic reported by MobilityCollector
+        mobility_zero = MobilityMetricsSnapshot(
+            total_lambda=0.0,
+            node_arrival_rates_lambda={"gnb-2": 0.0, "gnb-3": 0.0, "core-5g": 0.0},
+        )
+        slo_idle = SLOMetricsSnapshot(p90_latency_ms=0.0, active_inflight_requests=0)
+
+        # First call arms scale-down timer
+        dec1 = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_idle,
+            mobility_zero,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-3"],
+        )
+        self.assertEqual(dec1.scale_direction, "NONE")
+        self.assertIsNotNone(policy._last_scale_down_candidate_time)
+
+        # Fast forward time beyond cooldown
+        policy._last_scale_down_candidate_time -= 15.0
+        dec2 = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_idle,
+            mobility_zero,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-3"],
+        )
+        self.assertEqual(dec2.scale_direction, "DOWN")
+        self.assertEqual(dec2.target_replicas, 1)
 
 
 if __name__ == "__main__":
