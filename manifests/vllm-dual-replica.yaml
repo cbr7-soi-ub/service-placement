@@ -168,7 +168,7 @@ spec:
               --enforce-eager \
               --gpu-memory-utilization 0.40 \
               --max-model-len 4096 \
-              --max-num-seqs 6 \
+              --max-num-seqs 7 \
               --enable-per-request-metrics \
               --no-enable-prefix-caching \
               --kv-transfer-config \

@@ -923,8 +923,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cooldown-down",
         type=float,
-        default=90.0,
-        help="Scale-down stabilization cooldown window in seconds (default: 90.0s)",
+        default=180.0,
+        help="Scale-down stabilization cooldown window in seconds (default: 180.0s)",
     )
     parser.add_argument(
         "--max-replicas",

@@ -295,6 +295,38 @@ class TestPolicies(unittest.TestCase):
         self.assertIn("DESCHEDULER", dec.placement_reason)
         self.assertIn("gnb-2", dec.placement_reason)
 
+
+    def test_adaptive_guarded_scale_down_requires_capacity_headroom(self) -> None:
+        """Retain replicas when demand fits nominal reduced capacity but lacks safety headroom."""
+        policy = AdaptiveGuardedPolicy(
+            slo_target_ms=2000.0,
+            startup_lag_sec=0.0,
+            cooldown_down_sec=0.0,
+            min_replicas=1,
+            max_replicas=2,
+            initial_mu_rps=10.0,
+        )
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-3": 6.0},
+            total_lambda=6.0,
+        )
+        slo_low = SLOMetricsSnapshot(p90_latency_ms=400.0, active_inflight_requests=1)
+        policy._last_scale_down_candidate_time = time.time() - 10.0
+
+        dec = policy.evaluate(
+            self.cluster_state,
+            self.workload,
+            slo_low,
+            mobility,
+            current_replicas=2,
+            pending_replicas=0,
+            current_nodes=["gnb-2", "gnb-3"],
+        )
+
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertEqual(dec.target_replicas, 2)
+        self.assertIn("lacks 30% headroom", dec.scale_reason)
+
     def test_adaptive_guarded_cold_start_bootstrap(self) -> None:
         """When 0 replicas are running (e.g. initial deployment replicas: 0), policy bootstraps to min_replicas."""
         policy = AdaptiveGuardedPolicy(

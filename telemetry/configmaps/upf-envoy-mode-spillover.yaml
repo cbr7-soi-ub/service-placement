@@ -205,7 +205,7 @@ data:
             thresholds:
               - priority: DEFAULT
                 max_connections: 6
-                max_pending_requests: 2
+                max_pending_requests: 32
                 max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
@@ -451,7 +451,7 @@ data:
             thresholds:
               - priority: DEFAULT
                 max_connections: 6
-                max_pending_requests: 2
+                max_pending_requests: 32
                 max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover
@@ -698,7 +698,7 @@ data:
             thresholds:
               - priority: DEFAULT
                 max_connections: 6
-                max_pending_requests: 2
+                max_pending_requests: 32
                 max_requests: 6
           load_assignment:
             cluster_name: vllm_local_spillover

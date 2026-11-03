@@ -37,7 +37,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         self,
         slo_target_ms: float = 3000.0,
         startup_lag_sec: float = 60.0,
-        cooldown_down_sec: float = 90.0,
+        cooldown_down_sec: float = 180.0,
         min_replicas: int = 1,
         max_replicas: int = 2,
         initial_mu_rps: float = 3.8,
@@ -249,19 +249,22 @@ class AdaptiveGuardedPolicy(BasePolicy):
             elif (now - self._last_scale_down_candidate_time) >= self._cooldown_down_sec:
                 # Check if 1 fewer replica can comfortably absorb current lambda and in-flight queue
                 reduced_capacity = (current_replicas - 1) * self._mu_hat_rps * self._target_utilization
+                reduced_capacity_with_headroom = 0.70 * reduced_capacity
                 reduced_safe_queue = (current_replicas - 1) * n_safe_per_replica
-                if total_lambda < reduced_capacity and inflight <= reduced_safe_queue:
+                if total_lambda < reduced_capacity_with_headroom and inflight <= reduced_safe_queue:
                     target_replicas = current_replicas - 1
                     scale_direction = "DOWN"
                     self._last_scale_action_time = now
                     self._last_scale_down_candidate_time = None
                     scale_reason = (
                         f"Low latency sustained for {self._cooldown_down_sec:.0f}s (P90={p90:.1f}ms, "
-                        f"ratio={ratio:.2f}) and traffic {total_lambda:.1f} req/s < reduced capacity "
-                        f"({reduced_capacity:.1f} req/s). Scaling DOWN to {target_replicas}."
+                        f"ratio={ratio:.2f}) and traffic {total_lambda:.1f} req/s < 70% of reduced "
+                        f"capacity ({reduced_capacity:.1f} req/s). Scaling DOWN to {target_replicas}."
                     )
                 else:
-                    scale_reason = "Scale-down suppressed: traffic exceeds capacity of reduced replicas."
+                    scale_reason = (
+                        "Scale-down suppressed: traffic lacks 30% headroom in reduced capacity."
+                    )
             else:
                 scale_reason = (
                     f"Scale-down candidate active ({now - self._last_scale_down_candidate_time:.1f}s / "
