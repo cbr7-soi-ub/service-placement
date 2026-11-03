@@ -256,8 +256,7 @@ stop_all_ues() {
 
   echo "[*] Stopped ${stopped} UE process(es)."
   echo "[*] Waiting for TUN interfaces to teardown..."
-  sleep 1.5
-
+  sleep 3.0
   # Forcibly remove any hung TUN devices
   local remaining_tuns
   remaining_tuns=$(ip link show | grep -o 'uesimtun[0-9]*' | tr '\n' ' ' || true)
@@ -426,7 +425,7 @@ start_multi_ue() {
 
   echo ""
   local expected_total=$(( count_gnb2 + count_gnb3 + count_core ))
-  local max_wait=$(( 20 + expected_total * 2 ))
+  local max_wait=$(( 35 + expected_total * 2 ))
   echo "[*] Waiting for 5G NAS registration & PDU session establishment (expecting ${expected_total} UEs, timeout ${max_wait}s)..."
   local ready_tuns=0
   for attempt in $(seq 1 "${max_wait}"); do

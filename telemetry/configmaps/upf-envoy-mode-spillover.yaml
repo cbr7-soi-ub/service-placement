@@ -140,7 +140,7 @@ data:
                               local CACHE_TTL_SEC = 3
 
                               local local_inflight = 0
-                              local local_healthy = true
+                              local local_healthy = false
                               local last_health_check = 0
                               local HEALTH_CHECK_INTERVAL = 2
 
@@ -269,7 +269,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-site-gnb2.services.svc.cluster.local
+                          address: vllm-local.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -287,9 +287,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 14
-                max_requests: 14
-                max_pending_requests: 4
+                max_connections: 32
+                max_requests: 32
+                max_pending_requests: 32
           load_assignment:
             cluster_name: vllm_remote_backhaul
             endpoints:
@@ -297,12 +297,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-site-core5g.services.svc.cluster.local
-                          port_value: 8000
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: vllm-site-gnb3.services.svc.cluster.local
+                          address: vllm-service.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -467,7 +462,7 @@ data:
                               local CACHE_TTL_SEC = 3
 
                               local local_inflight = 0
-                              local local_healthy = true
+                              local local_healthy = false
                               local last_health_check = 0
                               local HEALTH_CHECK_INTERVAL = 2
 
@@ -596,7 +591,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-site-gnb3.services.svc.cluster.local
+                          address: vllm-local.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -614,9 +609,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 14
-                max_requests: 14
-                max_pending_requests: 4
+                max_connections: 32
+                max_requests: 32
+                max_pending_requests: 32
           load_assignment:
             cluster_name: vllm_remote_backhaul
             endpoints:
@@ -624,12 +619,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-site-core5g.services.svc.cluster.local
-                          port_value: 8000
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: vllm-site-gnb2.services.svc.cluster.local
+                          address: vllm-service.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -794,7 +784,7 @@ data:
                               local CACHE_TTL_SEC = 3
 
                               local local_inflight = 0
-                              local local_healthy = true
+                              local local_healthy = false
                               local last_health_check = 0
                               local HEALTH_CHECK_INTERVAL = 2
 
@@ -923,7 +913,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-site-core5g.services.svc.cluster.local
+                          address: vllm-local.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -941,9 +931,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 14
-                max_requests: 14
-                max_pending_requests: 4
+                max_connections: 32
+                max_requests: 32
+                max_pending_requests: 32
           load_assignment:
             cluster_name: vllm_remote_backhaul
             endpoints:
@@ -951,12 +941,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-site-gnb2.services.svc.cluster.local
-                          port_value: 8000
-                  - endpoint:
-                      address:
-                        socket_address:
-                          address: vllm-site-gnb3.services.svc.cluster.local
+                          address: vllm-service.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s

@@ -1600,16 +1600,29 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
             # Verify and settle TUN interfaces if auto-detection is enabled
             if args.auto_detect_tuns:
-                for _ in range(8):
+                for _ in range(20):
                     if len(gnb2_tuns) >= gnb2_ues and len(gnb3_tuns) >= gnb3_ues:
                         break
                     await asyncio.sleep(1.0)
                     gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
 
                 if len(gnb2_tuns) < gnb2_ues or len(gnb3_tuns) < gnb3_ues:
+                    logger.warning(
+                        "TUN deficit (gnb2=%d/%d, gnb3=%d/%d). Executing 1 automatic self-healing switch retry...",
+                        len(gnb2_tuns), gnb2_ues, len(gnb3_tuns), gnb3_ues,
+                    )
+                    switch_ueransim_split(wl, split_str, script_dir)
+                    await asyncio.sleep(4.0)
+                    for _ in range(25):
+                        if len(gnb2_tuns) >= gnb2_ues and len(gnb3_tuns) >= gnb3_ues:
+                            break
+                        await asyncio.sleep(1.0)
+                        gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
+
+                if len(gnb2_tuns) < gnb2_ues or len(gnb3_tuns) < gnb3_ues:
                     logger.error(
                         "FAIL FAST: Target workload requires %d gnb-2 and %d gnb-3 UEs, "
-                        "but only %d gnb-2 and %d gnb-3 active interfaces detected! Aborting phase.",
+                        "but only %d gnb-2 and %d gnb-3 active interfaces detected after self-heal! Aborting phase.",
                         gnb2_ues, gnb3_ues, len(gnb2_tuns), len(gnb3_tuns)
                     )
                     if not (getattr(args, "allow_tun_fallback", False) or os.environ.get("MOCK_UERANSIM")):

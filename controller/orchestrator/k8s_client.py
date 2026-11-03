@@ -149,16 +149,29 @@ class KubernetesPlacementClient:
                 namespace=ns,
                 label_selector=f"app={deployment_name}",
             )
-            return [
-                p.spec.node_name
-                for p in pods.items
-                if p.spec
-                and p.spec.node_name
-                and p.metadata
-                and p.metadata.deletion_timestamp is None
-                and p.status
-                and p.status.phase in ("Running", "Pending")
-            ]
+            result_nodes = []
+            for p in pods.items:
+                if (
+                    p.spec
+                    and p.spec.node_name
+                    and p.metadata
+                    and p.metadata.deletion_timestamp is None
+                    and p.status
+                    and p.status.phase in ("Running", "Pending")
+                ):
+                    result_nodes.append(p.spec.node_name)
+                    # Auto-sync mec.5g/site label so per-site Headless Services match dynamically
+                    current_site = (p.metadata.labels or {}).get("mec.5g/site")
+                    if current_site != p.spec.node_name:
+                        try:
+                            self._core_v1.patch_namespaced_pod(
+                                name=p.metadata.name,
+                                namespace=ns,
+                                body={"metadata": {"labels": {"mec.5g/site": p.spec.node_name}}},
+                            )
+                        except Exception as lbl_exc:
+                            logger.debug("Failed auto-syncing mec.5g/site label on %s: %s", p.metadata.name, lbl_exc)
+            return result_nodes
         except Exception as exc:
             logger.debug("Error listing pod nodes for '%s/%s': %s", ns, deployment_name, exc)
             return []
@@ -1294,55 +1307,9 @@ class KubernetesPlacementClient:
             }
         }
 
-        # Configure node placement so Kubernetes schedules pods specifically onto target_nodes
-        # (e.g. ['gnb-2', 'gnb-3']) and prevents scheduling on non-target nodes (like core-5g).
-        # We apply this when expanding to multi-node replicas, or when scaling down to fewer nodes.
-        if target_nodes and not template_matches_target and target_replicas > 1:
-            template_spec: dict[str, Any] = {
-                "nodeSelector": {
-                    "hardware-type": "gpu",
-                },
-                "affinity": {
-                    "nodeAffinity": {
-                        "preferredDuringSchedulingIgnoredDuringExecution": None,
-                        "requiredDuringSchedulingIgnoredDuringExecution": {
-                            "nodeSelectorTerms": [
-                                {
-                                    "matchExpressions": [
-                                        {
-                                            "key": "kubernetes.io/hostname",
-                                            "operator": "In",
-                                            "values": target_nodes,
-                                        }
-                                    ]
-                                }
-                            ]
-                        }
-                    },
-                    "podAntiAffinity": {
-                        "requiredDuringSchedulingIgnoredDuringExecution": [
-                            {
-                                "labelSelector": {
-                                    "matchExpressions": [
-                                        {
-                                            "key": "app",
-                                            "operator": "In",
-                                            "values": [dep_name],
-                                        }
-                                    ]
-                                },
-                                "topologyKey": "kubernetes.io/hostname",
-                            }
-                        ]
-                    },
-                },
-            }
-            if has_hostname_pin:
-                template_spec["nodeSelector"][self._settings.node_selector_key] = None
-                if "site" in current_selector:
-                    template_spec["nodeSelector"]["site"] = None
-            patch_body["spec"]["template"] = {"spec": template_spec}
-        elif has_hostname_pin or has_restrictive_node_affinity:
+        # Do not mutate PodTemplateSpec during multi-replica scaling to avoid triggering
+        # Deployment RollingUpdates and ReplicaSet thrashing while pods are serving live traffic.
+        if has_hostname_pin or has_restrictive_node_affinity:
             template_spec = {}
             if has_hostname_pin:
                 template_spec["nodeSelector"] = {
