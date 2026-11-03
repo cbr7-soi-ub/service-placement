@@ -118,6 +118,11 @@ class RequestRecord(NamedTuple):
     upstream_host: str = ""
     error_msg: str = ""
     think_time_ms: float = 0.0
+    upstream_service_time_ms: float = 0.0
+    server_ttft_ms: float = 0.0
+    server_queue_ms: float = 0.0
+    server_gen_ms: float = 0.0
+    network_latency_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,10 +156,13 @@ class RequestRecord(NamedTuple):
             "failure_type": self.failure_type,
             "error_msg": self.error_msg,
             "think_time_ms": round(self.think_time_ms, 2),
+            "upstream_service_time_ms": round(self.upstream_service_time_ms, 2),
+            "server_ttft_ms": round(self.server_ttft_ms, 2),
+            "server_queue_ms": round(self.server_queue_ms, 2),
+            "server_gen_ms": round(self.server_gen_ms, 2),
+            "network_latency_ms": round(self.network_latency_ms, 2),
         }
 
-
-# ---------------------------------------------------------------------------
 # Network & TUN Interface Helpers
 # ---------------------------------------------------------------------------
 
@@ -492,7 +500,7 @@ async def send_streaming_request(
     timeout_sec: float = 35.0,
     think_time_ms: float = 0.0,
 ) -> tuple[RequestRecord, str]:
-    """Execute streaming SSE completion request, capturing monotonic TTFT, RTT, and ITL."""
+    """Execute streaming SSE completion request, capturing monotonic TTFT, RTT, ITL, and decomposed network latency."""
     t_start = time.perf_counter()
     wall_start = time.time()
     t_first_chunk: float | None = None
@@ -506,6 +514,10 @@ async def send_streaming_request(
     upf_site = target_gnb
     error_msg = ""
     accumulated_content: list[str] = []
+    upstream_service_time_ms = 0.0
+    server_ttft_ms = 0.0
+    server_queue_ms = 0.0
+    server_gen_ms = 0.0
 
     client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0, sock_read=15.0)
 
@@ -530,6 +542,13 @@ async def send_streaming_request(
             upf_hdr = resp.headers.get("x-upf-site")
             if upf_hdr:
                 upf_site = upf_hdr
+
+            u_svc = resp.headers.get("x-envoy-upstream-service-time")
+            if u_svc:
+                try:
+                    upstream_service_time_ms = float(u_svc)
+                except ValueError:
+                    pass
 
             if http_status == 200:
                 async for line_bytes in resp.content:
@@ -559,8 +578,15 @@ async def send_streaming_request(
                                 if content:
                                     tokens_produced += 1
                                     accumulated_content.append(content)
-                                if choices[0].get("finish_reason") in ("stop", "length"):
-                                    break
+                            # Parse per-request metrics from vLLM if emitted in chunk
+                            m = chunk_json.get("metrics")
+                            if m and isinstance(m, dict):
+                                if "time_to_first_token_ms" in m:
+                                    server_ttft_ms = float(m["time_to_first_token_ms"])
+                                if "queue_time_ms" in m:
+                                    server_queue_ms = float(m["queue_time_ms"])
+                                if "generation_time_ms" in m:
+                                    server_gen_ms = float(m["generation_time_ms"])
                         except json.JSONDecodeError:
                             pass
             else:
@@ -598,6 +624,16 @@ async def send_streaming_request(
     itl_p50 = float(np.percentile(token_latencies, 50)) if token_latencies else 0.0
     itl_p90 = float(np.percentile(token_latencies, 90)) if token_latencies else 0.0
 
+    # Decompose pure network latency from total TTFT
+    # Primary: if vLLM server TTFT is parsed, network latency = max(0, client_ttft - server_ttft)
+    # Secondary: if server TTFT absent but Envoy upstream service time present, network latency = max(0, client_ttft - upstream_service_time)
+    if server_ttft_ms > 0:
+        network_latency_ms = max(0.0, ttft_ms - server_ttft_ms)
+    elif upstream_service_time_ms > 0:
+        network_latency_ms = max(0.0, ttft_ms - upstream_service_time_ms)
+    else:
+        network_latency_ms = 0.0
+
     record = RequestRecord(
         req_id=req_id,
         conv_id=conv_id,
@@ -629,6 +665,11 @@ async def send_streaming_request(
         failure_type=failure_type,
         error_msg=error_msg,
         think_time_ms=think_time_ms,
+        upstream_service_time_ms=upstream_service_time_ms,
+        server_ttft_ms=server_ttft_ms,
+        server_queue_ms=server_queue_ms,
+        server_gen_ms=server_gen_ms,
+        network_latency_ms=network_latency_ms,
     )
     return record, "".join(accumulated_content)
 
@@ -698,6 +739,7 @@ async def run_ue_worker(
             "max_tokens": 8,
             "temperature": temperature,
             "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
         }
         rec, _ = await send_streaming_request(
             session=session,
@@ -748,6 +790,7 @@ async def run_ue_worker(
                 "max_tokens": single_turn_tokens,
                 "temperature": temperature,
                 "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             }
             rec, _ = await send_streaming_request(
                 session=session,
@@ -782,6 +825,7 @@ async def run_ue_worker(
                 "max_tokens": turn1_tokens,
                 "temperature": temperature,
                 "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             }
             rec1, reply1 = await send_streaming_request(
                 session=session,
@@ -823,6 +867,7 @@ async def run_ue_worker(
                 "max_tokens": turn2_tokens,
                 "temperature": temperature,
                 "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             }
             rec2, _ = await send_streaming_request(
                 session=session,
@@ -1256,6 +1301,7 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
                 "messages": [{"role": "user", "content": "Dry run ping test"}],
                 "max_tokens": 4,
                 "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             }
             rec, reply = await send_streaming_request(
                 session=session,
@@ -1304,6 +1350,7 @@ async def wait_for_endpoints_ready(
                         "messages": [{"role": "user", "content": "readiness ping"}],
                         "max_tokens": 4,
                         "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
                     }
                     rec, _ = await send_streaming_request(
                         session=session,
@@ -1435,6 +1482,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                             "messages": [{"role": "user", "content": "Warmup ping"}],
                             "max_tokens": 4,
                             "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
                         },
                         req_id=0,
                         conv_id=0,
