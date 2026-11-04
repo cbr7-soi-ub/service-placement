@@ -19,26 +19,82 @@
 
 ---
 
-## 2. Step-by-Step Benchmark Execution (Spillover Hero Suite)
+## 2. Definitive 2×3 Evaluation Matrix Execution Protocol
 
-### Step 0: Ensure Envoy is in Spillover Mode
-On `core-5g`:
-```bash
-ssh member@10.34.211.140 "cd ~/5g-placement-controller && ./telemetry/switch-envoy-mode.sh spillover"
-```
+The evaluation encompasses three suites executed sequentially:
+1. **Locality-Preferred Spillover (`envoy_spillover`):** Default / Hero System.
+2. **Cluster Round-Robin (`envoy_roundrobin`):** Ablation Control isolating spatial placement.
+3. **Strict Locality (`envoy_local`):** Siloed Edge testing queue collapse when backhaul cross-routing is disabled.
+
+### Step 0: Pre-Run Directory Check, Archival & Routing Mode Setup
+
+1. **Check & Archive Existing Experiment Directories (On `core-5g`, NUC, and Local):**
+   Before starting any suite (`SUITE=envoy_spillover`, `envoy_roundrobin`, or `envoy_local`), check if the target directory already exists. If it contains prior run artifacts, archive it with a timestamp and create a fresh directory so `--telemetry-file` and `rsync` never mix runs:
+   ```bash
+   SUITE="envoy_local"   # Change to: envoy_spillover | envoy_roundrobin | envoy_local
+   TS="$(date +%Y%m%d_%H%M%S)"
+
+   # 1a. Remote core-5g (10.34.211.140)
+   ssh member@10.34.211.140 "cd ~/5g-placement-controller/test/results && \
+     if [ -d \"unified_benchmark/${SUITE}\" ] && [ -n \"\$(ls -A \"unified_benchmark/${SUITE}\" 2>/dev/null)\" ]; then \
+       mkdir -p archive && mv \"unified_benchmark/${SUITE}\" \"archive/${TS}_${SUITE}\" && \
+       echo \"[core-5g] Archived existing ${SUITE} -> archive/${TS}_${SUITE}\"; \
+     fi && \
+     mkdir -p \"unified_benchmark/${SUITE}/run_baseline\" \"unified_benchmark/${SUITE}/run_proposed\""
+
+   # 1b. Remote UERANSIM NUC (10.34.210.67)
+   ssh yogarn@10.34.210.67 "cd /home/yogarn/5g-placement-controller/test/results && \
+     if [ -d \"unified_benchmark/${SUITE}\" ] && [ -n \"\$(ls -A \"unified_benchmark/${SUITE}\" 2>/dev/null)\" ]; then \
+       mkdir -p archive && mv \"unified_benchmark/${SUITE}\" \"archive/${TS}_${SUITE}\" && \
+       echo \"[NUC] Archived existing ${SUITE} -> archive/${TS}_${SUITE}\"; \
+     fi && \
+     mkdir -p \"unified_benchmark/${SUITE}/run_baseline\" \"unified_benchmark/${SUITE}/run_proposed\""
+
+   # 1c. Local workstation
+   if [ -d "test/results/unified_benchmark/${SUITE}" ] && [ -n "$(ls -A "test/results/unified_benchmark/${SUITE}" 2>/dev/null)" ]; then
+     mkdir -p test/results/archive
+     mv "test/results/unified_benchmark/${SUITE}" "test/results/archive/${TS}_${SUITE}"
+     echo "[Local] Archived existing ${SUITE} -> test/results/archive/${TS}_${SUITE}"
+   fi
+   mkdir -p "test/results/unified_benchmark/${SUITE}/run_baseline" "test/results/unified_benchmark/${SUITE}/run_proposed"
+   ```
+
+2. **Apply Envoy Routing Mode on `core-5g`:**
+   ```bash
+   ssh member@10.34.211.140 "cd ~/5g-placement-controller && ./telemetry/switch-envoy-mode.sh <spillover | roundrobin | strict_local>"
+   ```
 
 ---
 
 ### Step 1: Run Baseline (`gpu_hpa`, Native Kubernetes HPA)
 
-1. **Clean Reset Deployment to 1 pod on `core-5g`:**
-   ```bash
-   ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && kubectl -n services wait --for=condition=Available deployment/vllm-edge-inference --timeout=180s"
-   ```
-
+1. **Clean Reset Deployment to 1 Pod (Wait for Full Pod Termination First):**
+   - **For `spillover` and `roundrobin` (initial pod on `core-5g`):**
+     ```bash
+     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
+       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
+       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
+       kubectl -n services wait --for=condition=Available deployment/vllm-edge-inference --timeout=180s && \
+       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
+     ```
+   - **For `strict_local` (`envoy_local`) — Initial Edge Placement on `gnb-2` (Required for Fairness):**
+     In `strict_local` mode, UPFs only route to node-local pods (`vllm-local` on `gnb-2` and `gnb-3`) and no UEs attach to `core-5g`. Deploying the initial pod on `core-5g` makes it completely unreachable by UEs and traps `gpu_hpa` at `0%` GPU utilization (`100%` 503 outage). Both Baseline and Proposed in `strict_local` MUST start with the initial 1 pod on edge node `gnb-2` (with `gnb-3` as secondary preference for scale-up):
+     ```bash
+     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
+       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
+       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
+       kubectl -n services patch deployment vllm-edge-inference --type='json' -p='[
+         {\"op\":\"replace\",\"path\":\"/spec/template/spec/affinity/nodeAffinity/preferredDuringSchedulingIgnoredDuringExecution\",\"value\":[
+           {\"weight\":100,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-2\"]}]}},
+           {\"weight\":80,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-3\"]}]}}
+         ]}
+       ]' && \
+       kubectl -n services rollout status deployment/vllm-edge-inference --timeout=180s && \
+       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
+     ```
 2. **Launch Controller in Baseline Mode (On `core-5g`):**
    ```bash
-   ssh member@10.34.211.140 "cd ~/5g-placement-controller && nohup ./.venv/bin/python3 controller/main.py \
+   ssh -f member@10.34.211.140 "cd ~/5g-placement-controller && nohup ./.venv/bin/python3 controller/main.py \
      --policy gpu_hpa \
      --gpu-target-util 70.0 \
      --max-replicas 3 \
@@ -47,7 +103,7 @@ ssh member@10.34.211.140 "cd ~/5g-placement-controller && ./telemetry/switch-env
      --loop \
      --poll-interval 5.0 \
      --telemetry-file test/results/unified_benchmark/envoy_spillover/run_baseline/telemetry_baseline.jsonl \
-     > /tmp/controller_baseline.log 2>&1 & echo \$!"
+     > /tmp/controller_baseline.log 2>&1 < /dev/null"
    ```
 
 3. **Launch UERANSIM Workload Generator (On NUC `10.34.210.67`):**
@@ -67,14 +123,32 @@ ssh member@10.34.211.140 "cd ~/5g-placement-controller && ./telemetry/switch-env
 
 ### Step 2: Run Proposed Controller (`adaptive`, Hero Architecture)
 
-1. **Clean Reset Deployment to 1 pod on `core-5g`:**
-   ```bash
-   ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && kubectl -n services wait --for=condition=Available deployment/vllm-edge-inference --timeout=180s"
-   ```
-
+1. **Clean Reset Deployment to 1 Pod (Same Initial Node as Step 1.1):**
+   - **For `spillover` and `roundrobin` (initial pod on `core-5g`):**
+     ```bash
+     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
+       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
+       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
+       kubectl -n services wait --for=condition=Available deployment/vllm-edge-inference --timeout=180s && \
+       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
+     ```
+   - **For `strict_local` (`envoy_local`, initial pod on `gnb-2`):**
+     ```bash
+     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
+       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
+       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
+       kubectl -n services patch deployment vllm-edge-inference --type='json' -p='[
+         {\"op\":\"replace\",\"path\":\"/spec/template/spec/affinity/nodeAffinity/preferredDuringSchedulingIgnoredDuringExecution\",\"value\":[
+           {\"weight\":100,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-2\"]}]}},
+           {\"weight\":80,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-3\"]}]}}
+         ]}
+       ]' && \
+       kubectl -n services rollout status deployment/vllm-edge-inference --timeout=180s && \
+       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
+     ```
 2. **Launch Proposed Controller (On `core-5g`):**
    ```bash
-   ssh member@10.34.211.140 "cd ~/5g-placement-controller && nohup ./.venv/bin/python3 controller/main.py \
+   ssh -f member@10.34.211.140 "cd ~/5g-placement-controller && nohup ./.venv/bin/python3 controller/main.py \
      --policy adaptive \
      --max-replicas 3 \
      --use-ttft \
@@ -82,7 +156,7 @@ ssh member@10.34.211.140 "cd ~/5g-placement-controller && ./telemetry/switch-env
      --loop \
      --poll-interval 5.0 \
      --telemetry-file test/results/unified_benchmark/envoy_spillover/run_proposed/telemetry_proposed.jsonl \
-     > /tmp/controller_proposed.log 2>&1 & echo \$!"
+     > /tmp/controller_proposed.log 2>&1 < /dev/null"
    ```
 
 3. **Launch UERANSIM Workload Generator (On NUC `10.34.210.67`):**

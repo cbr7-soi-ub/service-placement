@@ -17,6 +17,7 @@ Generates:
   9. 09_continuous_phase_timeline.png (Full 12-phase timeline progression across all workloads)
   10. 09b_continuous_phase_ttft_timeline.png (Full timeline progression of Time-to-First-Token TTFT across all workloads)
   11. 00_comprehensive_scalability_dashboard.png (4-panel overview)
+  12. 12_effective_offered_latency_cdf.png (Admitted vs. Effective Offered Latency Sensitivity CDF)
 """
 
 import argparse
@@ -178,33 +179,61 @@ def plot_01_p90_scissor(base: dict[int, dict], prop: dict[int, dict], out_file: 
     for idx, u in enumerate(ues):
         bp = base_p90[idx]
         pp = prop_p90[idx]
+        b_succ = base.get(u, {}).get("count_succ", 0)
+        p_succ = prop.get(u, {}).get("count_succ", 0)
 
-        b_txt = f"{bp:.0f} ms"
-        if bp > 3000:
-            b_txt += "\n(SLO Breached)"
+        if b_succ == 0:
+            ax.scatter([u], [150.0], marker="X", s=130, color="#dc2626", zorder=8)
+            b_txt = "× 100% Outage\n(0 Admitted)"
+            b_col = "#dc2626"
+            b_edge = "#dc2626"
+            b_y = 150.0
+            b_off = 14
+        else:
+            b_txt = f"{bp:.0f} ms"
+            if bp > 3000:
+                b_txt += "\n(SLO Breached)"
+            b_col = "#9a3412"
+            b_edge = "#ea580c"
+            b_y = bp
+            b_off = 14 if bp >= pp else -24
         ax.annotate(
-            b_txt, (u, bp), textcoords="offset points", xytext=(0, 14 if bp >= pp else -24),
-            ha="center", fontsize=8.0, fontweight="bold", color="#9a3412",
-            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor="#ea580c", lw=0.9),
+            b_txt, (u, b_y), textcoords="offset points", xytext=(0, b_off),
+            ha="center", fontsize=8.0, fontweight="bold", color=b_col,
+            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor=b_edge, lw=0.9),
         )
 
-        p_txt = f"{pp:.0f} ms"
-        if pp <= 3000:
-            p_txt += "\n★ SLO Pass"
+        if p_succ == 0:
+            ax.scatter([u], [150.0], marker="X", s=130, color="#dc2626", zorder=8)
+            p_txt = "× 100% Outage\n(0 Admitted)"
+            p_col = "#dc2626"
+            p_edge = "#dc2626"
+            p_y = 150.0
+            p_off = 36 if b_succ == 0 else 14
+        else:
+            p_txt = f"{pp:.0f} ms"
+            if pp <= 3000:
+                p_txt += "\n★ SLO Pass"
+            p_col = "#1e40af"
+            p_edge = "#3b82f6"
+            p_y = pp
+            p_off = -24 if (b_succ > 0 and bp >= pp) else 14
         ax.annotate(
-            p_txt, (u, pp), textcoords="offset points", xytext=(0, -24 if bp >= pp else 14),
-            ha="center", fontsize=8.0, fontweight="bold", color="#1e40af",
-            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor="#3b82f6", lw=0.9),
+            p_txt, (u, p_y), textcoords="offset points", xytext=(0, p_off),
+            ha="center", fontsize=8.0, fontweight="bold", color=p_col,
+            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor=p_edge, lw=0.9),
         )
-
     # Scissor Callout at highest UE placed dynamically
     if len(ues) >= 2:
         high_ue = ues[-1]
         delta_p90 = base_p90[-1] - prop_p90[-1]
-        if delta_p90 >= 0:
-            diff_str = f"★ Δ = -{delta_p90:.0f} ms Lower Tail Latency (-{delta_p90/base_p90[-1]*100:.1f}%)!"
+        if base_p90[-1] > 0:
+            if delta_p90 >= 0:
+                diff_str = f"★ Δ = -{delta_p90:.0f} ms Lower Tail Latency (-{delta_p90/base_p90[-1]*100:.1f}%)!"
+            else:
+                diff_str = f"★ Δ = +{abs(delta_p90):.0f} ms Tail Latency (+{abs(delta_p90)/base_p90[-1]*100:.1f}%)"
         else:
-            diff_str = f"★ Δ = +{abs(delta_p90):.0f} ms Tail Latency (+{abs(delta_p90)/base_p90[-1]*100:.1f}%)"
+            diff_str = f"★ Baseline 100% Outage (0 ms) vs. Proposed: {prop_p90[-1]:.0f} ms"
         ax.annotate(
             f"Scalability Divergence @ {high_ue} UEs:\n"
             f"• Baseline tail latency: {base_p90[-1]:.0f} ms\n"
@@ -269,23 +298,52 @@ def plot_02_p50_median(base: dict[int, dict], prop: dict[int, dict], out_file: P
     for idx, u in enumerate(ues):
         bp = base_p50[idx]
         pp = prop_p50[idx]
+        b_succ = base.get(u, {}).get("count_succ", 0)
+        p_succ = prop.get(u, {}).get("count_succ", 0)
 
-        b_txt = f"{bp:.0f} ms"
-        if bp > 3000:
-            b_txt += "\n(Breached)"
+        if b_succ == 0:
+            ax.scatter([u], [150.0], marker="X", s=130, color="#dc2626", zorder=8)
+            b_txt = "× 100% Outage\n(0 Admitted)"
+            b_col = "#dc2626"
+            b_edge = "#dc2626"
+            b_y = 150.0
+            b_off = 14
+        else:
+            b_txt = f"{bp:.0f} ms"
+            if bp > 3000:
+                b_txt += "\n(Breached)"
+            b_col = "#9a3412"
+            b_edge = "#ea580c"
+            b_y = bp
+            b_off = 14 if bp >= pp else -24
         ax.annotate(
-            b_txt, (u, bp), textcoords="offset points", xytext=(0, 14 if bp >= pp else -24),
-            ha="center", fontsize=8.2, fontweight="bold", color="#9a3412",
-            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor="#ea580c", lw=0.9),
+            b_txt, (u, b_y), textcoords="offset points", xytext=(0, b_off),
+            ha="center", fontsize=8.2, fontweight="bold", color=b_col,
+            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ffffff", edgecolor=b_edge, lw=0.9),
         )
 
-        p_txt = f"{pp:.0f} ms\n★ SLO Pass"
+        if p_succ == 0:
+            ax.scatter([u], [150.0], marker="X", s=130, color="#dc2626", zorder=8)
+            p_txt = "× 100% Outage\n(0 Admitted)"
+            p_col = "#dc2626"
+            p_face = "#ffffff"
+            p_edge = "#dc2626"
+            p_y = 150.0
+            p_off = 36 if b_succ == 0 else 14
+        else:
+            p_txt = f"{pp:.0f} ms"
+            if p_succ > 0 and pp <= 3000:
+                p_txt += "\n★ SLO Pass"
+            p_col = "#065f46"
+            p_face = "#ecfdf5"
+            p_edge = "#10b981"
+            p_y = pp
+            p_off = -24 if (b_succ > 0 and bp >= pp) else 14
         ax.annotate(
-            p_txt, (u, pp), textcoords="offset points", xytext=(0, -24 if bp >= pp else 14),
-            ha="center", fontsize=8.2, fontweight="bold", color="#065f46",
-            bbox=dict(boxstyle="round,pad=0.20", facecolor="#ecfdf5", edgecolor="#10b981", lw=0.9),
+            p_txt, (u, p_y), textcoords="offset points", xytext=(0, p_off),
+            ha="center", fontsize=8.2, fontweight="bold", color=p_col,
+            bbox=dict(boxstyle="round,pad=0.20", facecolor=p_face, edgecolor=p_edge, lw=0.9),
         )
-
     # Highlight median compliance
     mid_idx = min(1, len(ues) - 1)
     ax.annotate(
@@ -349,18 +407,26 @@ def plot_03_slo_violation_rate(base: dict[int, dict], prop: dict[int, dict], out
         ax.text(x[i] - width / 2, bv + 2.0, f"{bv:.1f}%", ha="center", fontsize=8.2, fontweight="bold", color="#9a3412")
         ax.text(x[i] + width / 2, pv + 2.0, f"{pv:.1f}%", ha="center", fontsize=8.2, fontweight="bold", color="#1e40af")
 
-    # Callout at 14 UEs
-    ax.annotate(
-        "SLO Collapse Prevented @ 14 UEs:\n"
-        "Violations drop from 94.6% down to 1.4%\n"
-        "(★ 67x Reduction in SLO Violations!)",
-        xy=(1 + width / 2, prop_viol[1]),
-        xytext=(1.0, 55.0),
-        arrowprops=dict(arrowstyle="->", color="#059669", lw=1.2),
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor="#10b981", lw=1.1),
-        fontsize=8.0, fontweight="bold", color="#065f46", ha="center", zorder=7,
-    )
-
+    if len(ues) > 1 and len(prop_viol) > 1:
+        diffs = [base_viol[i] - prop_viol[i] for i in range(len(ues))]
+        call_idx = int(np.argmax(diffs)) if max(diffs) > 0 else 1
+        bv = base_viol[call_idx]
+        pv = prop_viol[call_idx]
+        u_call = ues[call_idx]
+        header = (
+            f"SLO Violation Reduction @ {u_call} UEs:"
+            if pv < bv
+            else f"SLO Violation Rate @ {u_call} UEs:"
+        )
+        ax.annotate(
+            f"{header}\n"
+            f"Baseline: {bv:.1f}% vs. Proposed: {pv:.1f}% (Δ = {pv - bv:+.1f}%)",
+            xy=(call_idx + width / 2, pv),
+            xytext=(call_idx, min(96.0, max(55.0, max(bv, pv) + 18.0))),
+            arrowprops=dict(arrowstyle="->", color="#059669", lw=1.2),
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor="#10b981", lw=1.1),
+            fontsize=8.0, fontweight="bold", color="#065f46", ha="center", zorder=7,
+        )
     ax.set_title(
         "Total SLO Violation Rate (%) Across Concurrent UE Workload Tiers\n"
         "[Highlighting Overload Elimination via Locality-Aware Edge Scaling]",
@@ -411,14 +477,18 @@ def plot_04_throughput_and_queuing(base: dict[int, dict], prop: dict[int, dict],
 
     for i in range(len(x)):
         ax1.text(x[i] - width / 2, base_succ[i] + 35, f"{base_succ[i]} reqs", ha="center", fontsize=8.0, fontweight="bold", color="#9a3412")
-        ax1.text(x[i] + width / 2, prop_succ[i] + 35, f"{prop_succ[i]} reqs\n(+{(prop_succ[i]-base_succ[i])/base_succ[i]*100:.0f}%)",
+        if base_succ[i] > 0:
+            pct_gain = f"\n(+{(prop_succ[i]-base_succ[i])/base_succ[i]*100:.0f}%)"
+        else:
+            pct_gain = "\n(Baseline 0)"
+        ax1.text(x[i] + width / 2, prop_succ[i] + 35, f"{prop_succ[i]} reqs{pct_gain}",
                  ha="center", fontsize=8.0, fontweight="bold", color="#065f46")
 
     ax1.set_title("[Panel A: Completed Request Throughput]\n(Demonstrating System Capacity Expansion)", fontweight="bold", color="#0f172a")
     ax1.set_ylabel("Total Completed Requests (200 OK)", fontweight="bold")
     ax1.set_xticks(x)
     ax1.set_xticklabels([f"{u} UEs" for u in x], fontweight="bold")
-    ax1.set_ylim(0, max(prop_succ) * 1.25)
+    ax1.set_ylim(0, max(max(prop_succ + base_succ, default=100), 100) * 1.25)
     ax1.grid(True, linestyle="--", alpha=0.45)
     ax1.legend(loc="upper left")
 
@@ -438,7 +508,7 @@ def plot_04_throughput_and_queuing(base: dict[int, dict], prop: dict[int, dict],
     ax2.set_ylabel("Mean Queuing Delay W_q (ms)", fontweight="bold")
     ax2.set_xticks(x)
     ax2.set_xticklabels([f"{u} UEs" for u in x], fontweight="bold")
-    ax2.set_ylim(0, max(base_q) * 1.25)
+    ax2.set_ylim(0, max(max(base_q + prop_q, default=100.0), 100.0) * 1.25)
     ax2.grid(True, linestyle="--", alpha=0.45)
     ax2.legend(loc="upper left")
 
@@ -581,14 +651,25 @@ def _plot_per_phase_metric_standalone(b_data: list[dict], p_data: list[dict], me
         display_p_vals = [min(v, cap) if cap else v for v in p_vals]
         rects2 = ax.bar(x + width/2, display_p_vals, width, label="Proposed 5G Controller" if idx == 0 else "", color="#1d4ed8", alpha=0.92, zorder=3)
 
-        for i in range(4):
-            # Baseline label above bar
-            ax.text(x[i] - width/2, b_vals[i] + 90, f"{b_vals[i]:.0f} ms",
-                    ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#9a3412",
-                    bbox=dict(boxstyle="square,pad=0.15", facecolor="#ffffff", edgecolor="#ea580c", lw=0.6, alpha=0.9))
+        for i in range(min(4, len(b_tier), len(p_tier))):
+            # Baseline label above bar (or outage marker)
+            if b_tier[i].get("success_requests", 1) == 0:
+                ax.scatter([x[i] - width/2], [200.0], marker="X", s=90, color="#dc2626", zorder=6)
+                ax.text(x[i] - width/2, 290.0, "× 100%\nOutage",
+                        ha="center", va="bottom", fontsize=7.5, fontweight="bold", color="#dc2626",
+                        bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6, alpha=0.95))
+            else:
+                ax.text(x[i] - width/2, b_vals[i] + 90, f"{b_vals[i]:.0f} ms",
+                        ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#9a3412",
+                        bbox=dict(boxstyle="square,pad=0.15", facecolor="#ffffff", edgecolor="#ea580c", lw=0.6, alpha=0.9))
 
             # Proposed label
-            if cap and p_vals[i] > cap:
+            if p_tier[i].get("success_requests", 1) == 0:
+                ax.scatter([x[i] + width/2], [200.0], marker="X", s=90, color="#dc2626", zorder=6)
+                ax.text(x[i] + width/2, 290.0, "× 100%\nOutage",
+                        ha="center", va="bottom", fontsize=7.5, fontweight="bold", color="#dc2626",
+                        bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6, alpha=0.95))
+            elif cap and p_vals[i] > cap:
                 ax.text(x[i] + width/2, cap + 90, f"▲ {p_vals[i]:.0f} ms\n(Spike)",
                         ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#b91c1c",
                         bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6))
@@ -599,7 +680,6 @@ def _plot_per_phase_metric_standalone(b_data: list[dict], p_data: list[dict], me
                 # Inside proposed bar near top
                 ax.text(x[i] + width/2, display_p_vals[i] - y_offset, f"{pass_str}{p_vals[i]:.0f} ms",
                         ha="center", va="top", fontsize=7.8, fontweight="bold", color="#ffffff")
-
         status = "(Light Load - Empirical Control)" if tier == 7 else ("(Moderate Load - Handover Target)" if tier == 14 else "(Heavy Overload Tier)")
         ax.set_title(f"[Tier: {tier} UEs Workload]\n{status}", fontweight="bold", fontsize=11, color="#0f172a")
         ax.set_xticks(x)
@@ -687,12 +767,23 @@ def plot_08_full_phases_latency_dashboard(base_json: Path, prop_json: Path, out_
             rects2 = ax.bar(x + width/2, display_p_vals, width, label="Proposed 5G Controller" if (row_idx == 0 and col_idx == 0) else "",
                             color="#1d4ed8", alpha=0.92, zorder=3)
 
-            for i in range(4):
-                ax.text(x[i] - width/2, b_vals[i] + 90, f"{b_vals[i]:.0f} ms",
-                        ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#9a3412",
-                        bbox=dict(boxstyle="square,pad=0.15", facecolor="#ffffff", edgecolor="#ea580c", lw=0.6, alpha=0.9))
+            for i in range(min(4, len(b_tier), len(p_tier))):
+                if b_tier[i].get("success_requests", 1) == 0:
+                    ax.scatter([x[i] - width/2], [200.0], marker="X", s=90, color="#dc2626", zorder=6)
+                    ax.text(x[i] - width/2, 290.0, "× 100%\nOutage",
+                            ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#dc2626",
+                            bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6, alpha=0.95))
+                else:
+                    ax.text(x[i] - width/2, b_vals[i] + 90, f"{b_vals[i]:.0f} ms",
+                            ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#9a3412",
+                            bbox=dict(boxstyle="square,pad=0.15", facecolor="#ffffff", edgecolor="#ea580c", lw=0.6, alpha=0.9))
 
-                if cap and p_vals[i] > cap:
+                if p_tier[i].get("success_requests", 1) == 0:
+                    ax.scatter([x[i] + width/2], [200.0], marker="X", s=90, color="#dc2626", zorder=6)
+                    ax.text(x[i] + width/2, 290.0, "× 100%\nOutage",
+                            ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#dc2626",
+                            bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6, alpha=0.95))
+                elif cap and p_vals[i] > cap:
                     ax.text(x[i] + width/2, cap + 90, f"▲ {p_vals[i]:.0f} ms\n(Spike)",
                             ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#b91c1c",
                             bbox=dict(boxstyle="square,pad=0.15", facecolor="#fef2f2", edgecolor="#dc2626", lw=0.6))
@@ -701,7 +792,6 @@ def plot_08_full_phases_latency_dashboard(base_json: Path, prop_json: Path, out_
                     y_offset = 380 if (abs(p_vals[i] - b_vals[i]) < 600 and display_p_vals[i] > 1000) else 190
                     ax.text(x[i] + width/2, display_p_vals[i] - y_offset, f"{pass_str}{p_vals[i]:.0f} ms",
                             ha="center", va="top", fontsize=7.6, fontweight="bold", color="#ffffff")
-
             status = "(Light Load)" if tier == 7 else ("(Handover Target)" if tier == 14 else "(Overload Tier)")
             ax.set_title(f"[{title_m} - {tier} UEs]\n{status}", fontweight="bold", fontsize=10.5, color="#0f172a")
             ax.set_xticks(x)
@@ -770,15 +860,25 @@ def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file
 
     max_p90 = max(b_p90 + p_p90) if (b_p90 + p_p90) else 5000.0
     for i in range(n_phases):
-        ax1.annotate(f"{b_p90[i]:.0f}", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        y_off = -17 if p_p90[i] < (max_p90 * 0.85) else 10
-        ax1.annotate(f"{p_p90[i]:.0f}", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_off),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
+        if b_data[i].get("success_requests", 1) == 0:
+            ax1.scatter([x[i]], [b_p90[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax1.annotate("×Outage", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax1.annotate(f"{b_p90[i]:.0f}", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        if p_data[i].get("success_requests", 1) == 0:
+            ax1.scatter([x[i]], [p_p90[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax1.annotate("×Outage", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, -17),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            y_off = -17 if p_p90[i] < (max_p90 * 0.85) else 10
+            ax1.annotate(f"{p_p90[i]:.0f}", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_off),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
 
     ax1.set_ylabel("P90 Tail Latency (ms)", fontweight="bold")
     ax1.set_title(f"[Panel A: P90 Tail Latency Progression Across All {n_phases} Mobility Phases]", fontweight="bold", fontsize=11)
-    ax1.set_ylim(800, max(13500.0, max_p90 * 1.15))
+    ax1.set_ylim(0, max(13500.0, max_p90 * 1.15))
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend(loc="upper left")
 
@@ -791,17 +891,26 @@ def plot_09_continuous_phase_timeline(base_json: Path, prop_json: Path, out_file
 
     max_p50 = max(b_p50 + p_p50) if (b_p50 + p_p50) else 3500.0
     for i in range(n_phases):
-        ax2.annotate(f"{b_p50[i]:.0f}", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        ax2.annotate(f"{p_p50[i]:.0f}", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#065f46")
+        if b_data[i].get("success_requests", 1) == 0:
+            ax2.scatter([x[i]], [b_p50[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax2.annotate("×Outage", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax2.annotate(f"{b_p50[i]:.0f}", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        if p_data[i].get("success_requests", 1) == 0:
+            ax2.scatter([x[i]], [p_p50[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax2.annotate("×Outage", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax2.annotate(f"{p_p50[i]:.0f}", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#065f46")
 
     ax2.set_ylabel("P50 Median Latency (ms)", fontweight="bold")
     ax2.set_title(f"[Panel B: P50 Median Latency Progression Across All {n_phases} Mobility Phases]", fontweight="bold", fontsize=11)
     ax2.set_xticks(x)
     ax2.set_xticklabels(phase_labels, fontweight="bold")
-    ax2.set_ylim(800, max(5200.0, max_p50 * 1.15))
-    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.set_ylim(0, max(5200.0, max_p50 * 1.15))
     ax2.legend(loc="upper left")
 
     # Tier banners
@@ -867,11 +976,21 @@ def plot_09b_continuous_phase_ttft_timeline(base_json: Path, prop_json: Path, ou
 
     max_p90 = max(b_p90 + p_p90) if (b_p90 + p_p90) else 4000.0
     for i in range(n_phases):
-        ax1.annotate(f"{b_p90[i]:.0f}", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        y_off = -17 if p_p90[i] < (max_p90 * 0.85) else 10
-        ax1.annotate(f"{p_p90[i]:.0f}", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_off),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
+        if b_data[i].get("success_requests", 1) == 0:
+            ax1.scatter([x[i]], [b_p90[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax1.annotate("×Outage", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax1.annotate(f"{b_p90[i]:.0f}", (x[i], b_p90[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        if p_data[i].get("success_requests", 1) == 0:
+            ax1.scatter([x[i]], [p_p90[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax1.annotate("×Outage", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, -17),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            y_off = -17 if p_p90[i] < (max_p90 * 0.85) else 10
+            ax1.annotate(f"{p_p90[i]:.0f}", (x[i], p_p90[i]), textcoords="offset points", xytext=(0, y_off),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
 
     ax1.set_ylabel("TTFT P90 Tail Latency (ms)", fontweight="bold")
     ax1.set_title(f"[Panel A: TTFT P90 Tail Latency Progression Across All {n_phases} Mobility Phases (Unmasking 128-Token Decode)]", fontweight="bold", fontsize=11)
@@ -888,12 +1007,20 @@ def plot_09b_continuous_phase_ttft_timeline(base_json: Path, prop_json: Path, ou
 
     max_p50 = max(b_p50 + p_p50) if (b_p50 + p_p50) else 2500.0
     for i in range(n_phases):
-        ax2.annotate(f"{b_p50[i]:.0f}", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        ax2.annotate(f"{p_p50[i]:.0f}", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#065f46")
-
-    ax2.set_ylabel("TTFT P50 Median Latency (ms)", fontweight="bold")
+        if b_data[i].get("success_requests", 1) == 0:
+            ax2.scatter([x[i]], [b_p50[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax2.annotate("×Outage", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax2.annotate(f"{b_p50[i]:.0f}", (x[i], b_p50[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+        if p_data[i].get("success_requests", 1) == 0:
+            ax2.scatter([x[i]], [p_p50[i]], marker="X", s=90, color="#dc2626", zorder=7)
+            ax2.annotate("×Outage", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax2.annotate(f"{p_p50[i]:.0f}", (x[i], p_p50[i]), textcoords="offset points", xytext=(0, -17),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#065f46")
     ax2.set_title(f"[Panel B: TTFT P50 Median Latency Progression Across All {n_phases} Mobility Phases (Interactive Responsiveness)]", fontweight="bold", fontsize=11)
     ax2.set_xticks(x)
     ax2.set_xticklabels(phase_labels, fontweight="bold")
@@ -1009,6 +1136,203 @@ def plot_00_comprehensive_dashboard(base: dict[int, dict], prop: dict[int, dict]
     logger.info("[✓] Saved Dashboard: %s", out_file)
 
 
+
+def _load_cdf_samples(csv_path: Path, slo_penalty_ms: float) -> dict[str, Any]:
+    """Extract admitted RTT/TTFT arrays and all-request effective RTT with outage penalty."""
+    adm_rtt: list[float] = []
+    adm_ttft: list[float] = []
+    eff_rtt: list[float] = []
+    total = 0
+    admitted = 0
+    rtt_slo_pass = 0
+    shed_or_timeout = 0
+
+    if csv_path and csv_path.exists():
+        with open(csv_path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if row.get("is_warmup", "").lower() in ("true", "1"):
+                    continue
+                total += 1
+                status = str(row.get("http_status", "")).strip()
+                if status == "200":
+                    try:
+                        rtt = float(row.get("rtt_ms", 0.0))
+                        ttft = float(row.get("ttft_ms", 0.0))
+                    except Exception:
+                        shed_or_timeout += 1
+                        eff_rtt.append(slo_penalty_ms)
+                        continue
+                    admitted += 1
+                    adm_rtt.append(rtt)
+                    adm_ttft.append(ttft)
+                    eff_rtt.append(rtt)
+                    if rtt <= 3000.0:
+                        rtt_slo_pass += 1
+                else:
+                    shed_or_timeout += 1
+                    eff_rtt.append(slo_penalty_ms)
+
+    adm_rate = (admitted / total * 100.0) if total > 0 else 0.0
+    all_req_slo_pass_rate = (rtt_slo_pass / total * 100.0) if total > 0 else 0.0
+    outage_rate = (shed_or_timeout / total * 100.0) if total > 0 else 0.0
+    return {
+        "adm_rtt": np.sort(np.array(adm_rtt, dtype=float)),
+        "adm_ttft": np.sort(np.array(adm_ttft, dtype=float)),
+        "eff_rtt": np.sort(np.array(eff_rtt, dtype=float)),
+        "total": total,
+        "admitted": admitted,
+        "shed_or_timeout": shed_or_timeout,
+        "adm_rate": adm_rate,
+        "all_req_slo_pass_rate": all_req_slo_pass_rate,
+        "outage_rate": outage_rate,
+    }
+
+
+def plot_12_effective_offered_latency_cdf(
+    base_csv: Path,
+    prop_csv: Path,
+    out_file: Path,
+    slo_penalty_ms: float = 30000.0,
+) -> None:
+    """Figure 12: Two-panel Admitted Latency CDF vs. Effective Offered Latency Sensitivity CDF."""
+    b_stats = _load_cdf_samples(base_csv, slo_penalty_ms)
+    p_stats = _load_cdf_samples(prop_csv, slo_penalty_ms)
+    if b_stats["total"] == 0 and p_stats["total"] == 0:
+        logger.warning("Skipping 12_effective_offered_latency_cdf: no requests loaded")
+        return
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.5, 7.2), dpi=300)
+    fig.patch.set_facecolor("#ffffff")
+
+    # Panel A: Empirical CDF of Admitted Request RTT (ms) and TTFT (ms)
+    ax1.axvline(1000.0, color="#059669", linestyle=":", linewidth=1.8, label="TTFT SLO Threshold (1,000 ms)", zorder=2)
+    ax1.axvline(3000.0, color="#dc2626", linestyle="--", linewidth=1.8, label="RTT SLO Threshold (3,000 ms)", zorder=2)
+
+    if len(b_stats["adm_rtt"]) > 0:
+        y_b = np.arange(1, len(b_stats["adm_rtt"]) + 1) / len(b_stats["adm_rtt"]) * 100.0
+        ax1.plot(
+            b_stats["adm_rtt"], y_b, color="#ea580c", linewidth=2.4, linestyle="-",
+            label=f"Baseline RTT (Admitted: {b_stats['adm_rate']:.1f}%, n={b_stats['admitted']})", zorder=4,
+        )
+        y_bt = np.arange(1, len(b_stats["adm_ttft"]) + 1) / len(b_stats["adm_ttft"]) * 100.0
+        ax1.plot(
+            b_stats["adm_ttft"], y_bt, color="#f97316", linewidth=2.0, linestyle="--",
+            label=f"Baseline TTFT (Admitted: {b_stats['adm_rate']:.1f}%)", zorder=4,
+        )
+    else:
+        ax1.plot(
+            [], [], color="#dc2626", linewidth=2.0, linestyle="-",
+            label="Baseline RTT/TTFT (Admitted: 0.0% — 100% Outage)",
+        )
+        ax1.text(
+            0.50, 0.22,
+            "× Baseline 100% Outage (0 Admitted Requests)\nAdmitted-only CDF undefined for Baseline",
+            transform=ax1.transAxes, ha="center", va="center", fontsize=8.8, fontweight="bold", color="#dc2626",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#fef2f2", edgecolor="#dc2626", lw=1.1),
+        )
+
+    if len(p_stats["adm_rtt"]) > 0:
+        y_p = np.arange(1, len(p_stats["adm_rtt"]) + 1) / len(p_stats["adm_rtt"]) * 100.0
+        ax1.plot(
+            p_stats["adm_rtt"], y_p, color="#1d4ed8", linewidth=2.4, linestyle="-",
+            label=f"Proposed RTT (Admitted: {p_stats['adm_rate']:.1f}%, n={p_stats['admitted']})", zorder=5,
+        )
+        y_pt = np.arange(1, len(p_stats["adm_ttft"]) + 1) / len(p_stats["adm_ttft"]) * 100.0
+        ax1.plot(
+            p_stats["adm_ttft"], y_pt, color="#3b82f6", linewidth=2.0, linestyle="--",
+            label=f"Proposed TTFT (Admitted: {p_stats['adm_rate']:.1f}%)", zorder=5,
+        )
+    else:
+        ax1.plot(
+            [], [], color="#dc2626", linewidth=2.0, linestyle="-",
+            label="Proposed RTT/TTFT (Admitted: 0.0% — 100% Outage)",
+        )
+
+    max_adm_x = max(
+        float(b_stats["adm_rtt"][-1]) if len(b_stats["adm_rtt"]) > 0 else 4500.0,
+        float(p_stats["adm_rtt"][-1]) if len(p_stats["adm_rtt"]) > 0 else 4500.0,
+        4500.0,
+    )
+    ax1.set_xlim(0, min(max_adm_x * 1.05, 15000.0))
+    ax1.set_ylim(0, 105)
+    ax1.set_title(
+        "[Panel A: Empirical CDF of Admitted Requests Only (HTTP 200 OK)]\n"
+        "(Conditioned on Admission — Excludes Shed 503 & Timeout Requests)",
+        fontweight="bold", fontsize=11.0, color="#0f172a",
+    )
+    ax1.set_xlabel("Admitted Request Latency (ms)", fontweight="bold")
+    ax1.set_ylabel("Empirical Cumulative Probability (%)", fontweight="bold")
+    ax1.grid(True, linestyle="--", alpha=0.45)
+    ax1.legend(loc="lower right", fontsize=8.0, framealpha=0.95)
+
+    # Panel B: Sensitivity Analysis — Effective Offered RTT CDF with SLO_PENALTY_MS
+    ax2.axvline(3000.0, color="#dc2626", linestyle="--", linewidth=1.8, label="RTT SLO Threshold (3,000 ms)", zorder=2)
+    ax2.axvline(
+        slo_penalty_ms, color="#7f1d1d", linestyle="-.", linewidth=1.8,
+        label=f"Outage Penalty Plateau (SLO_PENALTY_MS = {slo_penalty_ms:,.0f} ms)", zorder=2,
+    )
+
+    if len(b_stats["eff_rtt"]) > 0:
+        yb_eff = np.arange(1, len(b_stats["eff_rtt"]) + 1) / len(b_stats["eff_rtt"]) * 100.0
+        ax2.step(
+            b_stats["eff_rtt"], yb_eff, where="post", color="#ea580c", linewidth=2.5,
+            label=(
+                f"Baseline All-Offered RTT (SLO Pass ≤3s: {b_stats['all_req_slo_pass_rate']:.1f}%, "
+                f"503/Timeout: {b_stats['outage_rate']:.1f}%)"
+            ),
+            zorder=4,
+        )
+    if len(p_stats["eff_rtt"]) > 0:
+        yp_eff = np.arange(1, len(p_stats["eff_rtt"]) + 1) / len(p_stats["eff_rtt"]) * 100.0
+        ax2.step(
+            p_stats["eff_rtt"], yp_eff, where="post", color="#1d4ed8", linewidth=2.5,
+            label=(
+                f"Proposed All-Offered RTT (SLO Pass ≤3s: {p_stats['all_req_slo_pass_rate']:.1f}%, "
+                f"503/Timeout: {p_stats['outage_rate']:.1f}%)"
+            ),
+            zorder=5,
+        )
+
+    # Mark All-Request RTT-SLO Pass Rate % at 3,000 ms and Penalty Plateau at 30,000 ms
+    ax2.scatter([3000.0, 3000.0], [b_stats["all_req_slo_pass_rate"], p_stats["all_req_slo_pass_rate"]],
+                color=["#ea580c", "#1d4ed8"], s=55, zorder=6)
+    ax2.annotate(
+        f"All-Request RTT-SLO Pass Rate @ 3,000 ms:\n"
+        f"• Baseline: {b_stats['all_req_slo_pass_rate']:.1f}% ({b_stats['admitted']}/{b_stats['total']} admitted)\n"
+        f"• Proposed: {p_stats['all_req_slo_pass_rate']:.1f}% ({p_stats['admitted']}/{p_stats['total']} admitted)\n"
+        f"Outage Penalty Plateau @ {slo_penalty_ms:,.0f} ms:\n"
+        f"• Baseline 503/Timeout: {b_stats['outage_rate']:.1f}% ({b_stats['shed_or_timeout']} reqs)\n"
+        f"• Proposed 503/Timeout: {p_stats['outage_rate']:.1f}% ({p_stats['shed_or_timeout']} reqs)",
+        xy=(3000.0, p_stats["all_req_slo_pass_rate"]),
+        xytext=(slo_penalty_ms * 0.48, 28.0),
+        arrowprops=dict(arrowstyle="->", color="#1e40af", lw=1.2),
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#eff6ff", edgecolor="#3b82f6", lw=1.0),
+        fontsize=8.0, fontweight="bold", color="#1e3a8a", ha="center", zorder=7,
+    )
+
+    ax2.set_xlim(0, max(31000.0, slo_penalty_ms * 1.04))
+    ax2.set_ylim(0, 105)
+    ax2.set_title(
+        f"[Panel B: Sensitivity Analysis — Effective Offered RTT CDF (SLO_PENALTY_MS = {slo_penalty_ms:,.0f} ms)]\n"
+        "(All Offered Non-Warmup Requests: HTTP 503 & Timeouts Assigned Fixed Penalty)",
+        fontweight="bold", fontsize=11.0, color="#0f172a",
+    )
+    ax2.set_xlabel(f"Effective Offered RTT (ms) [Sensitivity Penalty = {slo_penalty_ms:,.0f} ms]", fontweight="bold")
+    ax2.set_ylabel("Empirical Cumulative Probability (%)", fontweight="bold")
+    ax2.grid(True, linestyle="--", alpha=0.45)
+    ax2.legend(loc="upper left", fontsize=8.0, framealpha=0.95)
+
+    fig.suptitle(
+        f"Figure 12: Admitted Latency CDF vs. All-Request Effective Offered Latency Sensitivity Analysis (SLO_PENALTY_MS = {slo_penalty_ms:,.0f} ms)",
+        fontsize=12.8, fontweight="bold", y=0.98, color="#0f172a",
+    )
+    plt.tight_layout(rect=[0, 0.02, 1, 0.94])
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out_file, dpi=300)
+    plt.close(fig)
+    logger.info("[✓] Saved Effective Offered Latency CDF: %s", out_file)
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Plot Ramp-Up Scalability Benchmark Results")
     parser.add_argument("--results-dir", type=Path, default=Path("/home/member/5g-placement-controller/test/results/unified_benchmark/proposed_v_hpa_1"))
@@ -1070,6 +1394,12 @@ def main() -> None:
 
     # 6. Comprehensive 4-Panel Dashboard
     plot_00_comprehensive_dashboard(base_metrics, prop_metrics, out_dir / "00_comprehensive_scalability_dashboard.png")
+
+    # 7. Effective Offered Latency Sensitivity CDF
+    if base_csv and prop_csv:
+        plot_12_effective_offered_latency_cdf(
+            base_csv, prop_csv, out_dir / "12_effective_offered_latency_cdf.png"
+        )
 
     logger.info("\n[✓] All scalability and mobility figures successfully generated in %s!", out_dir)
 

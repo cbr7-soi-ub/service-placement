@@ -136,14 +136,24 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
     ax1.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
     ax1.axhline(1000, color="#dc2626", linestyle="--", linewidth=1.6, label="Target TTFT SLO Threshold (1,000 ms)", zorder=4)
 
-    for i in range(n_phases):
-        ax1.annotate(f"{b_g2_ttft[i]:.0f}", (x[i], b_g2_ttft[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        y_off = -17 if p_g2_ttft[i] < (max(b_g2_ttft + p_g2_ttft) * 0.85) else 10
-        ax1.annotate(f"{p_g2_ttft[i]:.0f}", (x[i], p_g2_ttft[i]), textcoords="offset points", xytext=(0, y_off),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
-
     max_p1 = max(b_g2_ttft + p_g2_ttft) if (b_g2_ttft + p_g2_ttft) else 4000.0
+    for i in range(n_phases):
+        if b_g2_ttft[i] == 0:
+            ax1.scatter([x[i]], [0.0], marker="X", s=90, color="#dc2626", zorder=7)
+            ax1.annotate("×Outage", (x[i], 0.0), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax1.annotate(f"{b_g2_ttft[i]:.0f}", (x[i], b_g2_ttft[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+
+        if p_g2_ttft[i] == 0:
+            ax1.scatter([x[i]], [0.0], marker="X", s=90, color="#dc2626", zorder=7)
+            ax1.annotate("×Outage", (x[i], 0.0), textcoords="offset points", xytext=(0, -17 if b_g2_ttft[i] == 0 else 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            y_off = -17 if p_g2_ttft[i] < (max_p1 * 0.85) else 10
+            ax1.annotate(f"{p_g2_ttft[i]:.0f}", (x[i], p_g2_ttft[i]), textcoords="offset points", xytext=(0, y_off),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#1e3a8a")
     ax1.set_ylabel("gNB-2 TTFT P50 (ms)", fontweight="bold")
     ax1.set_title("[Panel A: Cell Site 1 (gNodeB-2) Interactive TTFT Progression (GPU Queue Wait W_q + Edge Network)]",
                   fontweight="bold", fontsize=11.5)
@@ -163,14 +173,24 @@ def plot_15_network_latency_continuous(base_json: Path, prop_json: Path, out_fil
     ax2.axhline(500, color="#059669", linestyle=":", linewidth=1.5, label="Interactive Perception Target (500 ms)", zorder=3)
     ax2.axhline(1000, color="#dc2626", linestyle="--", linewidth=1.6, label="Target TTFT SLO Threshold (1,000 ms)", zorder=4)
 
-    for i in range(n_phases):
-        ax2.annotate(f"{b_g3_ttft[i]:.0f}", (x[i], b_g3_ttft[i]), textcoords="offset points", xytext=(0, 9),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
-        y_off = -17 if p_g3_ttft[i] < (max(b_g3_ttft + p_g3_ttft) * 0.85) else 10
-        ax2.annotate(f"{p_g3_ttft[i]:.0f}", (x[i], p_g3_ttft[i]), textcoords="offset points", xytext=(0, y_off),
-                     ha="center", fontsize=7.5, fontweight="bold", color="#6d28d9")
-
     max_p2 = max(b_g3_ttft + p_g3_ttft) if (b_g3_ttft + p_g3_ttft) else 4000.0
+    for i in range(n_phases):
+        if b_g3_ttft[i] == 0:
+            ax2.scatter([x[i]], [0.0], marker="X", s=90, color="#dc2626", zorder=7)
+            ax2.annotate("×Outage", (x[i], 0.0), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            ax2.annotate(f"{b_g3_ttft[i]:.0f}", (x[i], b_g3_ttft[i]), textcoords="offset points", xytext=(0, 9),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#9a3412")
+
+        if p_g3_ttft[i] == 0:
+            ax2.scatter([x[i]], [0.0], marker="X", s=90, color="#dc2626", zorder=7)
+            ax2.annotate("×Outage", (x[i], 0.0), textcoords="offset points", xytext=(0, -17 if b_g3_ttft[i] == 0 else 9),
+                         ha="center", fontsize=7.0, fontweight="bold", color="#dc2626")
+        else:
+            y_off = -17 if p_g3_ttft[i] < (max_p2 * 0.85) else 10
+            ax2.annotate(f"{p_g3_ttft[i]:.0f}", (x[i], p_g3_ttft[i]), textcoords="offset points", xytext=(0, y_off),
+                         ha="center", fontsize=7.5, fontweight="bold", color="#6d28d9")
     ax2.set_ylabel("gNB-3 TTFT P50 (ms)", fontweight="bold")
     ax2.set_title("[Panel B: Cell Site 2 (gNodeB-3) Interactive TTFT Progression (GPU Queue Wait W_q + Edge Network)]",
                   fontweight="bold", fontsize=11.5)
