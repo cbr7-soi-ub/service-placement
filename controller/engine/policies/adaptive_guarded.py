@@ -369,7 +369,16 @@ class AdaptiveGuardedPolicy(BasePolicy):
                 and len(valid_curr) == target_replicas
                 and not allow_single_replica_handover
             ):
-                chosen_nodes = valid_curr
+                if target_replicas >= 2 and total_lambda > 0.0:
+                    edge_curr = [n for n in valid_curr if not (n == "core-5g" or n.startswith("core"))]
+                    chosen_nodes = list(edge_curr)
+                    for item in node_scores:
+                        if len(chosen_nodes) >= target_replicas:
+                            break
+                        if item[0].name not in chosen_nodes:
+                            chosen_nodes.append(item[0].name)
+                else:
+                    chosen_nodes = valid_curr
             elif scale_direction == "NONE" and allow_single_replica_handover:
                 chosen_nodes = [item[0].name for item in node_scores[:target_replicas]]
             elif scale_direction == "DOWN":
