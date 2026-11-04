@@ -1,3 +1,6 @@
+> [!WARNING]
+> **DEPRECATED / SUPERSEDED:** This interim calibrated runbook has been subsumed into the unified benchmark execution framework. Please refer to **`test/runbooks/RUNBOOK_UNIFIED_EXECUTION.md`**.
+
 # Runbook: Option A Calibrated HPA Round-Robin Benchmark (Tier 7 Alignment & Scaled HPA)
 
 **Context & Motivation:**

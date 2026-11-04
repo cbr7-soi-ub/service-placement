@@ -1,3 +1,6 @@
+> [!WARNING]
+> **DEPRECATED / SUPERSEDED:** This runbook contains legacy direct NodePort (:30088) parameters that bypass the UPF Envoy data plane. Please use the canonical **`test/runbooks/RUNBOOK_UNIFIED_EXECUTION.md`** for the definitive 2×3 evaluation matrix.
+
 # Experiment 1 Runbook: Apples-to-Apples Cluster Round-Robin (`max_replicas=3`)
 
 ## 1. Goal & Scientific Hypothesis

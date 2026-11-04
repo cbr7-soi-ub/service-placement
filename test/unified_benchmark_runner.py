@@ -1613,7 +1613,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                     )
                     switch_ueransim_split(wl, split_str, script_dir)
                     await asyncio.sleep(4.0)
-                    for _ in range(25):
+                    for _ in range(45):
                         if len(gnb2_tuns) >= gnb2_ues and len(gnb3_tuns) >= gnb3_ues:
                             break
                         await asyncio.sleep(1.0)
@@ -2110,6 +2110,12 @@ def parse_args() -> argparse.Namespace:
         dest="auto_switch_ues",
         action="store_false",
         help="Disable automatic UERANSIM UE phase switching (run in direct LAN mode)",
+    )
+    parser.add_argument(
+        "--allow-tun-fallback",
+        action="store_true",
+        default=False,
+        help="Allow benchmark to proceed with available TUNs on transient deficits rather than aborting",
     )
 
     # Output & Diagnostics

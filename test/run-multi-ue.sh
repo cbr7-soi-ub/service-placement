@@ -266,6 +266,10 @@ stop_all_ues() {
       ip link delete "${tun}" 2>/dev/null || true
     done
   fi
+  if [[ "${stopped}" -ge 20 ]]; then
+    echo "    [*] Allowing 5.0s buffer for 5G Core AMF/SMF context release..."
+    sleep 5.0
+  fi
   echo "    [✓] All uesimtun interfaces cleared."
 }
 

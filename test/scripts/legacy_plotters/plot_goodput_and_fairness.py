@@ -167,16 +167,16 @@ def plot_figure_20_goodput(
     ax_a.bar(x + width/2, p_503, width, bottom=p_succ, label="Proposed Shed (503)", color="#85c1e9", hatch="//", edgecolor="black", linewidth=0.6)
     ax_a.bar(x + width/2, p_0, width, bottom=[s + f for s, f in zip(p_succ, p_503)], label="Proposed Timeout (0)", color="#5d6d7e", hatch="..", edgecolor="black", linewidth=0.6)
 
-    # Add gain callout for Admitted at Tier 28
-    gain_admit_28 = ((p_succ[-1] - b_succ[-1]) / b_succ[-1]) * 100.0
-    ax_a.annotate(
-        f"+{gain_admit_28:.1f}%\nAdmitted",
-        xy=(x[-1] + width/2, p_succ[-1] / 2),
-        xytext=(x[-1] + width/2, p_succ[-1] / 2 + 300),
-        ha="center", va="center",
-        fontsize=8.5, fontweight="bold", color="white",
-        bbox=dict(boxstyle="round,pad=0.2", facecolor="#1b4f72", edgecolor="none", alpha=0.9),
-    )
+    if b_succ[-1] > 0:
+        gain_admit_28 = ((p_succ[-1] - b_succ[-1]) / b_succ[-1]) * 100.0
+        ax_a.annotate(
+            f"+{gain_admit_28:.1f}%\nAdmitted",
+            xy=(x[-1] + width/2, p_succ[-1] / 2),
+            xytext=(x[-1] + width/2, p_succ[-1] / 2 + 300),
+            ha="center", va="center",
+            fontsize=8.5, fontweight="bold", color="white",
+            bbox=dict(boxstyle="round,pad=0.2", facecolor="#1b4f72", edgecolor="none", alpha=0.9),
+        )
 
     ax_a.set_title("(a) Traffic Admission & Ingress Shedding Breakdown", fontweight="bold", pad=8)
     ax_a.set_xlabel("Offered Workload Tier (Concurrent UEs)")
@@ -202,7 +202,7 @@ def plot_figure_20_goodput(
 
     # Annotate Goodput Gains
     for idx, w in enumerate(tiers):
-        if w > 7:
+        if w > 7 and b_gp_rps[idx] > 0:
             gain = ((p_gp_rps[idx] - b_gp_rps[idx]) / b_gp_rps[idx]) * 100.0
             ax_b.annotate(
                 f"+{gain:.1f}%\nGoodput",
@@ -232,7 +232,7 @@ def plot_figure_20_goodput(
     ax_c.plot(tiers, p_tok, marker="^", color=COLOR_PROP, linewidth=2.2, markersize=7, label="Proposed Tokens/s")
 
     for idx, w in enumerate(tiers):
-        if w > 7:
+        if w > 7 and b_tok[idx] > 0:
             gain_tok = ((p_tok[idx] - b_tok[idx]) / b_tok[idx]) * 100.0
             ax_c.annotate(
                 f"+{gain_tok:.1f}%",
@@ -515,13 +515,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    repo_root = Path(__file__).resolve().parent.parent
-    res_dir = Path(args.results_dir)
-    if not res_dir.is_absolute():
-        res_dir = repo_root / res_dir
-    out_dir = Path(args.output_dir) if args.output_dir else res_dir
-    if not out_dir.is_absolute():
-        out_dir = repo_root / out_dir
+    res_dir = Path(args.results_dir).resolve()
+    out_dir = Path(args.output_dir).resolve() if args.output_dir else res_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("Loading benchmark traces from: %s", res_dir)

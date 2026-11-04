@@ -1,3 +1,6 @@
+> [!WARNING]
+> **DEPRECATED / SUPERSEDED:** This runbook contains legacy parameters and direct NodePort/Envoy routing commands that have been superseded. Please use the canonical **`test/runbooks/RUNBOOK_UNIFIED_EXECUTION.md`** for the definitive 2×3 evaluation matrix.
+
 # 5G MEC UPF Envoy Benchmark Runbook
 **Two Unified Testing Paradigms: Cluster Round-Robin vs. Locality-Preferred Spillover**
 
