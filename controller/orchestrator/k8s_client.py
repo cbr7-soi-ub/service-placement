@@ -6,9 +6,10 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
-
+import urllib.request
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 import yaml
@@ -213,6 +214,48 @@ class KubernetesPlacementClient:
         except Exception as exc:
             logger.debug("Error during readiness gate reconciliation: %s", exc)
         return admitted
+    def get_pod_active_requests(
+        self, pod_ip: str, port: int = 8000, timeout: float = 2.0
+    ) -> tuple[int | None, int | None]:
+        """Fetch active (running, waiting) request counts from vLLM Prometheus metrics endpoint.
+
+        Returns (running_count, waiting_count) or (None, None) if unreachable.
+        """
+        url = f"http://{pod_ip}:{port}/metrics"
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "5g-placement-controller-drain"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None, None
+                text = resp.read().decode("utf-8", errors="replace")
+                running: int | None = None
+                waiting: int | None = None
+                for line in text.splitlines():
+                    if line.startswith("#"):
+                        continue
+                    if re.match(r"^vllm:num_requests_running(?:\{|\s)", line):
+                        m = re.search(r"\s+(\S+)\s*$", line)
+                        if m:
+                            try:
+                                running = int(float(m.group(1)))
+                            except ValueError:
+                                pass
+                    elif re.match(r"^vllm:num_requests_waiting(?:\{|\s)", line) and "by_reason" not in line:
+                        m = re.search(r"\s+(\S+)\s*$", line)
+                        if m:
+                            try:
+                                waiting = int(float(m.group(1)))
+                            except ValueError:
+                                pass
+                    if running is not None and waiting is not None:
+                        break
+                return running, waiting
+        except Exception as exc:
+            logger.debug("Failed querying pod active requests at %s: %s", url, exc)
+            return None, None
+
 
     def get_deployment_replica_status(
         self, deployment_name: str, namespace: str | None = None
@@ -707,6 +750,11 @@ class KubernetesPlacementClient:
                         },
                     },
                     "template": {
+                        "metadata": {
+                            "labels": {
+                                "mec.5g/site": target_node,
+                            }
+                        },
                         "spec": {
                             "nodeSelector": {
                                 "hardware-type": "gpu",
@@ -1063,29 +1111,20 @@ class KubernetesPlacementClient:
 
             # 6. Withdraw source pod from routing pool before termination
             logger.info(
-                "[LMCACHE-KV-MIGRATION] Withdrawing source pod '%s' from routing by relabeling to 'app=vllm-edge-inference-draining'...",
+                "[LMCACHE-KV-MIGRATION] Withdrawing source pod '%s' from routing by relabeling to 'app=%s-draining'...",
                 source_pod,
+                deployment_name,
             )
             try:
                 self._core_v1.patch_namespaced_pod(
                     name=source_pod,
                     namespace=ns,
-                    body={"metadata": {"labels": {"app": f"{deployment_name}-draining"}}},
+                    body={"metadata": {"labels": {"app": f"{deployment_name}-draining", "mec.5g/site": "draining"}}},
                 )
             except Exception as lbl_exc:
                 logger.debug("Failed relabeling source pod for drain: %s", lbl_exc)
 
-            # Wait for Envoy DNS/Endpoint refresh (5s) + in-flight request completion while source server stays 100% alive
-            drain_window_sec = 8.0
-            logger.info(
-                "[LMCACHE-KV-MIGRATION] Holding isolated source pod '%s' alive for %.1fs drain window while traffic completes on target '%s'...",
-                source_pod,
-                drain_window_sec,
-                target_pod_name,
-            )
-            time.sleep(drain_window_sec)
-
-            # 7. Cutover traffic: Clear minReadySeconds=0
+            # 7. Cutover traffic: Clear minReadySeconds=0 so target pod immediately satisfies Availability
             cutover_patch = {
                 "metadata": {
                     "annotations": {
@@ -1105,6 +1144,56 @@ class KubernetesPlacementClient:
                 body=cutover_patch,
             )
 
+            # 8. Active in-flight requests drain
+            # Initial settle window allows EndpointSlice/Envoy EDS to propagate withdrawal to ingresses
+            initial_settle_sec = 3.0
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Waiting %.1fs for endpoint withdrawal to propagate across cluster ingresses...",
+                initial_settle_sec,
+            )
+            time.sleep(initial_settle_sec)
+
+            drain_timeout_sec = 30.0
+            drained = False
+            drain_start = time.monotonic()
+            if source_pod_ip:
+                logger.info(
+                    "[LMCACHE-KV-MIGRATION] Actively monitoring source pod '%s' (IP: %s) until in-flight requests finish (timeout=%.1fs)...",
+                    source_pod,
+                    source_pod_ip,
+                    drain_timeout_sec,
+                )
+                while time.monotonic() - drain_start < drain_timeout_sec:
+                    running, waiting = self.get_pod_active_requests(source_pod_ip)
+                    if running is not None and waiting is not None:
+                        if running == 0 and waiting == 0:
+                            drained = True
+                            elapsed = time.monotonic() - drain_start
+                            logger.info(
+                                "[LMCACHE-KV-MIGRATION] Source pod '%s' queue completely drained (running=0, waiting=0) in %.2fs.",
+                                source_pod,
+                                elapsed,
+                            )
+                            break
+                        logger.info(
+                            "[LMCACHE-KV-MIGRATION] Source pod '%s' still has in-flight requests (running=%d, waiting=%d); holding pod alive...",
+                            source_pod,
+                            running,
+                            waiting,
+                        )
+                    else:
+                        logger.debug("[LMCACHE-KV-MIGRATION] Unable to query metrics on %s; waiting...", source_pod_ip)
+                    time.sleep(0.5)
+
+            if not drained:
+                elapsed = time.monotonic() - drain_start
+                logger.warning(
+                    "[LMCACHE-KV-MIGRATION] Source pod '%s' drain window finished after %.1fs. Proceeding with graceful termination.",
+                    source_pod,
+                    elapsed,
+                )
+
+            # 9. Gracefully delete source pod
             try:
                 self._core_v1.delete_namespaced_pod(name=source_pod, namespace=ns)
                 logger.info(

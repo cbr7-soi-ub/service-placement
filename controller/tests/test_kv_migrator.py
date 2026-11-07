@@ -465,10 +465,10 @@ class TestLMCacheKVMigrator(unittest.TestCase):
             execute=True,
         )
 
-        # Resilient behavior: partial success does NOT abort entire migration!
-        self.assertEqual(res.status, "cache_verified")
+        # Resilient behavior: partial success verifies completed sessions and returns partially_verified
+        self.assertEqual(res.status, "partially_verified")
         self.assertEqual(res.total_verified_chunks, 1)
-        self.assertTrue(res.kv_ready_for_new_requests)
+        self.assertFalse(res.kv_ready_for_new_requests)
         self.assertEqual(res.sessions[0]["action"], "prefetch")
         self.assertEqual(res.sessions[1]["action"], "failed_prefetch")
 
@@ -565,8 +565,11 @@ class TestK8sKVOrchestration(unittest.TestCase):
         ready_cond = MagicMock()
         ready_cond.type = "Ready"
         ready_cond.status = "True"
-        dst_pod.status.conditions = [ready_cond]
-
+        cr_cond = MagicMock()
+        cr_cond.type = "ContainersReady"
+        cr_cond.status = "True"
+        dst_pod.status.conditions = [ready_cond, cr_cond]
+        mock_core_v1.read_namespaced_pod_status.return_value = dst_pod
         mock_core_v1.list_namespaced_pod.return_value.items = [src_pod, dst_pod]
 
         settings = KubernetesSettings(default_namespace="services", dry_run=False)
@@ -595,12 +598,18 @@ class TestK8sKVOrchestration(unittest.TestCase):
         )
         client._connected = True
 
-        res = client.migrate_deployment_with_kv(
-            deployment_name="vllm-edge-inference",
-            source_node="gnb-2",
-            target_node="gnb-3",
-            namespace="services",
-        )
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.__enter__.return_value = mock_resp
+        with patch("urllib.request.urlopen", return_value=mock_resp), \
+             patch.object(client, "get_pod_active_requests", return_value=(0, 0)), \
+             patch("time.sleep"):
+            res = client.migrate_deployment_with_kv(
+                deployment_name="vllm-edge-inference",
+                source_node="gnb-2",
+                target_node="gnb-3",
+                namespace="services",
+            )
 
         self.assertTrue(res.success)
         self.assertEqual(res.mechanism, "lmcache-kv-migration")
