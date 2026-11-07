@@ -511,6 +511,9 @@ class TestResourceAwarePlacement(unittest.TestCase):
             },
         )
         self.assertIn("nodeSelector -> {'kubernetes.io/hostname': 'gnb-2'}", result.message)
+        # Relocation is a Deployment rollout, never a direct eviction of the
+        # only serving pod before its replacement is ready.
+        mock_core_v1.delete_namespaced_pod.assert_not_called()
 
     def test_actuate_policy_decision_clean_template_does_not_inject_hostname_pin(self) -> None:
         """When Deployment has clean nodeSelector={'hardware-type': 'gpu'}, scale_direction=NONE is a true noop."""

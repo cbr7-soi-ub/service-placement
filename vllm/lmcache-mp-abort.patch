@@ -1,0 +1,232 @@
+# Backport of LMCache/LMCache#4939 (commit 1438f369be2e70a137da2073425c0978df78ec14),
+# adapted to LMCache 0.5.5+g05a013b2. Includes repeated-finished-ID deduplication.
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -594,6 +594,9 @@
+                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
+             )
+             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
++            # One-shot scheduler-to-worker markers for requests aborted while
++            # their remote retrieve is still active.
++            self._aborted_retrieve_req_ids: set[str] = set()
+ 
+             # GPU block pool reference
+             self._gpu_block_pool: "BlockPool | None" = None
+@@ -756,6 +759,10 @@
+         """
+         metadata = self._get_connector_metadata()
+         assert isinstance(metadata, LMCacheMPConnectorMetadata)
++        if not self.lazy_offload:
++            self.worker_adapter.mark_aborted_retrieves(
++                metadata.aborted_retrieve_req_ids
++            )
+ 
+         request_ids = []
+         ops = []
+@@ -1210,6 +1217,8 @@
+         """
+         metadata = LMCacheMPConnectorMetadata()
+         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
++        metadata.aborted_retrieve_req_ids = self._aborted_retrieve_req_ids
++        self._aborted_retrieve_req_ids = set()
+ 
+         self._process_retrieve_requests(metadata)
+         self._process_new_requests(scheduler_output, metadata)
+@@ -1231,6 +1240,11 @@
+             connector_output (KVConnectorOutput): the worker-side
+                 connectors output.
+         """
++        for request_id in connector_output.finished_recving or ():
++            tracker = self.request_trackers.get(request_id)
++            if tracker is not None and tracker.state == LMCacheMPRequestState.LOADING:
++                tracker.state = LMCacheMPRequestState.READY
++
+         if not self.lazy_offload:
+             return
+         if not self._gpu_block_pool:
+@@ -1267,6 +1281,13 @@
+             returned by the engine.
+         """
+ 
++        tracker = self.request_trackers.get(request.request_id)
++        load_in_flight = (
++            tracker is not None and tracker.state == LMCacheMPRequestState.LOADING
++        )
++        if load_in_flight and not self.lazy_offload:
++            self._aborted_retrieve_req_ids.add(request.request_id)
++
+         params: dict[str, Any] | None = getattr(request, "kv_transfer_params", None)
+         return_params: dict[str, Any] | None = {} if params is not None else None
+ 
+@@ -1275,9 +1296,10 @@
+             and return_params is not None
+             and "cached_token_stats" in params
+         ):
+-            request_tracker = self._get_request_tracker(request.request_id)
+-            num_vllm = request_tracker.num_vllm_hit_tokens
+-            num_lmcache = request_tracker.num_lmcache_hit_tokens
++            if tracker is None:
++                tracker = self._get_request_tracker(request.request_id)
++            num_vllm = tracker.num_vllm_hit_tokens
++            num_lmcache = tracker.num_lmcache_hit_tokens
+             return_params["cached_token_stats"] = {
+                 "num_vllm_cached_tokens": num_vllm,
+                 "num_lmcache_cached_tokens": num_lmcache,
+@@ -1295,9 +1317,10 @@
+         self.scheduler_adapter.cleanup_lookup_result(request.request_id)
+ 
+         if self.lazy_offload:
+-            self._pending_store.mark_req_finished(request.request_id)
++            if not load_in_flight:
++                self._pending_store.mark_req_finished(request.request_id)
+             return False, (return_params or None)
+-        return True, (return_params or None)
++        return not load_in_flight, (return_params or None)
+ 
+     def request_finished_all_groups(
+         self,
+@@ -1401,7 +1424,9 @@
+             )
+             if r_metadata is not None:
+                 metadata.add_request_metadata(r_metadata)
+-            request_tracker.state = LMCacheMPRequestState.READY
++                request_tracker.state = LMCacheMPRequestState.LOADING
++            else:
++                request_tracker.state = LMCacheMPRequestState.READY
+ 
+     def _process_new_requests(
+         self,
+@@ -1416,6 +1441,8 @@
+             num_new_tokens = scheduler_output.num_scheduled_tokens[new_request.req_id]
+             request_tracker.increase_num_scheduled_tokens(num_new_tokens)
+ 
++            if request_tracker.state == LMCacheMPRequestState.LOADING:
++                continue
+             r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+                 request_tracker,
+                 lmcache_tokens_per_chunk,
+@@ -1456,6 +1483,8 @@
+             num_new_tokens = scheduler_output.num_scheduled_tokens[request_id]
+             request_tracker.increase_num_scheduled_tokens(num_new_tokens)
+ 
++            if request_tracker.state == LMCacheMPRequestState.LOADING:
++                continue
+             r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+                 request_tracker,
+                 lmcache_tokens_per_chunk,
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -31,13 +31,15 @@
+     """
+     State machine:
+     PREFETCHING -- update_state_after_alloc --> WAITING_FOR_LOAD
+-    WAITING_FOR_LOAD -- process_loading_requests --> READY
++    WAITING_FOR_LOAD -- process_loading_requests --> LOADING
++    LOADING -- finished_recving --> READY
+     READY -- failed async load --> BYPASS_LMCACHE
+     BYPASS_LMCACHE -- update_state_after_alloc --> READY
+     """
+ 
+     PREFETCHING = enum.auto()
+     WAITING_FOR_LOAD = enum.auto()
++    LOADING = enum.auto()
+     READY = enum.auto()
+     BYPASS_LMCACHE = enum.auto()
+ 
+@@ -359,6 +361,8 @@
+         super().__init__()
+         self.requests: list[LMCacheMPRequestMetadata] = []
+         self.need_flush_before_forward: bool = False
++        # Drained once by worker metadata processing in the next engine step.
++        self.aborted_retrieve_req_ids: set[str] = set()
+ 
+     def add_request_metadata(self, request_metadata: LMCacheMPRequestMetadata):
+         self.requests.append(request_metadata)
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -1292,6 +1292,11 @@
+         # submit_retrieve_request. get_finished must still report each id
+         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
+         self._dropped_retrieves: set[str] = set()
++        # Scheduler-confirmed aborts that occurred while a retrieve was in
++        # flight. This marker survives the window where a worker has already
++        # reported finished_recving and removed the retrieve future, but sees
++        # the engine-finished request ID in a later step.
++        self._aborted_retrieves: set[str] = set()
+ 
+         # The store requests that have finished execution in LMCache
+         self.finished_stores: set[str] = set()
+@@ -1824,6 +1829,21 @@
+         self._returned_finished.update(ret_stores)
+         return ret_stores
+ 
++    def mark_aborted_retrieves(self, request_ids: set[str]) -> None:
++        """Record scheduler-confirmed aborts of in-flight retrieves.
++
++        Args:
++            request_ids: Request IDs aborted while their retrieve was active.
++
++        Returns:
++            None.
++
++        Notes:
++            Markers persist across ``get_finished()`` calls until the matching
++            engine-finished notification is observed.
++        """
++        self._aborted_retrieves.update(request_ids)
++
+     @_lmcache_nvtx_annotate
+     def get_finished(
+         self, finished_req_ids_from_engine: set[str]
+@@ -1878,7 +1898,8 @@
+             finished_retrieves.update(dropped)
+ 
+             ret_stores = self._process_finished_stores(
+-                finished_stores, finished_req_ids_from_engine
++                finished_stores,
++                finished_req_ids_from_engine - self._aborted_retrieves,
+             )
+             # A request may have a pending retrieve AND appear in
+             # finished_req_ids_from_engine (it ran without loading KV after
+@@ -1886,6 +1907,13 @@
+             # first and deletes the request, so we must not also report it
+             # in finished_sending.
+             ret_stores -= finished_retrieves
++            # Async scheduling can repeat engine-finished IDs in later polls.
++            self._returned_finished.update(
++                finished_req_ids_from_engine & finished_retrieves
++            )
++            handled_aborts = finished_req_ids_from_engine & self._aborted_retrieves
++            self._returned_finished.update(handled_aborts)
++            self._aborted_retrieves.difference_update(handled_aborts)
+             return ret_stores, finished_retrieves
+ 
+         finished_stores = set()
+@@ -1938,10 +1966,25 @@
+         self._dropped_retrieves = set()
+         finished_retrieves.update(dropped)
+ 
++        # An engine-finished request can still have a retrieve in flight after
++        # an abort. It has no store completion for the scheduler to wait on;
++        # reporting both directions would let recv free the request before
++        # the scheduler processes send.
++        retrieving_req_ids = set(self.retrieve_futures) | finished_retrieves
++
+         # Update the internal states
+         ret_stores = self._process_finished_stores(
+-            finished_stores, finished_req_ids_from_engine
+-        )
++            finished_stores,
++            finished_req_ids_from_engine - retrieving_req_ids - self._aborted_retrieves,
++        )
++        # A suppressed engine-finished ID must stay suppressed if vLLM
++        # repeats it after the retrieve has left retrieve_futures.
++        self._returned_finished.update(
++            finished_req_ids_from_engine & retrieving_req_ids
++        )
++        handled_aborts = finished_req_ids_from_engine & self._aborted_retrieves
++        self._returned_finished.update(handled_aborts)
++        self._aborted_retrieves.difference_update(handled_aborts)
+ 
+         # the invocation of `get_finished` means that
+         # these requests' KV caches are already fully stored.

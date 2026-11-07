@@ -10,8 +10,8 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: vllm-edge-inference
@@ -40,7 +40,7 @@ spec:
                 values:
                 - vllm-edge-inference
             topologyKey: "kubernetes.io/hostname"
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 30
       nodeSelector:
         hardware-type: gpu
 
@@ -100,7 +100,6 @@ spec:
               --instance-id "${POD_NAME}" \
               --coordinator-url "http://lmcache-coordinator.services.svc.cluster.local:9300" \
               --coordinator-event-reporting \
-              --coordinator-event-flush-interval 1 \
               --p2p-listen-url "${POD_IP}:8500" \
               --p2p-advertise-url "${POD_IP}:8500" \
               --p2p-transfer-engine mooncake_te
@@ -127,12 +126,16 @@ spec:
           limits:
             cpu: "4"
             memory: "8Gi"
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 10"]
 
       # ==========================================
       # Container 2: vLLM Engine
       # ==========================================
       - name: vllm-serve
-        image: 10.34.211.140:30500/vllm-lmcache:v0.1
+        image: 10.34.211.140:30500/lmcache-mp-abort-candidate@sha256:474b01e934f734f4de5d59b3e08e02f0e375d69c143c6cea29bb6584dafb4954
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
@@ -165,10 +168,8 @@ spec:
             exec vllm serve Qwen/Qwen3-4B-AWQ \
               --host 0.0.0.0 \
               --port 8000 \
-              --enforce-eager \
               --gpu-memory-utilization 0.40 \
               --max-model-len 4096 \
-              --max-num-seqs 7 \
               --enable-per-request-metrics \
               --no-enable-prefix-caching \
               --kv-transfer-config \
@@ -193,6 +194,10 @@ spec:
           limits:
             cpu: "4"
             memory: "16Gi"
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 10"]
         readinessProbe:
           httpGet:
             path: /v1/models

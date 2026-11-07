@@ -1073,14 +1073,13 @@ class LMCacheKVMigrator:
             )
             logger.error("[KV Migrator] %s", res.error)
             return res
-
         if res.total_verified_chunks < res.total_expected_chunks:
-            logger.warning(
-                "[KV Migrator] Partial KV cache verification: %d/%d chunks verified on target pod.",
-                res.total_verified_chunks,
-                res.total_expected_chunks,
+            res.status = "partially_verified"
+            res.error = (
+                f"Partial KV cache verification: {res.total_verified_chunks}/{res.total_expected_chunks} chunks verified on target pod."
             )
-
+            logger.warning("[KV Migrator] %s", res.error)
+            return res
         # Step 4: Record target L1 bytes and verify size
         target_l1_bytes = 0
         try:

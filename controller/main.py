@@ -24,6 +24,7 @@ from engine.pipeline import DecisionPipeline, TargetSelector
 from engine.policies import (
     AdaptiveGuardedPolicy,
     BasePolicy,
+    ConcurrencyPolicy,
     GPUHpaPolicy,
     PolicyDecision,
     PureRatioPolicy,
@@ -196,6 +197,12 @@ class MECPlacementController:
                 "mobility": {
                     g: round(float(val), 2) for g, val in getattr(mobility_snapshot, "gnb_arrival_rates", {}).items()
                 },
+                "mobility_details": {
+                    "total_lambda": mobility_snapshot.total_lambda,
+                    "traffic_shares": mobility_snapshot.traffic_shares,
+                    "node_arrival_rates": mobility_snapshot.node_arrival_rates_lambda,
+                    "recording_rule_values": mobility_snapshot.raw.get("gnb_lambda", []),
+                },
                 "decision": {
                     "policy": policy_decision.policy_name,
                     "active_metric": active_m,
@@ -203,6 +210,7 @@ class MECPlacementController:
                     "target_replicas": policy_decision.target_replicas,
                     "target_nodes": policy_decision.target_nodes,
                     "scale_reason": policy_decision.scale_reason,
+                    "placement_reason": policy_decision.placement_reason,
                     "latency_ratio": round(float(policy_decision.latency_ratio), 2),
                 },
             }
@@ -495,7 +503,8 @@ def build_default_controller(
     slo_collector = (
         SLOCollector(mock_snapshot=SLOMetricsSnapshot(), metric_mode=active_metric)
         if mock_nodes is not None
-        else SLOCollector(settings=cfg.prometheus, metric_mode=active_metric)
+        else SLOCollector(settings=cfg.prometheus, metric_mode=active_metric,
+                          collect_vllm_demand=isinstance(policy, ConcurrencyPolicy))
     )
     mobility_collector = (
         MobilityCollector(mock_snapshot=MobilityMetricsSnapshot())
@@ -602,6 +611,9 @@ def print_policy_decision_summary(
         tol = m.get("tolerance", 0.10)
         gpu_badge = "[OK]" if ratio <= (1.0 + tol) else "[HPA TRIGGER]"
         metric_str = f"GPU Target : {avg_gpu:.1f}/{tgt_gpu:.0f}% [{ratio:.2f}x] {gpu_badge}"
+    elif decision.policy_name == "concurrency-only":
+        demand = m.get("vllm_outstanding_requests")
+        metric_str = f"vLLM demand    : {demand:g}" if m.get("demand_valid") else "vLLM demand    : unavailable"
     else:
         slo_badge = "[OK]" if ratio <= 1.0 else "[SLO VIOLATION]"
         metric_str = f"SLO ({active_m}) : {p90:.1f}/{slo:.0f}ms [{ratio:.2f}x] {slo_badge}"
@@ -613,6 +625,9 @@ def print_policy_decision_summary(
     mu_hat = m.get("mu_hat_rps", decision.estimated_mu_rps)
     knee = m.get("n_knee_per_replica", 0.0)
     model_str = f"Est Capacity   : {mu_hat:.1f} req/s (N_knee={knee:.1f})"
+    if decision.policy_name == "concurrency-only":
+        traffic_str = "Running + waiting (vLLM only)"
+        model_str = f"Safe / replica : {m.get('n_safe_per_replica', 0):g}"
 
     pend_suffix = f" ({decision.pending_replicas} Pend)" if decision.pending_replicas > 0 else ""
     rep_str = f"Replica State  : {decision.current_replicas} Ready{pend_suffix} -> {decision.target_replicas} [{decision.scale_direction}]"
@@ -636,6 +651,8 @@ def print_policy_decision_summary(
         print(_box_line("CLUSTER HARDWARE TELEMETRY & GPU UTILIZATION (HPA Target: 80%)"))
     elif decision.policy_name == "pure-ratio-reactive":
         print(_box_line("CLUSTER HARDWARE TELEMETRY & VRAM ALLOCATION (Pure Ratio)"))
+    elif decision.policy_name == "concurrency-only":
+        print(_box_line("CLUSTER HARDWARE TELEMETRY & CONCURRENCY ALLOCATION"))
     elif decision.policy_name.startswith("static"):
         print(_box_line("CLUSTER HARDWARE TELEMETRY & STATIC REPLICA ALLOCATION"))
     else:
@@ -898,9 +915,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--policy",
-        choices=["adaptive", "pure_ratio", "static_1", "static_2", "pipeline_only", "gpu_hpa"],
+        choices=["adaptive", "pure_ratio", "concurrency", "static_1", "static_2", "pipeline_only", "gpu_hpa"],
         default="adaptive",
         help="Scaling & placement policy strategy (default: 'adaptive' per Section 5)",
+    )
+    parser.add_argument(
+        "--concurrency-n-safe", type=float, default=None,
+        help="Required for concurrency policy: independently calibrated safe outstanding requests per Ready replica",
+    )
+    parser.add_argument(
+        "--concurrency-max-sample-age", type=float, default=30.0,
+        help="Maximum vLLM demand scrape age in seconds (default: 30)",
     )
     parser.add_argument(
         "--gpu-target-util",
@@ -917,8 +942,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--startup-lag",
         type=float,
-        default=60.0,
-        help="Replica startup lag T_startup in seconds (default: 60.0s)",
+        default=120.0,
+        help="Replica startup lag T_startup in seconds (default: 120.0s)",
     )
     parser.add_argument(
         "--cooldown-down",
@@ -1088,7 +1113,24 @@ def parse_args() -> argparse.Namespace:
         default=3.8,
         help="Initial estimated service capacity in req/s per replica (default: 3.8 for RTX 4090)",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--n-knee",
+        type=float,
+        default=7.0,
+        help="Calibrated saturation knee concurrency per replica (default: 7.0)",
+    )
+    parser.add_argument(
+        "--n-safe",
+        type=float,
+        default=6.0,
+        help="Calibrated safe in-flight concurrency per replica before proactive scale-up (default: 6.0)",
+    )
+    args = parser.parse_args()
+    if args.policy == "concurrency" and args.concurrency_n_safe is None:
+        parser.error("--policy concurrency requires a calibrated --concurrency-n-safe")
+    if args.policy == "concurrency" and (args.deployment != "vllm-edge-inference" or args.namespace != "services"):
+        parser.error("concurrency demand discovery currently supports only services/vllm-edge-inference")
+    return args
 
 
 def main() -> None:
@@ -1166,12 +1208,22 @@ def main() -> None:
             initial_mu_rps=args.initial_mu_rps,
             resource_weight=args.resource_weight,
             mobility_weight=args.locality_weight,
+            n_knee_per_replica=args.n_knee,
+            n_safe_per_replica=args.n_safe,
         )
     elif args.policy == "pure_ratio":
         policy = PureRatioPolicy(
             slo_target_ms=args.slo_ms,
             min_replicas=1,
             max_replicas=args.max_replicas,
+        )
+    elif args.policy == "concurrency":
+        policy = ConcurrencyPolicy(
+            n_safe_per_replica=args.concurrency_n_safe,
+            min_replicas=1,
+            max_replicas=args.max_replicas,
+            cooldown_down_sec=args.cooldown_down,
+            max_sample_age_sec=args.concurrency_max_sample_age,
         )
     elif args.policy == "static_1":
         policy = StaticPolicy(target_replicas=1)

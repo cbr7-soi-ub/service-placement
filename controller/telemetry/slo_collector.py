@@ -9,6 +9,8 @@ import urllib.parse
 import urllib.request
 import json
 import re
+import math
+import time
 
 try:
     from kubernetes import client as k8s_client, config as k8s_config
@@ -16,7 +18,7 @@ except ImportError:
     k8s_client = None
     k8s_config = None
 
-from config.settings import PrometheusSettings
+from config.settings import KubernetesSettings, PrometheusSettings
 from telemetry.base import MetricCollector
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,10 @@ class SLOMetricsSnapshot:
 
     active_metric: str = "rtt"  # "rtt" or "ttft"
     active_inflight_requests: int = 0
+    # None means unavailable/incomplete, not zero. Timestamp uses monotonic time.
+    vllm_outstanding_requests: float | None = None
+    vllm_demand_sampled_at: float | None = None
+    vllm_demand_ready_endpoints: int = 0
     node_p90_latency_ms: dict[str, float] = field(default_factory=dict)
     node_active_inflight: dict[str, int] = field(default_factory=dict)
     node_p90_rtt_ms: dict[str, float] = field(default_factory=dict)
@@ -83,10 +89,13 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         settings: PrometheusSettings | None = None,
         mock_snapshot: SLOMetricsSnapshot | None = None,
         metric_mode: str = "rtt",
+        collect_vllm_demand: bool = False,
     ) -> None:
         self._settings = settings or PrometheusSettings()
         self._mock_snapshot = mock_snapshot
         self._metric_mode = metric_mode.lower()
+        self._collect_vllm_demand = collect_vllm_demand
+        self._demand_discovery_verified = False
         self._prev_vllm_hist: dict[str, dict[str, Any]] = {}
 
     @property
@@ -111,18 +120,29 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
     def _discover_ready_vllm_pod_endpoints(self) -> list[tuple[str, str]]:
         """Discover ready vLLM pod endpoints via Kubernetes API with fallback."""
+        self._demand_discovery_verified = False
         default_fallback = [("cluster", "http://10.34.211.140:30088/metrics")]
         if k8s_client is None or k8s_config is None:
             return default_fallback
 
         try:
-            try:
-                k8s_config.load_incluster_config()
-            except Exception:
+            settings = KubernetesSettings()
+            if settings.kube_context:
+                # Never silently discover demand from a different cluster than
+                # the explicitly pinned controller actuator.
                 try:
-                    k8s_config.load_kube_config()
+                    k8s_config.load_kube_config(config_file=settings.kubeconfig_path,
+                                                context=settings.kube_context)
                 except Exception:
                     return default_fallback
+            else:
+                try:
+                    k8s_config.load_incluster_config()
+                except Exception:
+                    try:
+                        k8s_config.load_kube_config()
+                    except Exception:
+                        return default_fallback
 
             v1 = k8s_client.CoreV1Api()
             ret = v1.list_namespaced_pod(
@@ -141,12 +161,18 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                     continue
                 if not pod.status.container_statuses or not all(cs.ready for cs in pod.status.container_statuses):
                     continue
+                if not pod.status.conditions or not any(
+                    condition.type == "Ready" and condition.status == "True"
+                    for condition in pod.status.conditions
+                ):
+                    continue
 
                 node_name = (pod.spec.node_name if pod.spec else None) or (pod.metadata.name if pod.metadata else None) or "vllm-pod"
                 ip = pod.status.pod_ip
                 endpoints.append((node_name, f"http://{ip}:8000/metrics"))
 
             if endpoints:
+                self._demand_discovery_verified = True
                 return endpoints
         except Exception:
             pass
@@ -155,9 +181,11 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
     def _scrape_vllm_direct_telemetry(self) -> dict[str, Any]:
         """Directly query vLLM Prometheus metrics endpoints for RTT, TTFT, and active in-flight requests."""
+        sampled_at = time.monotonic()
         endpoints = self._discover_ready_vllm_pod_endpoints()
         total_running = 0.0
         total_waiting = 0.0
+        complete_endpoints = 0
         node_active: dict[str, int] = {}
         node_p90: dict[str, float] = {}
         node_ttft_p90: dict[str, float] = {}
@@ -178,6 +206,9 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
             node_run = 0.0
             node_wait = 0.0
+            found_run = False
+            found_wait = False
+            invalid_demand = False
             node_b_dict: dict[float, float] = {}
             node_cnt = 0.0
             node_s = 0.0
@@ -188,14 +219,34 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             for line in text.splitlines():
                 if line.startswith("#"):
                     continue
-                if "vllm:num_requests_running" in line:
-                    m = re.search(r"([0-9.]+)\s*$", line)
+                if re.match(r"^vllm:num_requests_running(?:\{|\s)", line):
+                    m = re.search(r"\s+(\S+)\s*$", line)
                     if m:
-                        node_run += float(m.group(1))
-                elif "vllm:num_requests_waiting{" in line and "by_reason" not in line:
-                    m = re.search(r"([0-9.]+)\s*$", line)
+                        try:
+                            value = float(m.group(1))
+                            if math.isfinite(value) and value >= 0:
+                                node_run += value
+                                found_run = True
+                            else:
+                                invalid_demand = True
+                        except ValueError:
+                            invalid_demand = True
+                    else:
+                        invalid_demand = True
+                elif re.match(r"^vllm:num_requests_waiting(?:\{|\s)", line) and "by_reason" not in line:
+                    m = re.search(r"\s+(\S+)\s*$", line)
                     if m:
-                        node_wait += float(m.group(1))
+                        try:
+                            value = float(m.group(1))
+                            if math.isfinite(value) and value >= 0:
+                                node_wait += value
+                                found_wait = True
+                            else:
+                                invalid_demand = True
+                        except ValueError:
+                            invalid_demand = True
+                    else:
+                        invalid_demand = True
                 elif "vllm:e2e_request_latency_seconds_bucket" in line:
                     m_le = re.search(r'le="([^"]+)"', line)
                     m_val = re.search(r"([0-9.]+)\s*$", line)
@@ -227,6 +278,8 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                     if m:
                         node_ts += float(m.group(1))
 
+            if found_run and found_wait and not invalid_demand:
+                complete_endpoints += 1
             total_running += node_run
             total_waiting += node_wait
             inflight_node = int(node_run + node_wait)
@@ -340,6 +393,11 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             "ttft_p50": ttft_p50_val,
             "ttft_mean": ttft_mean_val,
             "inflight": total_inflight,
+            "demand": total_running + total_waiting if (
+                self._demand_discovery_verified and endpoints and complete_endpoints == len(endpoints)
+            ) else None,
+            "demand_sampled_at": sampled_at,
+            "demand_ready_endpoints": len(endpoints) if self._demand_discovery_verified else 0,
             "node_active": node_active,
             "node_p90": node_p90,
             "node_ttft_p90": node_ttft_p90,
@@ -362,7 +420,7 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
         active_results = self._query_prometheus("upf:requests:active")
         envoy_pending_results = self._query_prometheus("sum(envoy_cluster_upstream_rq_pending_active)")
-        envoy_503_results = self._query_prometheus('sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[15s]))')
+        envoy_5xx_results = self._query_prometheus('sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[15s]))')
 
         node_p90: dict[str, float] = {}
         for item in p90_results:
@@ -401,16 +459,13 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                 pass
         total_inflight += max(0, envoy_pending)
 
-        # Check if Envoy is shedding requests due to saturation (503 rate > 0)
-        envoy_503_rate = 0.0
-        if envoy_503_results:
+        # Retain all upstream 5xx failures as telemetry, not synthetic demand.
+        envoy_5xx_rate = 0.0
+        if envoy_5xx_results:
             try:
-                envoy_503_rate = float(envoy_503_results[0].get("value", [0, 0])[1])
+                envoy_5xx_rate = float(envoy_5xx_results[0].get("value", [0, 0])[1])
             except (IndexError, ValueError):
                 pass
-        if envoy_503_rate > 0.05:
-            # Active shedding detected; ensure total_inflight reflects cluster saturation
-            total_inflight = max(total_inflight, 21)
 
         p50_val = 0.0
         if p50_results:
@@ -444,9 +499,11 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         # - Always in TTFT mode when Prometheus TTFT is missing/zero or requests exist
         # - Fallback in RTT mode when requests are actively in-flight in vLLM but Envoy reporting is absent or zero
         should_scrape_vllm = (
-            (self._metric_mode == "ttft" and overall_ttft_p90 == 0.0)
+            self._collect_vllm_demand
+            or (self._metric_mode == "ttft" and overall_ttft_p90 == 0.0)
             or (overall_p90 == 0.0 and total_inflight == 0)
         )
+        vllm_fb: dict[str, Any] = {}
         if should_scrape_vllm:
             vllm_fb = self._scrape_vllm_direct_telemetry()
             inflight_fb = vllm_fb.get("inflight", 0)
@@ -494,6 +551,9 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             ttft_mean_ms=ttft_mean_val,
             active_metric=self._metric_mode,
             active_inflight_requests=total_inflight,
+            vllm_outstanding_requests=vllm_fb.get("demand"),
+            vllm_demand_sampled_at=vllm_fb.get("demand_sampled_at"),
+            vllm_demand_ready_endpoints=vllm_fb.get("demand_ready_endpoints", 0),
             node_p90_latency_ms=active_node_p90,
             node_active_inflight=node_active,
             node_p90_rtt_ms=node_p90,
@@ -506,5 +566,8 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                 "ttft_p90": ttft_p90_results,
                 "ttft_p50": ttft_p50_results,
                 "ttft_mean": ttft_mean_results,
+                "envoy_pending": envoy_pending_results,
+                "envoy_5xx": envoy_5xx_results,
+                "envoy_5xx_rate": envoy_5xx_rate,
             },
         )

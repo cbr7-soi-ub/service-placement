@@ -15,6 +15,7 @@ import yaml
 
 from config.settings import KubernetesSettings
 from engine.models import Workload
+from orchestrator.deployment_journal import patch_deployment
 from orchestrator.kv_migrator import KVMigrationResult, KVSession, LMCacheKVMigrator
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class KubernetesPlacementClient:
         self._apps_v1 = apps_v1
         self._core_v1 = core_v1
         self._kv_migrator = kv_migrator
+        self._active_migration_target: str | None = None
         self._connected = False
 
         if self._apps_v1 is not None and self._core_v1 is not None:
@@ -70,7 +72,10 @@ class KubernetesPlacementClient:
             if self._settings.in_cluster:
                 config.load_incluster_config()
             else:
-                config.load_kube_config(config_file=self._settings.kubeconfig_path)
+                kwargs = {"config_file": self._settings.kubeconfig_path}
+                if self._settings.kube_context:
+                    kwargs["context"] = self._settings.kube_context
+                config.load_kube_config(**kwargs)
             self._apps_v1 = client.AppsV1Api()
             self._core_v1 = client.CoreV1Api()
             self._connected = True
@@ -81,6 +86,19 @@ class KubernetesPlacementClient:
                 "Could not load Kubernetes config (%s). Operating in dry-run simulation mode.",
                 exc,
             )
+
+    def _journaled_deployment(self, namespace: str, name: str) -> bool:
+        return bool(self._settings.deployment_journal_path and
+                    namespace == "services" and name == "vllm-edge-inference")
+
+    def _patch_deployment(self, *, name: str, namespace: str, body: dict) -> Any:
+        assert self._apps_v1 is not None
+        if self._journaled_deployment(namespace, name):
+            return patch_deployment(self._apps_v1, self._settings.deployment_journal_path,
+                                    namespace, name, body)
+        return self._apps_v1.patch_namespaced_deployment(
+            name=name, namespace=namespace, body=body
+        )
 
     def get_current_deployment_node(
         self, deployment_name: str, namespace: str | None = None
@@ -112,6 +130,90 @@ class KubernetesPlacementClient:
             )
             return None
 
+    def reconcile_readiness_gates(
+        self,
+        deployment_name: str,
+        namespace: str | None = None,
+    ) -> list[str]:
+        """Auto-admit non-migration pods whose containers are ready, preventing replacement lockouts."""
+        if not self._connected or self._core_v1 is None or self._apps_v1 is None:
+            return []
+        ns = namespace or self._settings.default_namespace
+        admitted: list[str] = []
+        try:
+            dep = self._apps_v1.read_namespaced_deployment(name=deployment_name, namespace=ns)
+            dep_annotations = getattr(getattr(dep, "metadata", None), "annotations", {}) or {}
+            migration_status = dep_annotations.get("services.5g-placement.io/migration-status")
+            migration_target_node = dep_annotations.get("services.5g-placement.io/migration-target-node")
+
+            pods = self._core_v1.list_namespaced_pod(
+                namespace=ns,
+                label_selector=f"app={deployment_name}",
+            )
+            for p in pods.items:
+                p_name = getattr(getattr(p, "metadata", None), "name", None)
+                p_node = getattr(getattr(p, "spec", None), "node_name", None)
+                if (
+                    not p_name
+                    or p_name == self._active_migration_target
+                    or p.metadata.deletion_timestamp is not None
+                ):
+                    continue
+
+                if migration_status != "completed":
+                    if migration_status in ("in_progress", "failed", "reverting") or migration_target_node is not None:
+                        if migration_target_node is None or p_node == migration_target_node:
+                            logger.debug(
+                                "[READINESS-GATE] Pod '%s' on node '%s' is an unverified migration target (status='%s', target_node='%s'). Refusing auto-admission.",
+                                p_name,
+                                p_node,
+                                migration_status,
+                                migration_target_node,
+                            )
+                            continue
+                conditions = getattr(getattr(p, "status", None), "conditions", []) or []
+                containers_ready = any(
+                    getattr(c, "type", None) == "ContainersReady"
+                    and getattr(c, "status", None) == "True"
+                    for c in conditions
+                )
+                gate_satisfied = any(
+                    getattr(c, "type", None) == "services.5g-placement.io/kv-ready"
+                    and getattr(c, "status", None) == "True"
+                    for c in conditions
+                )
+                gates = getattr(getattr(p, "spec", None), "readiness_gates", []) or []
+                has_gate = any(
+                    getattr(g, "condition_type", None) == "services.5g-placement.io/kv-ready"
+                    for g in gates
+                )
+
+                if has_gate and containers_ready and not gate_satisfied:
+                    from datetime import datetime, timezone
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    status_patch = {
+                        "status": {
+                            "conditions": [
+                                {
+                                    "type": "services.5g-placement.io/kv-ready",
+                                    "status": "True",
+                                    "lastTransitionTime": now_iso,
+                                    "reason": "BootstrapAutoAdmission",
+                                    "message": "Non-migration replacement pod auto-admitted to endpoints",
+                                }
+                            ]
+                        }
+                    }
+                    try:
+                        self._core_v1.patch_namespaced_pod_status(name=p_name, namespace=ns, body=status_patch)
+                        logger.info("[READINESS-GATE] Auto-admitted non-migration pod '%s' (ContainersReady=True).", p_name)
+                        admitted.append(p_name)
+                    except Exception as err:
+                        logger.debug("Failed auto-admitting pod '%s': %s", p_name, err)
+        except Exception as exc:
+            logger.debug("Error during readiness gate reconciliation: %s", exc)
+        return admitted
+
     def get_deployment_replica_status(
         self, deployment_name: str, namespace: str | None = None
     ) -> tuple[int, int, int]:
@@ -121,6 +223,7 @@ class KubernetesPlacementClient:
 
         ns = namespace or self._settings.default_namespace
         try:
+            self.reconcile_readiness_gates(deployment_name=deployment_name, namespace=ns)
             dep = self._apps_v1.read_namespaced_deployment(
                 name=deployment_name, namespace=ns
             )
@@ -185,6 +288,12 @@ class KubernetesPlacementClient:
         node_selector: dict[str, str],
     ) -> ActuationResult:
         """Bootstrap a non-existent Deployment from its YAML manifest onto `target_node`."""
+        if self._journaled_deployment(namespace, deployment_name):
+            return ActuationResult(
+                success=False, workload_name=deployment_name, namespace=namespace,
+                target_node=target_node, mechanism="cold-start-manifest-create", dry_run=False,
+                message="Journaled campaign Deployment must already exist; refusing creation.",
+            )
         manifest_path = self._settings.manifest_path
         if manifest_path:
             manifest_path = os.path.expanduser(manifest_path)
@@ -383,7 +492,7 @@ class KubernetesPlacementClient:
                     target_replicas,
                 )
 
-            self._apps_v1.patch_namespaced_deployment(
+            self._patch_deployment(
                 name=deployment_name,
                 namespace=ns,
                 body=patch_body,
@@ -403,8 +512,8 @@ class KubernetesPlacementClient:
                 dry_run=False,
                 message=msg,
             )
-        except ApiException as exc:
-            if exc.status == 404:
+        except Exception as exc:
+            if isinstance(exc, ApiException) and exc.status == 404:
                 logger.info(
                     "Deployment '%s/%s' not found (cold start). Bootstrapping from manifest...",
                     ns,
@@ -416,10 +525,7 @@ class KubernetesPlacementClient:
                     target_node=target_node,
                     node_selector=node_selector,
                 )
-            msg = (
-                f"Kubernetes API error patching Deployment '{ns}/{deployment_name}': "
-                f"status={exc.status}, reason={exc.reason}"
-            )
+            msg = f"Error patching Deployment '{ns}/{deployment_name}': {exc}"
             logger.error(msg)
             return ActuationResult(
                 success=False,
@@ -583,6 +689,13 @@ class KubernetesPlacementClient:
             # after target_pod becomes Ready—giving us a safe parallel window to migrate L1 KV chunks
             # without needing a second template rollout during cutover.
             patch_target: dict[str, Any] = {
+                "metadata": {
+                    "annotations": {
+                        "services.5g-placement.io/migration-status": "in_progress",
+                        "services.5g-placement.io/migration-target-node": target_node,
+                        "services.5g-placement.io/migration-source-node": actual_source_node,
+                    }
+                },
                 "spec": {
                     "replicas": 1,
                     "minReadySeconds": hold_seconds,
@@ -600,12 +713,15 @@ class KubernetesPlacementClient:
                                 "site": None,
                                 self._settings.node_selector_key: target_node,
                             },
+                            "readinessGates": [
+                                {"conditionType": "services.5g-placement.io/kv-ready"}
+                            ],
                         }
                     },
                 }
             }
 
-            self._apps_v1.patch_namespaced_deployment(
+            self._patch_deployment(
                 name=deployment_name,
                 namespace=ns,
                 body=patch_target,
@@ -645,8 +761,8 @@ class KubernetesPlacementClient:
                     conditions = (
                         getattr(getattr(p, "status", None), "conditions", []) or []
                     )
-                    is_ready = any(
-                        getattr(c, "type", None) == "Ready"
+                    containers_ready = any(
+                        getattr(c, "type", None) == "ContainersReady"
                         and getattr(c, "status", None) == "True"
                         for c in conditions
                     )
@@ -654,12 +770,21 @@ class KubernetesPlacementClient:
                         p_node == target_node
                         and p_name != source_pod
                         and p_phase == "Running"
-                        and is_ready
+                        and containers_ready
+                        and isinstance(p_ip, str)
+                        and p_ip
                         and p.metadata.deletion_timestamp is None
                     ):
-                        target_pod_name = p_name
-                        target_pod_ip = p_ip if isinstance(p_ip, str) else None
-                        break
+                        try:
+                            import urllib.request
+                            with urllib.request.urlopen(f"http://{p_ip}:8000/health", timeout=3.0) as resp:
+                                if resp.status == 200:
+                                    target_pod_name = p_name
+                                    target_pod_ip = p_ip
+                                    self._active_migration_target = target_pod_name
+                                    break
+                        except Exception:
+                            pass
                 if target_pod_name:
                     break
                 time.sleep(1.0)
@@ -683,16 +808,24 @@ class KubernetesPlacementClient:
                         self._settings.node_selector_key: actual_source_node,
                     }
                 )
-                self._apps_v1.patch_namespaced_deployment(
+                self._patch_deployment(
                     name=deployment_name,
                     namespace=ns,
                     body={
+                        "metadata": {
+                            "annotations": {
+                                "services.5g-placement.io/migration-status": "failed",
+                                "services.5g-placement.io/migration-target-node": target_node,
+                                "services.5g-placement.io/migration-source-node": actual_source_node,
+                            }
+                        },
                         "spec": {
                             "replicas": 1,
                             "minReadySeconds": 0,
                             "template": {
                                 "spec": {
                                     "nodeSelector": revert_selector,
+                                    "readinessGates": [],
                                 }
                             },
                         }
@@ -725,11 +858,30 @@ class KubernetesPlacementClient:
                 )
 
             logger.info(
-                "[LMCACHE-KV-MIGRATION] Target pod '%s' is Ready on '%s'. Warming up LMCache heartbeat & checking registration...",
+                "[LMCACHE-KV-MIGRATION] Target pod '%s' (IP: %s) passed ContainersReady & /health on '%s'. ReadinessGate holds it unrouted during KV migration.",
                 target_pod_name,
+                target_pod_ip,
                 target_node,
             )
-
+            # If experiment mobility delay is explicitly enabled via environment variable
+            if os.getenv("ENABLE_MOBILITY_TC_DELAY") == "1":
+                try:
+                    import subprocess
+                    tc_journal = os.getenv("MOBILITY_TC_JOURNAL", "/tmp/mobility_tc.json")
+                    r = subprocess.run(
+                        ["python3", "test/scripts/mobility_tc.py", "apply-pod",
+                         "--pod", target_pod_name, "--node", target_node, "--namespace", ns,
+                         "--journal", tc_journal],
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                    )
+                    if r.returncode != 0:
+                        raise RuntimeError(f"Failed applying symmetric tc delay on target pod: {r.stderr}")
+                    logger.info("[LMCACHE-KV-MIGRATION] Configured symmetric 20ms shaping on target pod '%s' (node: '%s').", target_pod_name, target_node)
+                except Exception as tc_exc:
+                    logger.error("[LMCACHE-KV-MIGRATION] Target pod shaping failed: %s", tc_exc)
+                    raise
             # 4. Warm up target pod vLLM / LMCache heartbeat and wait for Coordinator registration
             if target_pod_ip:
                 self._kv_migrator.warmup_pod_heartbeat(target_pod_ip)
@@ -757,59 +909,197 @@ class KubernetesPlacementClient:
                 verify_timeout=verify_timeout,
             )
 
-            if mig_result.status not in ("cache_verified", "skipped"):
-                err_msg = f"LMCache KV migration failed: {mig_result.error}"
-                logger.error("[LMCACHE-KV-MIGRATION] %s", err_msg)
-                if not self._kv_migrator._settings.fallback_on_failure:
-                    # Abort: revert deployment to source node and clean up target pod
-                    revert_selector = (
-                        original_node_selector
-                        if original_node_selector is not None
-                        else {
-                            "hardware-type": "gpu",
-                            "site": None,
-                            self._settings.node_selector_key: actual_source_node,
-                        }
-                    )
-                    self._apps_v1.patch_namespaced_deployment(
-                        name=deployment_name,
-                        namespace=ns,
-                        body={
-                            "spec": {
-                                "replicas": 1,
-                                "minReadySeconds": 0,
-                                "template": {
-                                    "spec": {
-                                        "nodeSelector": revert_selector,
-                                    }
-                                },
+            if mig_result.status not in ("cache_verified", "skipped") or (
+                mig_result.total_expected_chunks > 0
+                and mig_result.total_verified_chunks < mig_result.total_expected_chunks
+            ):
+                err_msg = (
+                    f"LMCache KV migration failed verification: {mig_result.error or 'Incomplete chunk verification'} "
+                    f"({mig_result.total_verified_chunks}/{mig_result.total_expected_chunks} verified)"
+                )
+                logger.error("[LMCACHE-KV-MIGRATION] %s. Aborting stateful cutover and retaining source pod '%s'.", err_msg, source_pod)
+                # Fail-closed: revert deployment to source node and clean up target pod
+                revert_selector = (
+                    original_node_selector
+                    if original_node_selector is not None
+                    else {
+                        "hardware-type": "gpu",
+                        "site": None,
+                        self._settings.node_selector_key: actual_source_node,
+                    }
+                )
+                self._patch_deployment(
+                    name=deployment_name,
+                    namespace=ns,
+                    body={
+                        "metadata": {
+                            "annotations": {
+                                "services.5g-placement.io/migration-status": "failed",
+                                "services.5g-placement.io/migration-target-node": target_node,
+                                "services.5g-placement.io/migration-source-node": actual_source_node,
                             }
                         },
-                    )
+                        "spec": {
+                            "replicas": 1,
+                            "minReadySeconds": 0,
+                            "template": {
+                                "spec": {
+                                    "nodeSelector": revert_selector,
+                                    "readinessGates": [],
+                                }
+                            },
+                        }
+                    },
+                )
+                try:
                     self._core_v1.delete_namespaced_pod(
                         name=target_pod_name, namespace=ns
                     )
-                    return ActuationResult(
-                        success=False,
-                        workload_name=deployment_name,
-                        namespace=ns,
-                        target_node=target_node,
-                        mechanism="lmcache-kv-migration",
-                        dry_run=False,
-                        message=err_msg,
-                    )
-                logger.warning(
-                    "[LMCACHE-KV-MIGRATION] Fallback enabled: proceeding with cold cutover to target pod."
+                except Exception:
+                    pass
+                return ActuationResult(
+                    success=False,
+                    workload_name=deployment_name,
+                    namespace=ns,
+                    target_node=target_node,
+                    mechanism="lmcache-kv-migration",
+                    dry_run=False,
+                    message=err_msg,
+                )
+            # 5b. Gated Admission: Open readinessGate by patching Pod status
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Opening readinessGate 'services.5g-placement.io/kv-ready' for target pod '%s'...",
+                target_pod_name,
+            )
+            from datetime import datetime, timezone
+            now_iso = datetime.now(timezone.utc).isoformat()
+            status_patch = {
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "services.5g-placement.io/kv-ready",
+                            "status": "True",
+                            "lastTransitionTime": now_iso,
+                            "reason": "KVMigrationComplete",
+                            "message": f"Verified {mig_result.total_verified_chunks}/{mig_result.total_expected_chunks} chunks migrated from {source_pod}",
+                        }
+                    ]
+                }
+            }
+            gate_patched = False
+            try:
+                self._core_v1.patch_namespaced_pod_status(
+                    name=target_pod_name,
+                    namespace=ns,
+                    body=status_patch,
+                )
+                gate_patched = True
+            except Exception as patch_exc:
+                logger.error("[LMCACHE-KV-MIGRATION] Failed to patch pod status readinessGate: %s", patch_exc)
+
+            # Wait for Kubernetes Endpoint Controller to observe Pod Ready=True
+            gate_confirmed = False
+            if gate_patched:
+                gate_deadline = time.monotonic() + 15.0
+                while time.monotonic() < gate_deadline:
+                    try:
+                        p_status = self._core_v1.read_namespaced_pod_status(name=target_pod_name, namespace=ns)
+                        if any(getattr(c, "type", None) == "Ready" and getattr(c, "status", None) == "True" for c in p_status.status.conditions or []):
+                            logger.info("[LMCACHE-KV-MIGRATION] Target pod '%s' is now Ready in Kubernetes (admitted to Endpoints).", target_pod_name)
+                            gate_confirmed = True
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+
+            if not gate_confirmed:
+                err_msg = f"Failed to confirm Ready admission for target pod '{target_pod_name}'"
+                logger.error("[LMCACHE-KV-MIGRATION] %s. Aborting cutover and retaining source pod '%s'.", err_msg, source_pod)
+                revert_selector = (
+                    original_node_selector
+                    if original_node_selector is not None
+                    else {
+                        "hardware-type": "gpu",
+                        "site": None,
+                        self._settings.node_selector_key: actual_source_node,
+                    }
+                )
+                self._patch_deployment(
+                    name=deployment_name,
+                    namespace=ns,
+                    body={
+                        "metadata": {
+                            "annotations": {
+                                "services.5g-placement.io/migration-status": "failed",
+                                "services.5g-placement.io/migration-target-node": target_node,
+                                "services.5g-placement.io/migration-source-node": actual_source_node,
+                            }
+                        },
+                        "spec": {
+                            "replicas": 1,
+                            "minReadySeconds": 0,
+                            "template": {
+                                "spec": {
+                                    "nodeSelector": revert_selector,
+                                    "readinessGates": [],
+                                }
+                            },
+                        }
+                    },
+                )
+                try:
+                    self._core_v1.delete_namespaced_pod(name=target_pod_name, namespace=ns)
+                except Exception:
+                    pass
+                return ActuationResult(
+                    success=False,
+                    workload_name=deployment_name,
+                    namespace=ns,
+                    target_node=target_node,
+                    mechanism="lmcache-kv-migration",
+                    dry_run=False,
+                    message=err_msg,
                 )
 
-            # 6. Cutover traffic: Clear minReadySeconds=0 (without mutating spec.template!) and delete source_pod
+            # 6. Withdraw source pod from routing pool before termination
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Withdrawing source pod '%s' from routing by relabeling to 'app=vllm-edge-inference-draining'...",
+                source_pod,
+            )
+            try:
+                self._core_v1.patch_namespaced_pod(
+                    name=source_pod,
+                    namespace=ns,
+                    body={"metadata": {"labels": {"app": f"{deployment_name}-draining"}}},
+                )
+            except Exception as lbl_exc:
+                logger.debug("Failed relabeling source pod for drain: %s", lbl_exc)
+
+            # Wait for Envoy DNS/Endpoint refresh (5s) + in-flight request completion while source server stays 100% alive
+            drain_window_sec = 8.0
+            logger.info(
+                "[LMCACHE-KV-MIGRATION] Holding isolated source pod '%s' alive for %.1fs drain window while traffic completes on target '%s'...",
+                source_pod,
+                drain_window_sec,
+                target_pod_name,
+            )
+            time.sleep(drain_window_sec)
+
+            # 7. Cutover traffic: Clear minReadySeconds=0
             cutover_patch = {
+                "metadata": {
+                    "annotations": {
+                        "services.5g-placement.io/migration-status": "completed",
+                        "services.5g-placement.io/migration-target-node": None,
+                        "services.5g-placement.io/migration-source-node": None,
+                    }
+                },
                 "spec": {
                     "replicas": 1,
                     "minReadySeconds": 0,
                 }
             }
-            self._apps_v1.patch_namespaced_deployment(
+            self._patch_deployment(
                 name=deployment_name,
                 namespace=ns,
                 body=cutover_patch,
@@ -818,13 +1108,12 @@ class KubernetesPlacementClient:
             try:
                 self._core_v1.delete_namespaced_pod(name=source_pod, namespace=ns)
                 logger.info(
-                    "[LMCACHE-KV-MIGRATION] Deleted source pod '%s' on '%s'.",
+                    "[LMCACHE-KV-MIGRATION] Gracefully terminated source pod '%s' on '%s'.",
                     source_pod,
                     actual_source_node,
                 )
             except Exception as del_exc:
                 logger.debug("Source pod deletion notice: %s", del_exc)
-
             success_msg = (
                 f"Successfully migrated '{ns}/{deployment_name}' from '{source_node}' to '{target_node}' "
                 f"with LMCache KV Cache ({mig_result.total_verified_chunks} chunks verified, "
@@ -844,6 +1133,44 @@ class KubernetesPlacementClient:
         except Exception as exc:
             msg = f"Unexpected error during KV migration of '{ns}/{deployment_name}': {exc}"
             logger.error(msg)
+            try:
+                revert_sel = (
+                    original_node_selector
+                    if original_node_selector is not None
+                    else {
+                        "hardware-type": "gpu",
+                        "site": None,
+                        self._settings.node_selector_key: actual_source_node,
+                    }
+                )
+                self._patch_deployment(
+                    name=deployment_name,
+                    namespace=ns,
+                    body={
+                        "metadata": {
+                            "annotations": {
+                                "services.5g-placement.io/migration-status": "failed",
+                                "services.5g-placement.io/migration-target-node": target_node,
+                                "services.5g-placement.io/migration-source-node": actual_source_node,
+                            }
+                        },
+                        "spec": {
+                            "replicas": 1,
+                            "minReadySeconds": 0,
+                            "template": {
+                                "spec": {
+                                    "nodeSelector": revert_sel,
+                                    "readinessGates": [],
+                                }
+                            },
+                        }
+                    },
+                )
+                if target_pod_name:
+                    self._core_v1.delete_namespaced_pod(name=target_pod_name, namespace=ns)
+                    logger.info("[LMCACHE-KV-MIGRATION] Deleted unverified target pod '%s' during exception rollback.", target_pod_name)
+            except Exception as rollback_err:
+                logger.debug("Rollback notice after exception: %s", rollback_err)
             return ActuationResult(
                 success=False,
                 workload_name=deployment_name,
@@ -853,6 +1180,8 @@ class KubernetesPlacementClient:
                 dry_run=False,
                 message=msg,
             )
+        finally:
+            self._active_migration_target = None
 
     def bind_pod_to_node(
         self,
@@ -965,7 +1294,7 @@ class KubernetesPlacementClient:
                 message=msg,
             )
         try:
-            self._apps_v1.patch_namespaced_deployment(
+            self._patch_deployment(
                 name=deployment_name,
                 namespace=ns,
                 body={"spec": {"replicas": replicas}},
@@ -1226,7 +1555,7 @@ class KubernetesPlacementClient:
             if target_replicas == 1 and target_nodes:
                 new_target = target_nodes[0]
                 curr_target = current_selector.get(self._settings.node_selector_key)
-                if curr_target is None and self._kv_migrator and self._kv_migrator.enabled:
+                if curr_target is None:
                     site_val = current_selector.get("site")
                     if site_val == "core":
                         curr_target = "core-5g"
@@ -1327,7 +1656,7 @@ class KubernetesPlacementClient:
             patch_body["spec"]["template"] = {"spec": template_spec}
 
         try:
-            self._apps_v1.patch_namespaced_deployment(
+            self._patch_deployment(
                 name=dep_name,
                 namespace=ns,
                 body=patch_body,
@@ -1347,8 +1676,8 @@ class KubernetesPlacementClient:
                 dry_run=False,
                 message=msg,
             )
-        except ApiException as exc:
-            msg = f"Failed patching Deployment '{ns}/{dep_name}': status={exc.status}, reason={exc.reason}"
+        except Exception as exc:
+            msg = f"Failed patching Deployment '{ns}/{dep_name}': {exc}"
             logger.error(msg)
             return ActuationResult(
                 success=False,

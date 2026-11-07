@@ -47,7 +47,18 @@ class AdaptiveGuardedPolicy(BasePolicy):
         resource_weight: float = 0.70,
         mobility_weight: float = 0.30,
         resource_scorer: ResourceHeadroomScorer | None = None,
+        n_knee_per_replica: float = 7.0,
+        n_safe_per_replica: float = 6.0,
     ) -> None:
+        for name, value in (
+            ("initial_mu_rps", initial_mu_rps),
+            ("n_knee_per_replica", n_knee_per_replica),
+            ("n_safe_per_replica", n_safe_per_replica),
+        ):
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be finite and greater than zero")
+        if n_safe_per_replica > n_knee_per_replica:
+            raise ValueError("n_safe_per_replica must not exceed n_knee_per_replica")
         self._slo_target_ms = slo_target_ms
         self._startup_lag_sec = startup_lag_sec
         self._cooldown_down_sec = cooldown_down_sec
@@ -58,6 +69,8 @@ class AdaptiveGuardedPolicy(BasePolicy):
         self._resource_weight = resource_weight
         self._mobility_weight = mobility_weight
         self._resource_scorer = resource_scorer or ResourceHeadroomScorer()
+        self._n_knee_per_replica = n_knee_per_replica
+        self._n_safe_per_replica = n_safe_per_replica
 
         # Online estimated capacity per replica
         self._mu_hat_rps: float = initial_mu_rps
@@ -93,7 +106,7 @@ class AdaptiveGuardedPolicy(BasePolicy):
         # Saturated condition: P90 is near or above SLO, or in-flight is high
         is_saturated = (
             p90_ms >= (0.80 * self._slo_target_ms)
-            or (inflight / ready_replicas) >= 15.0
+            or (inflight / ready_replicas) >= max(15.0, 2.0 * self._n_knee_per_replica)
         )
         if not is_saturated:
             return
@@ -139,12 +152,12 @@ class AdaptiveGuardedPolicy(BasePolicy):
         # Little's law knee estimate per replica: N_knee = mu_hat * W_slo (calibrated to physical hardware)
         knee_from_mu = self._mu_hat_rps * (self._slo_target_ms / 1000.0)
         if self._mu_hat_rps <= 5.0:
-            # LLM decode regime: 7 slots physical capacity
-            n_knee_per_replica = 7.0
-            n_safe_per_replica = 6.0
+            # LLM decode regime: calibrated physical capacity per replica
+            n_knee_per_replica = self._n_knee_per_replica
+            n_safe_per_replica = self._n_safe_per_replica
         else:
-            n_knee_per_replica = max(7.0, knee_from_mu)
-            n_safe_per_replica = max(6.0, n_knee_per_replica * self._target_utilization)
+            n_knee_per_replica = max(self._n_knee_per_replica, knee_from_mu)
+            n_safe_per_replica = max(self._n_safe_per_replica, n_knee_per_replica * self._target_utilization)
         inflight_per_replica = inflight / float(max(1, current_replicas))
 
         # Proactive Little's Law queue target based on active in-flight concurrency

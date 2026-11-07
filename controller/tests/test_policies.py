@@ -101,6 +101,91 @@ class TestPolicies(unittest.TestCase):
         self.assertEqual(dec_pending.target_replicas, 2)
         self.assertEqual(dec_pending.scale_direction, "NONE")
 
+
+    def test_pure_ratio_ttft_formula_contract(self) -> None:
+        policy = PureRatioPolicy(slo_target_ms=250.0, min_replicas=1, max_replicas=3)
+        mobility = MobilityMetricsSnapshot()
+
+        irrelevant_inputs = SLOMetricsSnapshot(
+            p90_latency_ms=200.0,
+            ttft_p90_ms=200.0,
+            rtt_p90_ms=50_000.0,
+            active_metric="ttft",
+            active_inflight_requests=10_000,
+        )
+        decision = policy.evaluate(
+            self.cluster_state, self.workload, irrelevant_inputs, mobility,
+            current_replicas=1, pending_replicas=0,
+        )
+        self.assertEqual((decision.target_replicas, decision.scale_direction), (1, "NONE"))
+        self.assertEqual(decision.metrics["active_metric"], "ttft")
+        self.assertEqual(decision.metrics["ttft_p90_ms"], 200.0)
+
+        clamped_high = policy.evaluate(
+            self.cluster_state, self.workload,
+            SLOMetricsSnapshot(p90_latency_ms=1000.0, ttft_p90_ms=1000.0, active_metric="ttft"),
+            mobility, current_replicas=1, pending_replicas=0,
+        )
+        self.assertEqual((clamped_high.target_replicas, clamped_high.scale_direction), (3, "UP"))
+
+        pending_is_effective = policy.evaluate(
+            self.cluster_state, self.workload,
+            SLOMetricsSnapshot(p90_latency_ms=225.0, ttft_p90_ms=225.0, active_metric="ttft"),
+            mobility, current_replicas=1, pending_replicas=1,
+        )
+        self.assertEqual((pending_is_effective.target_replicas, pending_is_effective.scale_direction), (2, "NONE"))
+
+        clamped_low = policy.evaluate(
+            self.cluster_state, self.workload,
+            SLOMetricsSnapshot(p90_latency_ms=1.0, ttft_p90_ms=1.0, active_metric="ttft"),
+            mobility, current_replicas=3, pending_replicas=0,
+        )
+        self.assertEqual((clamped_low.target_replicas, clamped_low.scale_direction), (1, "DOWN"))
+
+    def test_adaptive_capacity_knobs_reject_nonfinite_and_nonpositive_values(self) -> None:
+        for name in ("initial_mu_rps", "n_knee_per_replica", "n_safe_per_replica"):
+            for value in (0.0, -1.0, float("nan"), float("inf"), -float("inf")):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaisesRegex(ValueError, name):
+                        AdaptiveGuardedPolicy(**{name: value})
+        with self.assertRaisesRegex(ValueError, "must not exceed"):
+            AdaptiveGuardedPolicy(n_knee_per_replica=6.0, n_safe_per_replica=7.0)
+
+    def test_adaptive_configured_safe_queue_boundary(self) -> None:
+        """A post-hoc parameter choice changes behavior, not its calibration validity."""
+        for inflight, direction, target in ((10, "NONE", 1), (11, "UP", 2), (100, "UP", 2)):
+            with self.subTest(inflight=inflight):
+                policy = AdaptiveGuardedPolicy(
+                    slo_target_ms=1000, initial_mu_rps=10,
+                    n_knee_per_replica=12, n_safe_per_replica=10, max_replicas=2,
+                )
+                dec = policy.evaluate(
+                    self.cluster_state, self.workload,
+                    SLOMetricsSnapshot(p90_latency_ms=100, active_inflight_requests=inflight),
+                    MobilityMetricsSnapshot(), current_replicas=1, pending_replicas=0,
+                    current_nodes=["gnb-3"],
+                )
+                self.assertEqual(dec.scale_direction, direction)
+                self.assertEqual(dec.target_replicas, target)
+                self.assertEqual(dec.metrics["n_knee_per_replica"], 12)
+                self.assertEqual(dec.estimated_mu_rps, 10)
+
+    def test_adaptive_configured_knee_controls_capacity_update_saturation(self) -> None:
+        """With knee=12, low-latency samples update mu only at 24 inflight/replica."""
+        for inflight, expected_mu in ((23, 10.0), (24, 9.0)):
+            with self.subTest(inflight=inflight):
+                policy = AdaptiveGuardedPolicy(
+                    slo_target_ms=1000, initial_mu_rps=10,
+                    n_knee_per_replica=12, n_safe_per_replica=10,
+                )
+                dec = policy.evaluate(
+                    self.cluster_state, self.workload,
+                    SLOMetricsSnapshot(p90_latency_ms=100, active_inflight_requests=inflight),
+                    MobilityMetricsSnapshot(total_lambda=5),
+                    current_replicas=1, pending_replicas=0,
+                )
+                self.assertAlmostEqual(dec.estimated_mu_rps, expected_mu)
+
     def test_adaptive_guarded_queueing_guard(self) -> None:
         """AdaptiveGuardedPolicy suppresses scale-up when latency is high but in-flight is low."""
         policy = AdaptiveGuardedPolicy(
@@ -245,6 +330,50 @@ class TestPolicies(unittest.TestCase):
         # Should stay on gnb-3 because scale_direction is NONE (no flapping)
         self.assertEqual(dec.scale_direction, "NONE")
         self.assertEqual(dec.target_nodes, ["gnb-3"])
+
+    def test_single_replica_relocates_to_active_traffic_without_scaling(self) -> None:
+        policy = AdaptiveGuardedPolicy(
+            max_replicas=1, resource_weight=0.30, mobility_weight=0.70,
+        )
+        mobility = MobilityMetricsSnapshot(
+            node_arrival_rates_lambda={"gnb-2": 5.0},
+            traffic_shares={"gnb-2": 1.0}, total_lambda=5.0,
+        )
+        dec = policy.evaluate(
+            self.cluster_state, self.workload,
+            SLOMetricsSnapshot(p90_latency_ms=100, active_inflight_requests=1),
+            mobility, current_replicas=1, pending_replicas=0, current_nodes=["gnb-3"],
+        )
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertEqual(dec.target_replicas, 1)
+        self.assertEqual(dec.target_nodes, ["gnb-2"])
+        self.assertEqual(dec.deschedule_nodes, ["gnb-3"])
+
+    def test_single_replica_relocation_never_deschedules_while_replacement_pending(self) -> None:
+        policy = AdaptiveGuardedPolicy(
+            max_replicas=1, resource_weight=0.30, mobility_weight=0.70,
+        )
+        dec = policy.evaluate(
+            self.cluster_state, self.workload,
+            SLOMetricsSnapshot(p90_latency_ms=100, active_inflight_requests=1),
+            MobilityMetricsSnapshot(
+                node_arrival_rates_lambda={"gnb-2": 5.0},
+                traffic_shares={"gnb-2": 1.0}, total_lambda=5.0,
+            ),
+            current_replicas=1, pending_replicas=1, current_nodes=["gnb-3", "gnb-2"],
+        )
+        self.assertEqual(dec.scale_direction, "NONE")
+        self.assertEqual(dec.deschedule_nodes, [])
+
+    def test_single_replica_idle_placement_does_not_relocate(self) -> None:
+        policy = AdaptiveGuardedPolicy(max_replicas=1)
+        dec = policy.evaluate(
+            self.cluster_state, self.workload, SLOMetricsSnapshot(), MobilityMetricsSnapshot(),
+            current_replicas=1, pending_replicas=0, current_nodes=["gnb-2"],
+        )
+        self.assertEqual(dec.target_nodes, ["gnb-2"])
+        self.assertEqual(dec.deschedule_nodes, [])
+
 
     def test_adaptive_guarded_scale_down_deschedules_worst_node(self) -> None:
         """When scaling down from 2 to 1, the lower-scoring node is marked for descheduling."""

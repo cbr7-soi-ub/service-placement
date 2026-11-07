@@ -165,10 +165,8 @@ spec:
             exec vllm serve Qwen/Qwen3-4B-AWQ \
               --host 0.0.0.0 \
               --port 8000 \
-              --enforce-eager \
               --gpu-memory-utilization 0.40 \
               --max-model-len 4096 \
-              --max-num-seqs 7 \
               --enable-per-request-metrics \
               --no-enable-prefix-caching \
               --kv-transfer-config \

@@ -27,6 +27,8 @@ spec:
           - "0.0.0.0"
           - "--port"
           - "9300"
+          - "--chunk-size"
+          - "128"
         ports:
         - containerPort: 9300
           name: coord

@@ -124,11 +124,16 @@ class KubernetesSettings:
 
     in_cluster: bool = False
     kubeconfig_path: str | None = field(default_factory=_resolve_default_kubeconfig)
+    kube_context: str | None = field(default_factory=lambda: os.getenv("CONTROLLER_KUBE_CONTEXT") or None)
     default_namespace: str = "services"
     node_selector_key: str = "kubernetes.io/hostname"
     default_replicas: int = 1
     manifest_path: str | None = field(default_factory=_resolve_default_manifest_path)
     dry_run: bool = False
+    # When set, the campaign Deployment requires durable, fail-closed ownership.
+    deployment_journal_path: str | None = field(
+        default_factory=lambda: os.getenv("CONTROLLER_DEPLOYMENT_JOURNAL") or None
+    )
 
 
 @dataclass(frozen=True)
@@ -150,7 +155,7 @@ class LMCacheSettings:
     cache_salt: str = ""
     world_size: int = 1
     fallback_on_failure: bool = True
-    target_ready_timeout: float = 180.0
+    target_ready_timeout: float = 240.0
     p2p_bandwidth_bytes_per_sec: int = 50_000_000  # Conservative 50 MB/s over 1 GbE
     max_migration_bytes: int = 3 * 1024 * 1024 * 1024  # 3 GiB top-K transfer budget
     min_hold_seconds: int = 60
