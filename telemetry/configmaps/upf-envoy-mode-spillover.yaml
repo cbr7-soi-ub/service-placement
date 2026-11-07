@@ -52,6 +52,11 @@ data:
                               streaming_tx_ms: "%RESPONSE_TX_DURATION%"
                               upstream_service_time_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
                               upstream_host: "%UPSTREAM_HOST%"
+                              request_id: "%REQ(X-REQUEST-ID)%"
+                              response_flags: "%RESPONSE_FLAGS%"
+                              upstream_cluster: "%UPSTREAM_CLUSTER%"
+                              upstream_connection_pool_ready_ms: "%UPSTREAM_CONNECTION_POOL_READY_DURATION%"
+                              downstream_local_address: "%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%"
                     route_config:
                       name: vllm_route
                       request_headers_to_add:
@@ -229,7 +234,7 @@ data:
                                   end
                                 end
 
-                                if local_healthy and local_inflight < 7 then
+                                if local_healthy and local_inflight < 1024 then
                                   local_inflight = local_inflight + 1
                                   request_handle:headers():add("x-target-cluster", "vllm_local_primary")
                                   request_handle:streamInfo():dynamicMetadata():set("envoy.lua", "routed_local", "true")
@@ -259,9 +264,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 7
-                max_requests: 7
-                max_pending_requests: 2
+                max_connections: 1024
+                max_requests: 1024
+                max_pending_requests: 1024
           load_assignment:
             cluster_name: vllm_local_primary
             endpoints:
@@ -287,9 +292,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 14
-                max_requests: 14
-                max_pending_requests: 4
+                max_connections: 1024
+                max_requests: 1024
+                max_pending_requests: 1024
           load_assignment:
             cluster_name: vllm_remote_backhaul
             endpoints:
@@ -379,6 +384,11 @@ data:
                               streaming_tx_ms: "%RESPONSE_TX_DURATION%"
                               upstream_service_time_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
                               upstream_host: "%UPSTREAM_HOST%"
+                              request_id: "%REQ(X-REQUEST-ID)%"
+                              response_flags: "%RESPONSE_FLAGS%"
+                              upstream_cluster: "%UPSTREAM_CLUSTER%"
+                              upstream_connection_pool_ready_ms: "%UPSTREAM_CONNECTION_POOL_READY_DURATION%"
+                              downstream_local_address: "%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%"
                     route_config:
                       name: vllm_route
                       request_headers_to_add:
@@ -426,10 +436,12 @@ data:
                                   string_match:
                                     exact: "gnb-3"
                           routes:
+                            # Health proves an available backend, not a local replica.
+                            # gnb-2 keeps its local route; inactive sites use backhaul.
                             - match:
                                 path: "/health"
                               route:
-                                cluster: vllm_local_primary
+                                cluster: vllm_remote_backhaul
                                 timeout: 10s
                             - match:
                                 prefix: "/"
@@ -556,7 +568,7 @@ data:
                                   end
                                 end
 
-                                if local_healthy and local_inflight < 7 then
+                                if local_healthy and local_inflight < 1024 then
                                   local_inflight = local_inflight + 1
                                   request_handle:headers():add("x-target-cluster", "vllm_local_primary")
                                   request_handle:streamInfo():dynamicMetadata():set("envoy.lua", "routed_local", "true")
@@ -586,9 +598,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 7
-                max_requests: 7
-                max_pending_requests: 2
+                max_connections: 1024
+                max_requests: 1024
+                max_pending_requests: 1024
           load_assignment:
             cluster_name: vllm_local_primary
             endpoints:
@@ -614,9 +626,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 14
-                max_requests: 14
-                max_pending_requests: 4
+                max_connections: 1024
+                max_requests: 1024
+                max_pending_requests: 1024
           load_assignment:
             cluster_name: vllm_remote_backhaul
             endpoints:
@@ -706,6 +718,11 @@ data:
                               streaming_tx_ms: "%RESPONSE_TX_DURATION%"
                               upstream_service_time_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
                               upstream_host: "%UPSTREAM_HOST%"
+                              request_id: "%REQ(X-REQUEST-ID)%"
+                              response_flags: "%RESPONSE_FLAGS%"
+                              upstream_cluster: "%UPSTREAM_CLUSTER%"
+                              upstream_connection_pool_ready_ms: "%UPSTREAM_CONNECTION_POOL_READY_DURATION%"
+                              downstream_local_address: "%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%"
                     route_config:
                       name: vllm_route
                       request_headers_to_add:
@@ -753,10 +770,12 @@ data:
                                   string_match:
                                     exact: "gnb-3"
                           routes:
+                            # Health proves an available backend, not a local replica.
+                            # gnb-2 keeps its local route; inactive sites use backhaul.
                             - match:
                                 path: "/health"
                               route:
-                                cluster: vllm_local_primary
+                                cluster: vllm_remote_backhaul
                                 timeout: 10s
                             - match:
                                 prefix: "/"
@@ -883,7 +902,7 @@ data:
                                   end
                                 end
 
-                                if local_healthy and local_inflight < 7 then
+                                if local_healthy and local_inflight < 1024 then
                                   local_inflight = local_inflight + 1
                                   request_handle:headers():add("x-target-cluster", "vllm_local_primary")
                                   request_handle:streamInfo():dynamicMetadata():set("envoy.lua", "routed_local", "true")
@@ -913,9 +932,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 7
-                max_requests: 7
-                max_pending_requests: 2
+                max_connections: 1024
+                max_requests: 1024
+                max_pending_requests: 1024
           load_assignment:
             cluster_name: vllm_local_primary
             endpoints:
@@ -941,9 +960,9 @@ data:
           circuit_breakers:
             thresholds:
               - priority: DEFAULT
-                max_connections: 14
-                max_requests: 14
-                max_pending_requests: 4
+                max_connections: 1024
+                max_requests: 1024
+                max_pending_requests: 1024
           load_assignment:
             cluster_name: vllm_remote_backhaul
             endpoints:

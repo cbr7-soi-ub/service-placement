@@ -3,6 +3,12 @@
 This directory provides an independent monitoring stack designed specifically for **AI workload placement decision algorithms** in the 5G AI Edge testbed.
 
 ---
+## Envoy round-robin routing
+
+`configmaps/upf-envoy-mode-roundrobin.yaml` defines the `services/vllm-roundrobin-headless` Service and configures each UPF Envoy to discover the Ready `vllm-edge-inference` pod IPs through it. Envoy can then round-robin across individual pods rather than a single Kubernetes ClusterIP. Verify live Envoy cluster health and backend request counts after changing routing or replica count; a Ready Service alone does not prove request distribution. Switching UPF Envoy modes with `switch-envoy-mode.sh` restarts UPF pods and can interrupt 5G sessions.
+
+---
+
 
 ## 1. Architectural Highlights
 

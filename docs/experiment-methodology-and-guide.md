@@ -71,7 +71,50 @@ To verify whether throughput in tokens/s is invariant across token lengths:
 
 ## 3. Placement & Scaling Controller (`controller/main.py`)
 
-The controller features a **switchable policy interface** allowing identical workloads to be evaluated against five distinct strategies.
+The controller features a **switchable policy interface** allowing identical workloads to be evaluated against multiple strategies.
+
+### Deployment ownership evidence for campaign controllers
+
+For the pinned `services/vllm-edge-inference` Deployment, reserve a **new
+absolute file path** in an existing, private, durable local directory. Before
+starting any controller that can mutate it, call
+`orchestrator.deployment_journal.initialize_deployment(apps, path, "services",
+"vllm-edge-inference")` with a Kubernetes AppsV1 API client. Initialization
+reads the existing Deployment and durably commits its raw UID, resourceVersion
+and spec as both the initial and current ownership record; it does not mutate
+Kubernetes. Compare its returned UID and `initial_spec` against the
+independently authorized pre-campaign capture before permitting any writers.
+An existing reservation or journal cannot be reused for initialization; preserve
+an interrupted or failed initialization for investigation.
+
+Set `CONTROLLER_DEPLOYMENT_JOURNAL` to that initialized path in every
+controller that can mutate the Deployment. All such controllers must use the
+same path on a filesystem with working `flock`, atomic rename, and file and
+directory `fsync`; a controller without this setting is not journaled. Keep the
+journal and its permanent `<path>.lock` reservation together, and never remove,
+replace, or copy either to restart an attempt. Mutations without a valid
+initialized journal are refused. The setting is optional outside campaigns and
+does not cover other Deployments.
+
+Each mutation is serialized under the lock, checks the current UID and spec
+against the last committed ownership, durably records `state: pending`, and
+uses Kubernetes UID and resourceVersion preconditions. On a successful API
+response the raw server-returned spec and version are durably committed as
+`spec` and `resource_version`. A timeout, crash, malformed response, failed
+commit, missing journal after reservation, or other uncertain outcome must not
+be retried or interpreted as success: preserve both files for investigation.
+
+Before using the journal as rollback evidence, stop all writers, take its lock,
+require a valid `committed` record, check its Deployment identity and compare
+its initial spec and UID with the independently captured pre-campaign
+Deployment. Export and hash the committed `spec` while locked for the rollback
+executor; rollback still verifies the live UID, spec and resourceVersion
+atomically. A journal is not evidence that external writers were excluded:
+unconfigured controllers or other clients can mutate the Deployment, a spec
+change reverted between observations is not detectable, and the filesystem
+and records must be trusted. This covers Deployment spec only, not pod
+deletions, services, controller settings, Envoy, Open5GS or complete campaign
+rollback. The separate campaign safety gates remain mandatory.
 
 ### 3.1 Policy 1: Default Kubernetes GPU-HPA Baseline (Standard K8s / PPTX Slides 17–22)
 Simulates standard Kubernetes Horizontal Pod Autoscaler driven by GPU compute utilization (`DCGM_FI_DEV_GPU_UTIL > 80%`) paired with native `kube-scheduler` (blind to UE mobility and core backhaul latency):
@@ -134,6 +177,12 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
   --prom-url http://10.34.211.140:30990 \
   --loop --poll-interval 10.0
 ```
+
+### 3.6 Concurrency-only scaling
+
+`--policy concurrency` requires `--concurrency-n-safe` set to the independently calibrated safe number of outstanding vLLM requests per Ready replica; it has no default calibration. The desired replica count is `clamp(ceil((running + waiting) / n-safe), 1, --max-replicas)`. Scale-up uses one fresh sample immediately, without latency or a learned throughput estimate. Ready plus pending replicas count against additions; pending replicas are not treated as serving capacity and prevent scale-down. Scale-down requires the same lower target continuously for `--cooldown-down` seconds (default 180). A missing, incomplete, invalid, or older-than-`--concurrency-max-sample-age` (default 30 seconds) scrape holds the allocated count and resets the scale-down timer.
+
+The collector scrapes every discovered Ready pod directly and requires both vLLM running and waiting gauges from every endpoint; its currently supported deployment is `services/vllm-edge-inference`. Endpoint count must match Ready replicas. Fallback service scrapes are not accepted as complete demand telemetry. These vLLM counts exclude requests waiting upstream and rejected requests; capture those separately and do not sum overlapping metrics without validation. Freeze the poll interval, calibration, age limit and cooldown before a comparison. The implementation alone does not validate calibration, routing, telemetry, or the campaign's instrumentation and safety gates.
 
 ---
 

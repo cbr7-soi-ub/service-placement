@@ -2,9 +2,9 @@
 # UPF Envoy Configuration: Mode 1 - Cluster-Wide Round-Robin
 #
 # Routes all incoming traffic through the UPF Envoy sidecars on gnb-2 and gnb-3,
-# while load balancing across all active cluster pods via vllm-service.
-# This ensures full Prometheus/Grafana visibility (upf:response_time_ms:p90)
-# while maintaining uniform round-robin distribution across all GPUs.
+# while load balancing across Ready serving pods via the headless service.
+# This retains Prometheus/Grafana visibility (upf:response_time_ms:p90)
+# and exposes each pod as an Envoy round-robin endpoint.
 # ==============================================================================
 apiVersion: v1
 kind: ConfigMap
@@ -199,7 +199,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-roundrobin-headless.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -423,7 +423,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-roundrobin-headless.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -648,7 +648,7 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: vllm-service.services.svc.cluster.local
+                          address: vllm-roundrobin-headless.services.svc.cluster.local
                           port_value: 8000
           health_checks:
             - timeout: 0.5s
@@ -678,3 +678,18 @@ data:
         socket_address:
           address: 0.0.0.0
           port_value: 9901
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-roundrobin-headless
+  namespace: services
+spec:
+  clusterIP: None
+  selector:
+    app: vllm-edge-inference
+  ports:
+    - name: http-api
+      port: 8000
+      protocol: TCP
+      targetPort: 8000
