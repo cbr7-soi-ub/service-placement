@@ -1,5 +1,176 @@
 # 5G MEC: Mobility Traffic Ratio & SLO Evaluation Guide
 
+> **Today's execution plan (2026-11-06):** [Calibrate, then run the paired ramp](runbooks/2026_11_06_RAMP_EXPERIMENT_ACTION_PLAN.md). Attended experiments first; mobility and unattended supervisor integration are deferred. The plan reconciles yesterday's blocked calibration todos without treating preparatory automation as experiment results.
+>
+> **Completed overnight evaluation:** Read the [final campaign report](results/overnight_20261104T155730Z/FINAL_REPORT.md) and [load-ramp/single-replica mobility runbook](runbooks/2026_11_04_OVERNIGHT_EXPERIMENT_PLAN.md), not the historical static-replica instructions below. Campaign `results/overnight_20261104T155730Z/` retains every attempt, raw requests, phase checkpoints, plots and reusable calibration registry. Consult `calibration-reuse.json` before recalibrating: rollback restored older serving/admission limits, so final runtime does not match calibration configuration.
+>
+> New traces require `success`/`stream_valid`, not HTTP 200 alone. `completion_tokens` comes from server usage; `itl_*` compatibility fields are content-chunk gaps, not token ITL. Use `scripts/overnight_plot.py --results-dir results/<campaign>` for these traces. The historical `scripts/overnight_campaign.py` is not an authorized unattended campaign supervisor; its former remote guard and restore are disabled because they modify Open5GS and cannot verify ownership. Remote worker deadlines alone do not provide independent rollback.
+>
+> **Grouped research graphs:** [22 curated autoscaler, mobility and calibration figures](results/overnight_20261104T155730Z_grouped/README.md) use paired solid/dashed lines for ordered policy comparisons, paired bars for placement/resources, and the two measured token caps (128/256) at matched UE counts. Rebuild with `scripts/plot_grouped_campaign.py --source results/overnight_20261104T155730Z --output results/overnight_20261104T155730Z_grouped`. Exact network/GPU causal attribution and unmeasured token caps are not inferred.
+
+## Worker outcomes and adaptive parameters
+
+New `worker.json` terminal records retain the child's raw `returncode` and an explicit
+`terminal_reason`: `natural_exit`, `child_signal`, `stop_request`, `restore_request`,
+`deadline`, or `signal`. `worker_signal` identifies an observed supervisor signal;
+`termination_signal` records the last signal sent to the child process group.
+A stop marker alone never makes a crashed child successful. A `stop.request`
+must be JSON containing the exact `worker.json` identity (PID, start ticks and
+boot ID); missing, malformed or stale identities are ignored. An intentional
+`stop_request` is completed only after the worker observes a live child and sends
+termination, with a zero or expected termination-signal exit, subject to the
+client cleanup gate below. Deadline, restoration, and supervisor-signal stops are
+interruptions; unexpected child exit codes remain failures. These semantics
+apply to new worker records, not historical metadata.
+
+Client workers verify owned UE lifecycle journals against local process identities,
+routing tables, rules and addresses. After an abnormal runner exit, the worker
+attempts journal- and identity-checked recovery under the subscriber lock before
+verifying cleanup; ambiguous or legacy journals fail closed.
+Recovery also removes exact UERANSIM source rules for journaled UE IPs, including
+registration timeouts before route-intent entries exist; ambiguous rules fail closed.
+Normal owned cleanup inspects each recorded routing table before deleting exact
+owned rules and routes. A route already removed with its TUN is not deleted
+again; ambiguous occupants, failed deletions, or surviving entries fail closed.
+UE sessions are registered serially, waiting for each owned TUN before launching
+the next; a 300 ms post-TUN gap avoids overlapping UERANSIM interface setup.
+An abnormal exit or unverifiable cleanup still marks the worker failed. This does not establish
+complete campaign rollback. A remote spawn writes exclusive durable launch intent before
+starting the worker; if its outcome is unknown, inspect the existing attempt
+instead of launching it again. The launch intent also freezes a same-boot monotonic
+deadline before detachment;
+the worker stops at the earlier of that deadline and the wall-clock deadline,
+and refuses to start if the original monotonic deadline has expired or belongs
+to another boot. This is not an autonomous Deployment rollback guard.
+Controller workers may receive `--deployment-journal ABSOLUTE_PATH` together
+with `--kube-context CONTEXT`. These are passed as
+`CONTROLLER_DEPLOYMENT_JOURNAL` and `CONTROLLER_KUBE_CONTEXT` to the controller.
+On the controller/rollback host, `scripts/ramp_journal.py --capture CAPTURE
+--capture-sha256 SHA256 --journal ABSOLUTE_PATH` initializes the new journal
+read-only and requires its live UID and initial spec to match the pinned capture
+and approved snapshot. It uses the capture's context and controller kubeconfig
+resolution. Preserve the journal and lock even after an error; a mismatch or
+uncertain initialization does not authorize a launch. These commands do not
+authorize or supervise a campaign.
+`ramp_supervisor.py launch-monitor RUN CONDITION
+ROLE DEADLINE [HEARTBEAT_TIMEOUT]` starts a detached, host-local monitor of an
+already running worker; it never launches a worker or replaces a missing one.
+It records heartbeat, identity and terminal status and requests a graceful stop
+on a stale heartbeat or deadline. A request does not establish that the worker,
+UEs or descendants have drained. Monitor results alone are not experiment gates.
+For collection, capture `artifact-manifest RUN CONDITION ROLE DEADLINE` on the
+source after the worker and monitor stop, rsync the condition directory, capture
+the manifest again, and run `verify-collection BEFORE_JSON AFTER_JSON LOCAL_DIR`
+on the destination. Both source manifests and every local hash must match.
+The supervisor's campaign command remains blocked; `rehearse` is a harmless
+local fixture, not a production campaign. A separate cross-host coordinator can
+drain already-armed workers and attempt the permitted Deployment restoration,
+but it does not launch workers or recover from the coordinator itself dying.
+Do not treat its existence as authorization for an unattended live campaign.
+`network-preflight OUTPUT --max-clock-bound-ms LIMIT` records read-only network
+inventory and clock evidence and exits nonzero when the network gate is blocked.
+It does not prove active UE attribution or establish campaign readiness.
+
+`scripts/ramp_campaign_preflight.py launch --run NEW_DIRECTORY --plan PLAN.json`
+detaches a **read-only assessment**, not a campaign launcher. The plan requires
+`context` (explicit Kubernetes context) and `deadline` (future Unix seconds
+within one hour); `max_clock_bound_ms` is optional and requests a positive
+clock-bound diagnostic. The new directory contains frozen intent, launch
+identity, `assessment.json`, the network report when requested and collected,
+and the approved Deployment capture when available. Inspect an unfinished
+assessment rather than retrying it. Deadline expiration or failure to capture
+the approved Deployment is blocking; network attribution is diagnostic only.
+The assessment remains blocked pending an end-to-end campaign and verified
+recovery path. It starts neither workers nor rollback.
+
+`scripts/ramp_cross_host.py launch NEW_DIRECTORY PLAN.json` detaches a
+coordinator on the controller/journal host. The plan has `condition`,
+`deadline` (worker Unix deadline), `drain_grace_seconds`, and two `hosts` entries
+(`host`, `role`, `run`, `script`), one each for `client` and `controller`.
+Each host's script is the absolute path to `ramp_supervisor.py`. Workers must
+use `overnight_remote.py spawn --armed` with the same condition, role and
+deadline; the controller must also use the initialized deployment journal and
+explicit context described above. No unknown spawn or stop may be retried.
+An optional `rollback` object contains absolute `capture` and `journal` paths,
+the pinned lowercase `capture_sha256`, and an absolute Unix `deadline` later
+than the worker deadline plus drain grace. After both monitors prove owned
+workers and UEs drained, the coordinator invokes the one-shot journal-locked
+rollback, which can patch only the approved services Deployment under UID,
+resource-version and last-owned-spec preconditions. `coordinator.json` is
+immutable drain evidence; `workflow.json` reports the combined outcome, and
+`rollback.json` records the one-shot result when attempted. Missing terminal
+evidence, a dead coordinator, an unverified drain, a pending journal or an
+indeterminate patch is a blocker requiring inspection, not permission to retry.
+The coordinator does not modify Open5GS.
+
+Adaptive `initial_mu_rps`, `n_knee_per_replica`, and `n_safe_per_replica` must be
+finite and positive, with `n_safe_per_replica <= n_knee_per_replica`. The safe
+queue threshold controls proactive scaling; the knee also sets the online
+capacity estimator's concurrency saturation gate (`max(15, 2 * knee)` per ready
+replica). Parameter validity does not establish experimental calibration validity.
+Single-replica active-traffic relocation remains enabled when `max_replicas=1`;
+idle placement stays sticky, and pending replacements must not trigger eviction.
+
+For concurrency-only scaling, pass `--policy concurrency --concurrency-n-safe N` to the controller. `N` is the independently measured safe outstanding request count (vLLM running plus waiting) per Ready replica at the frozen joint SLO; it is not the vLLM `--max-num-seqs` scheduler cap. Missing, incomplete or stale demand telemetry holds the current allocation. Calibrate `N` from measured SLO-compliant load and confirm it independently before using it for scale-up.
+
+## Network preflight
+
+`network_gate.collect_network_gate(output, max_clock_bound_ms=...)` writes a new
+exclusive JSON artifact with read-only host routes, addresses, UPF pod identity,
+routes and counters, and workstation-relative SSH clock intervals. The chosen
+limit is the maximum pairwise offset, including the workstation, not an RTT;
+use a predeclared experiment-specific limit and capture evidence before and
+after each condition. Intervals assume the remote clock does not step during
+each exchange, and do not establish stability between samples. The diagnostic
+does not start UEs, capture packets or modify Open5GS.
+
+The gate deliberately returns `ready: false`: route inventory is not proof of
+the actual N3/N6 packet path, active UE mappings and phase-wide collection must
+be validated, and namespace TCP retransmits are not interface-attributed.
+Do not use a passing clock bound or aggregate interface counters as evidence
+that the campaign's network instrumentation requirements are satisfied.
+
+The client worker accepts `--max-clock-bound-ms LIMIT` and passes it to the
+benchmark runner. When specified, the runner saves exclusive before/after
+network-gate artifacts and records their combined result and counter failures
+or resets in the phase checkpoint. Incomplete network/clock attribution is
+reported but does not invalidate the phase; it cannot support detailed path or
+interface-attributed retransmission claims. An interrupted phase may lack its
+after artifact.
+
+The benchmark runner's `--resource-coverage` enables a read-only, fail-closed
+resource gate. It records generator `/proc` and filesystem samples and
+Prometheus serving-node samples at phase start, periodically, generation end
+and drain in `resources_*.jsonl`. CPU cores, RAM, GPU cores and VRAM use the
+controller's recording rules; node disk I/O, filesystem capacity and network
+receive/transmit use node-exporter counters. Each observed serving pod must
+have an identity and node, and every serving node must have these series.
+Missing required data, collection errors, counter decreases or gaps over three
+five-second intervals invalidate the phase. Start coverage is checked before
+request workers launch. The phase checkpoint records the result; interrupted
+or missing boundary records are not valid coverage. GPU data is node/device
+scoped, not pod-attributed; pod filesystem and PVC metrics and detailed
+network path attribution are not prerequisites. This gate does not authorize
+a live experiment or establish clock synchronization.
+
+The 2026-11-05 read-only preflight artifact
+`results/network_preflight_20261105_established_ssh.json` recorded a worst
+pairwise clock-offset bound of 82.14 ms using a **diagnostic** 100 ms limit,
+not a frozen campaign acceptance criterion. At that observation, the NUC had
+no UE TUN; the edge UPF pods exposed `eth0` and, respectively, `ogstun2s`
+and `ogstun3s`. Their route tables associate the latter with the 10.63.x and
+10.64.x UE subnets. Node routing and overlay interfaces must be rechecked
+against actual serving and UE paths for each condition. The earlier
+`results/network_preflight_20261105.json` used the whole SSH connection
+interval and includes a timed-out core address read; neither observation
+establishes phase-wide coverage.
+
+The N3 user plane is encapsulated rather than an ordinary end-to-end TCP
+interface: endpoint TCP retransmit events alone do not identify the eventual
+GTP-U/overlay egress device. No independently validated device correlation
+or payload-free packet-level method is supplied; namespace retransmit totals
+remain aggregate evidence only.
+
 ## Directory Structure
 
 ```text
@@ -104,6 +275,19 @@ python3 test/provision_open5gs_ues.py
 - Laptop IP has network connectivity to `10.34.211.196` and `10.34.210.3`.
 
 ### Commands:
+For campaign runs, use the benchmark runner's `--auto-switch-ues` with a
+root worker and `--auto-detect-tuns`; do not use the legacy commands below.
+The runner refuses existing `nr-ue` processes or conflicting subscriber
+addresses, serializes cooperating campaigns with a host lock, records its
+processes and route intents under the attempt output, and removes only its
+own rules and routes plus the exact UERANSIM source rule for each owned TUN.
+It verifies that those source rules are gone; it never globally deletes TUNs
+or flushes route tables.
+The fixed subscriber pool must also be reserved against non-cooperating
+launchers. An abrupt kill or host failure can interrupt cleanup; inspect the
+retained lifecycle journal and verify cleanup before another attempt. A clean
+shutdown is not evidence of network-instrumentation or campaign validity.
+
 
 #### A. Start Multi-UE with a Specific Split:
 ```bash

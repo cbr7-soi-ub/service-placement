@@ -36,11 +36,33 @@ import os
 from pathlib import Path
 import random
 import socket
+import signal
 import subprocess
 import sys
 import time
-from typing import Any, NamedTuple
+import uuid
+from typing import Any, Callable, NamedTuple
 from urllib.parse import urlsplit
+
+try:
+    from network_counter_collector import NetworkCounterCollector, load_sources
+except ModuleNotFoundError:
+    from test.network_counter_collector import NetworkCounterCollector, load_sources
+
+try:
+    from network_gate import collect_network_gate, phase_gate
+except ModuleNotFoundError:
+    from test.network_gate import collect_network_gate, phase_gate
+
+try:
+    from owned_ue_lifecycle import OwnedUELifecycle
+except ModuleNotFoundError:
+    from test.owned_ue_lifecycle import OwnedUELifecycle
+
+try:
+    from resource_coverage import ResourceCollector
+except ModuleNotFoundError:
+    from test.resource_coverage import ResourceCollector
 
 # Auto-reexec under repository .venv if dependencies are missing in system python
 try:
@@ -89,6 +111,7 @@ DEFAULT_MODEL = "Qwen/Qwen3-4B-AWQ"
 class RequestRecord(NamedTuple):
     """Detailed record for every inference request generated."""
     req_id: int
+    request_id: str
     conv_id: int
     turn: int
     workload_ue: int
@@ -118,16 +141,30 @@ class RequestRecord(NamedTuple):
     upstream_host: str = ""
     error_msg: str = ""
     think_time_ms: float = 0.0
-    upstream_service_time_ms: float = 0.0
+    upstream_service_time_ms: float | None = None
     server_ttft_ms: float = 0.0
     server_queue_ms: float = 0.0
     server_gen_ms: float = 0.0
-    network_latency_ms: float = 0.0
-    proxy_queue_ms: float = 0.0
-    network_transport_ms: float = 0.0
+    # No request-correlated Envoy/network timing is available in this runner.
+    network_latency_ms: float | None = None
+    proxy_queue_ms: float | None = None
+    network_transport_ms: float | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    content_chunk_count: int = 0
+    token_count_basis: str = "unavailable"
+    stream_done: bool = False
+    finish_reason: str = ""
+    stream_valid: bool = False
+
+    @property
+    def succeeded(self) -> bool:
+        return self.http_status == 200 and self.stream_valid and self.failure_type == "none"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "req_id": self.req_id,
+            "request_id": self.request_id,
             "conv_id": self.conv_id,
             "turn": self.turn,
             "workload_ue": self.workload_ue,
@@ -156,15 +193,67 @@ class RequestRecord(NamedTuple):
             "ttft_slo_violated": self.ttft_slo_violated,
             "failure_type": self.failure_type,
             "error_msg": self.error_msg,
-            "think_time_ms": round(self.think_time_ms, 2),
-            "upstream_service_time_ms": round(self.upstream_service_time_ms, 2),
+            "upstream_service_time_ms": round(self.upstream_service_time_ms, 2) if self.upstream_service_time_ms is not None else None,
             "server_ttft_ms": round(self.server_ttft_ms, 2),
             "server_queue_ms": round(self.server_queue_ms, 2),
             "server_gen_ms": round(self.server_gen_ms, 2),
-            "network_latency_ms": round(self.network_latency_ms, 2),
-            "proxy_queue_ms": round(self.proxy_queue_ms, 2),
-            "network_transport_ms": round(self.network_transport_ms, 2),
+            "network_latency_ms": self.network_latency_ms,
+            "proxy_queue_ms": self.proxy_queue_ms,
+            "network_transport_ms": self.network_transport_ms,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "content_chunk_count": self.content_chunk_count,
+            "token_count_basis": self.token_count_basis,
+            "stream_done": self.stream_done,
+            "finish_reason": self.finish_reason,
+            "stream_valid": self.stream_valid,
+            "success": self.succeeded,
+            "chunk_gap_mean_ms": round(self.itl_mean_ms, 2),
+            "chunk_gap_p50_ms": round(self.itl_p50_ms, 2),
+            "chunk_gap_p90_ms": round(self.itl_p90_ms, 2),
+            "itl_basis": "content_chunk_gap_not_token_itl",
         }
+
+
+def append_durable_jsonl(path: Path, data: dict[str, Any], sync: bool = True) -> None:
+    """Flush every append; fsync checkpoints at phase boundaries."""
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(data) + "\n")
+        stream.flush()
+        if sync:
+            os.fsync(stream.fileno())
+
+
+class DurableRequestRecords(list[RequestRecord]):
+    """Persist each completed attempt before exposing it to phase accounting.
+
+    The suite creates the JSONL exclusively once; phases only append and flush.
+    Phase boundaries fsync the request trace; a write failure is never retried.
+    """
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+
+    def append(self, record: RequestRecord) -> None:
+        append_durable_jsonl(self.path, record.to_dict(), sync=False)
+        super().append(record)
+
+
+async def iter_sse_data(content: Any):
+    """Assemble SSE data fields; aiohttp content iteration yields complete lines."""
+    fields: list[str] = []
+    async for line_bytes in content:
+        line = line_bytes.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if fields:
+                yield "\n".join(fields)
+                fields.clear()
+        elif line.startswith("data:"):
+            fields.append(line[5:].removeprefix(" "))
+    if fields:
+        yield "\n".join(fields)
+
 # Network & TUN Interface Helpers
 # ---------------------------------------------------------------------------
 
@@ -172,7 +261,6 @@ def discover_tun_interfaces() -> tuple[list[dict[str, str]], list[dict[str, str]
     """Auto-detect active uesimtun* interfaces on host and classify into gnb-2 and gnb-3 pools."""
     gnb2_tuns: list[dict[str, str]] = []
     gnb3_tuns: list[dict[str, str]] = []
-    other_tuns: list[dict[str, str]] = []
     try:
         out = subprocess.check_output(["ip", "-j", "addr", "show"], stderr=subprocess.DEVNULL).decode("utf-8")
         data = json.loads(out)
@@ -191,21 +279,10 @@ def discover_tun_interfaces() -> tuple[list[dict[str, str]], list[dict[str, str]
                     elif ip.startswith("10.64.") or ip.startswith("172.16.52."):
                         gnb3_tuns.append(item)
                     else:
-                        other_tuns.append(item)
+                        logger.warning("Ignoring unclassified TUN address %s on %s", ip, name)
     except Exception as exc:
         logger.debug("TUN auto-detection skipped / failed: %s", exc)
 
-    if other_tuns:
-        if not gnb2_tuns and not gnb3_tuns:
-            for idx, item in enumerate(other_tuns):
-                if idx % 2 == 0:
-                    gnb2_tuns.append(item)
-                else:
-                    gnb3_tuns.append(item)
-        elif not gnb2_tuns:
-            gnb2_tuns.extend(other_tuns)
-        elif not gnb3_tuns:
-            gnb3_tuns.extend(other_tuns)
 
     def _tun_sort_key(item: dict[str, str]) -> tuple[int, int]:
         ip = item.get("ip", "")
@@ -252,8 +329,9 @@ def create_bound_connector(
             try:
                 so_dev = getattr(socket, "SO_BINDTODEVICE", 25)
                 s.setsockopt(socket.SOL_SOCKET, so_dev, bind_iface.encode("utf-8") + b"\0")
-            except Exception as exc:
-                logger.debug("SO_BINDTODEVICE on %s failed: %s", bind_iface, exc)
+            except Exception:
+                s.close()
+                raise
             return s
 
         kwargs["socket_factory"] = sock_factory
@@ -261,28 +339,80 @@ def create_bound_connector(
     return aiohttp.TCPConnector(**kwargs)
 
 
-def switch_ueransim_split(workload: int, split_str: str, script_dir: Path) -> bool:
-    """Invoke run-multi-ue.sh start to reconfigure UERANSIM UEs for current phase split."""
-    run_multi_ue = script_dir / "run-multi-ue.sh"
-    if not run_multi_ue.is_file():
-        logger.warning("run-multi-ue.sh not found at %s; skipping auto-switch", run_multi_ue)
-        return False
 
-    prefix = [] if os.geteuid() == 0 else ["sudo"]
-    cmd = [*prefix, str(run_multi_ue), "start", str(workload), "--split", split_str]
-    logger.info("Executing UE auto-switch: %s", " ".join(cmd))
-    # Dynamic timeout: max(120, 30 + 3 * workload) seconds
-    dynamic_timeout = max(120, 30 + 3 * workload)
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=dynamic_timeout)
-        if res.returncode != 0:
-            logger.error("Failed to switch UEs (exit %d):\n%s", res.returncode, res.stderr or res.stdout)
-            return False
-        logger.info("UEs successfully switched to split %s for %d UEs", split_str, workload)
-        return True
-    except Exception as exc:
-        logger.error("Exception during UE auto-switch: %s", exc)
-        return False
+
+def read_interface_counters(iface: str) -> dict[str, int | None]:
+    """Read interface counters without aggregating unrelated host devices."""
+    fields = (
+        "rx_bytes", "rx_packets", "rx_dropped", "rx_errors",
+        "tx_bytes", "tx_packets", "tx_dropped", "tx_errors",
+    )
+    base = Path("/sys/class/net") / iface / "statistics"
+    counters: dict[str, int | None] = {}
+    for field in fields:
+        try:
+            counters[field] = int((base / field).read_text().strip())
+        except (OSError, ValueError):
+            counters[field] = None
+    return counters
+
+
+async def sample_tun_network(
+    tuns_by_target: list[tuple[dict[str, str], str]],
+    output_path: Path,
+    stop_event: asyncio.Event,
+    phase: str,
+    workload_ue: int,
+    split_str: str,
+    interval_s: float = 5.0,
+) -> None:
+    """Persist timestamped UE-bound RTT/loss and per-TUN counters."""
+    loop = asyncio.get_running_loop()
+    while not stop_event.is_set():
+        cycle_started = time.time()
+        for tun, target in tuns_by_target:
+            iface = tun["iface"]
+            source_ip = tun["ip"]
+
+            def run_probe() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["ping", "-n", "-I", iface, "-c", "1", "-W", "1", target],
+                    capture_output=True, text=True, timeout=3,
+                )
+
+            failure = ""
+            rtt_ms: float | None = None
+            try:
+                result = await loop.run_in_executor(None, run_probe)
+                output = result.stdout + result.stderr
+                marker = "time="
+                if result.returncode == 0 and marker in output:
+                    value = output.split(marker, 1)[1].split()[0]
+                    rtt_ms = float(value)
+                elif result.returncode != 0:
+                    failure = f"ping_exit_{result.returncode}"
+                else:
+                    failure = "rtt_unparsed"
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+            append_durable_jsonl(output_path, {
+                "timestamp": time.time(),
+                "phase": phase,
+                "workload_ue": workload_ue,
+                "split_str": split_str,
+                "source_iface": iface,
+                "source_ip": source_ip,
+                "target": target,
+                "rtt_ms": rtt_ms,
+                "loss": rtt_ms is None,
+                "failure": failure,
+                "interface_counters": read_interface_counters(iface),
+            }, sync=False)
+        delay = max(0.1, interval_s - (time.time() - cycle_started))
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
 
 
 def probe_tun_interfaces(tuns: list[dict[str, str]], target_ip: str = "10.34.211.140") -> bool:
@@ -418,11 +548,15 @@ class TelemetrySampler:
         gnb2_metrics_url: str | None,
         gnb3_metrics_url: str | None,
         interval_s: float = 2.0,
+        sample_path: Path | None = None,
+        phase_context: dict[str, Any] | None = None,
     ) -> None:
         self.prom_url = prom_url
         self.gnb2_metrics_url = gnb2_metrics_url
         self.gnb3_metrics_url = gnb3_metrics_url
         self.interval_s = interval_s
+        self.sample_path = sample_path
+        self.phase_context = phase_context or {}
         self.stop_event = asyncio.Event()
         self.samples: list[dict[str, Any]] = []
 
@@ -451,8 +585,9 @@ class TelemetrySampler:
                 g2_kv = g2_m.get("vllm:kv_cache_usage_perc") or g2_m.get("vllm:gpu_cache_usage_factor", 0.0)
                 g3_kv = g3_m.get("vllm:kv_cache_usage_perc") or g3_m.get("vllm:gpu_cache_usage_factor", 0.0)
 
-                self.samples.append({
+                sample = {
                     "timestamp": sample_t,
+                    **self.phase_context,
                     "gnb2_waiting": g2_wait,
                     "gnb3_waiting": g3_wait,
                     "cluster_waiting": g2_wait + g3_wait,
@@ -463,7 +598,10 @@ class TelemetrySampler:
                     "gnb3_kv_cache_pct": g3_kv * 100.0,
                     "gnb2_gpu_util": gpu_mapping.get("gnb-2", 0.0),
                     "gnb3_gpu_util": gpu_mapping.get("gnb-3", 0.0),
-                })
+                }
+                self.samples.append(sample)
+                if self.sample_path is not None:
+                    append_durable_jsonl(self.sample_path, sample, sync=False)
 
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=self.interval_s)
@@ -549,26 +687,33 @@ async def send_streaming_request(
     is_warmup: bool = False,
     timeout_sec: float = 35.0,
     think_time_ms: float = 0.0,
+    record_sink: Callable[[RequestRecord], None] | None = None,
 ) -> tuple[RequestRecord, str]:
-    """Execute streaming SSE completion request, capturing monotonic TTFT, RTT, ITL, and decomposed network latency."""
+    """Capture content-chunk timing, actual usage, and validated SSE completion."""
     t_start = time.perf_counter()
     wall_start = time.time()
     t_first_chunk: float | None = None
-    t_last_chunk: float | None = None
     t_prev_chunk: float | None = None
     token_latencies: list[float] = []
-    tokens_produced = 0
+    content_chunk_count = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    stream_done = False
+    finish_reason = ""
+    stream_failure = ""
+    cancelled = False
     http_status = 0
     backend_server = "unknown"
     upstream_host = ""
     upf_site = target_gnb
     error_msg = ""
     accumulated_content: list[str] = []
-    upstream_service_time_ms = 0.0
+    upstream_service_time_ms: float | None = None
     server_ttft_ms = 0.0
     server_queue_ms = 0.0
     server_gen_ms = 0.0
 
+    request_id = str(uuid.uuid4())
     client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0, sock_read=15.0)
 
     # Standardized 5G UE headers recognized by Envoy / UPF
@@ -577,6 +722,7 @@ async def send_streaming_request(
         "X-Serving-GNB": target_gnb,
         "X-UE-IP": ue_ip,
         "User-Agent": f"5g-ue-loadgen/{target_gnb}",
+        "X-Request-ID": request_id,
     }
 
     try:
@@ -601,71 +747,107 @@ async def send_streaming_request(
                     pass
 
             if http_status == 200:
-                async for line_bytes in resp.content:
-                    line = line_bytes.decode("utf-8", errors="ignore").strip()
-                    if not line:
-                        continue
-                    if line.startswith("data:"):
-                        chunk_str = line[5:].strip()
-                        if chunk_str == "[DONE]":
-                            break
-                        now_perf = time.perf_counter()
-                        try:
-                            chunk_json = json.loads(chunk_str)
-                            choices = chunk_json.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {})
-                                content = delta.get("content")
-                                if content:
-                                    tokens_produced += 1
-                                    accumulated_content.append(content)
-                                    if t_first_chunk is None:
-                                        t_first_chunk = now_perf
-                                        t_prev_chunk = now_perf
-                                    else:
-                                        delta_ms = (now_perf - (t_prev_chunk or now_perf)) * 1000.0
-                                        token_latencies.append(delta_ms)
-                                        t_prev_chunk = now_perf
-                                    t_last_chunk = now_perf
-                            # Parse per-request metrics from vLLM if emitted in chunk
-                            m = chunk_json.get("metrics")
-                            if m and isinstance(m, dict):
-                                if "time_to_first_token_ms" in m:
-                                    server_ttft_ms = float(m["time_to_first_token_ms"])
-                                if "queue_time_ms" in m:
-                                    server_queue_ms = float(m["queue_time_ms"])
-                                if "generation_time_ms" in m:
-                                    server_gen_ms = float(m["generation_time_ms"])
-                        except json.JSONDecodeError:
-                            pass
+                async for chunk_str in iter_sse_data(resp.content):
+                    if chunk_str == "[DONE]":
+                        stream_done = True
+                        break
+                    now_perf = time.perf_counter()
+                    try:
+                        chunk_json = json.loads(chunk_str)
+                        if not isinstance(chunk_json, dict) or chunk_json.get("error"):
+                            raise ValueError("Invalid or error SSE event")
+                        usage = chunk_json.get("usage")
+                        if usage is not None:
+                            if not isinstance(usage, dict):
+                                raise ValueError("Invalid usage event")
+                            for key in ("prompt_tokens", "completion_tokens"):
+                                value = usage.get(key)
+                                if value is not None and (type(value) is not int or value < 0):
+                                    raise ValueError(f"Invalid usage {key}")
+                            # Continuous usage is cumulative, not additive.
+                            if usage.get("prompt_tokens") is not None:
+                                prompt_tokens = usage["prompt_tokens"]
+                            if usage.get("completion_tokens") is not None:
+                                completion_tokens = usage["completion_tokens"]
+                        choices = chunk_json.get("choices", [])
+                        if not isinstance(choices, list):
+                            raise ValueError("Invalid choices event")
+                        if choices:
+                            choice = choices[0]
+                            delta = choice.get("delta", {})
+                            content = delta.get("content")
+                            reason = choice.get("finish_reason")
+                            if reason is not None:
+                                if not isinstance(reason, str):
+                                    raise ValueError("Invalid finish reason")
+                                finish_reason = reason
+                            if content:
+                                if not isinstance(content, str):
+                                    raise ValueError("Non-text content")
+                                content_chunk_count += 1
+                                accumulated_content.append(content)
+                                if t_first_chunk is None:
+                                    t_first_chunk = now_perf
+                                elif t_prev_chunk is not None:
+                                    token_latencies.append((now_perf - t_prev_chunk) * 1000.0)
+                                t_prev_chunk = now_perf
+                        m = chunk_json.get("metrics")
+                        if isinstance(m, dict):
+                            server_ttft_ms = float(m.get("time_to_first_token_ms", server_ttft_ms))
+                            server_queue_ms = float(m.get("queue_time_ms", server_queue_ms))
+                            server_gen_ms = float(m.get("generation_time_ms", server_gen_ms))
+                    except (ValueError, TypeError, AttributeError, IndexError) as exc:
+                        stream_failure = "stream_invalid"
+                        error_msg = f"Invalid SSE event: {exc}"
+                        break
             else:
                 body_err = await resp.text()
                 error_msg = f"HTTP {http_status}: {body_err[:120]}"
 
+    except asyncio.CancelledError:
+        cancelled = True
+        stream_failure = "cancelled"
+        error_msg = "Request cancelled before a valid completed stream"
     except Exception as exc:
         exc_str = str(exc).strip()
         error_msg = f"{type(exc).__name__}: {exc_str}" if exc_str else f"{type(exc).__name__}"
-        http_status = 0
+        if isinstance(exc, asyncio.TimeoutError):
+            stream_failure = "timeout"
+        elif isinstance(exc, aiohttp.ClientConnectionError):
+            stream_failure = "connection_error"
+        else:
+            stream_failure = "client_error"
 
-    t_end = t_last_chunk if (http_status == 200 and t_last_chunk is not None) else time.perf_counter()
+    # RTT includes finish/usage/DONE, not just the last content chunk.
+    t_end = time.perf_counter()
     wall_end = time.time()
     rtt_ms = max(0.0, (t_end - t_start) * 1000.0)
     ttft_ms = max(0.0, (t_first_chunk - t_start) * 1000.0) if t_first_chunk is not None else rtt_ms
+    tokens_produced = completion_tokens if completion_tokens is not None else 0
     tokens_per_sec = (tokens_produced / (rtt_ms / 1000.0)) if rtt_ms > 0 else 0.0
-    slo_violated = rtt_ms > slo_threshold_ms
-    ttft_slo_violated = ttft_ms > ttft_slo_threshold_ms
+    stream_valid = (
+        http_status == 200 and not stream_failure and stream_done
+        and bool(accumulated_content) and finish_reason in ("stop", "length")
+    )
+    slo_violated = not stream_valid or rtt_ms > slo_threshold_ms
+    ttft_slo_violated = not stream_valid or ttft_ms > ttft_slo_threshold_ms
 
-    if http_status == 200:
+    if stream_failure:
+        failure_type = stream_failure
+    elif http_status == 200 and not stream_valid:
+        if not stream_done:
+            failure_type = "stream_truncated"
+        elif not accumulated_content:
+            failure_type = "stream_empty"
+        else:
+            failure_type = "stream_missing_or_invalid_finish"
+        error_msg = failure_type
+    elif stream_valid:
         failure_type = "none"
     elif http_status == 503:
         failure_type = "http_503_shed"
     elif http_status == 0:
-        if "ConnectionTimeout" in error_msg:
-            failure_type = "conn_timeout"
-        elif "SocketTimeout" in error_msg:
-            failure_type = "socket_timeout"
-        else:
-            failure_type = "timeout"
+        failure_type = "client_error"
     else:
         failure_type = f"http_{http_status}"
 
@@ -673,33 +855,16 @@ async def send_streaming_request(
     itl_p50 = float(np.percentile(token_latencies, 50)) if token_latencies else 0.0
     itl_p90 = float(np.percentile(token_latencies, 90)) if token_latencies else 0.0
 
-    # 3-Way Latency Decomposition:
-    # 1. server_ttft_ms: vLLM internal queue + prompt prefill (from metrics chunk or upstream service time)
-    # 2. proxy_queue_ms: time spent waiting in Envoy connection pool / proxy queue
-    # 3. network_transport_ms: true 5G GTP-U transport latency
-    if server_ttft_ms > 0:
-        effective_server = server_ttft_ms
-    elif upstream_service_time_ms > 0:
-        effective_server = upstream_service_time_ms
-    else:
-        effective_server = 0.0
-
-    if effective_server > 0 and ttft_ms >= effective_server:
-        total_network_overhead = ttft_ms - effective_server
-        # Typical 5G GTP-U latency is ~15-30ms; surplus is proxy queuing / backhaul relay wait
-        if total_network_overhead > 35.0:
-            proxy_queue_ms = total_network_overhead - 20.0
-            network_transport_ms = 20.0
-        else:
-            proxy_queue_ms = 0.0
-            network_transport_ms = total_network_overhead
-    else:
-        proxy_queue_ms = 0.0
-        network_transport_ms = max(0.0, ttft_ms) if http_status == 200 else 0.0
-
-    network_latency_ms = network_transport_ms
+    # No request-correlated Envoy timing or interface-attributed transport
+    # measurement is available here. Keep these values explicitly unknown;
+    # client-minus-vLLM residuals are derived outside this request record and
+    # must be labeled network + Envoy + client, never pure network.
+    network_latency_ms = None
+    proxy_queue_ms = None
+    network_transport_ms = None
     record = RequestRecord(
         req_id=req_id,
+        request_id=request_id,
         conv_id=conv_id,
         turn=turn,
         workload_ue=workload_ue,
@@ -736,7 +901,18 @@ async def send_streaming_request(
         network_latency_ms=network_latency_ms,
         proxy_queue_ms=proxy_queue_ms,
         network_transport_ms=network_transport_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        content_chunk_count=content_chunk_count,
+        token_count_basis="server_usage" if completion_tokens is not None else "unavailable",
+        stream_done=stream_done,
+        finish_reason=finish_reason,
+        stream_valid=stream_valid,
     )
+    if record_sink is not None:
+        record_sink(record)
+    if cancelled:
+        raise asyncio.CancelledError
     return record, "".join(accumulated_content)
 
 
@@ -803,6 +979,7 @@ async def run_ue_worker(
                 {"role": "user", "content": "Summarize 5G handoff in 5 words."},
             ],
             "max_tokens": 8,
+            "chat_template_kwargs": {"enable_thinking": False},
             "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
@@ -825,8 +1002,8 @@ async def run_ue_worker(
             ttft_slo_threshold_ms=ttft_slo_threshold_ms,
             is_warmup=True,
             timeout_sec=45.0,
+            record_sink=results_list.append,
         )
-        results_list.append(rec)
         await asyncio.sleep(0.1)
 
     # Steady State Generation Loop
@@ -854,6 +1031,7 @@ async def run_ue_worker(
                     {"role": "user", "content": user_turn1},
                 ],
                 "max_tokens": single_turn_tokens,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "temperature": temperature,
                 "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
@@ -876,8 +1054,8 @@ async def run_ue_worker(
                 ttft_slo_threshold_ms=ttft_slo_threshold_ms,
                 is_warmup=False,
                 think_time_ms=think_ms,
+                record_sink=results_list.append,
             )
-            results_list.append(rec)
         else:
             # Multi-Turn Mode (2-turn dialogue measuring KV-cache reuse & TTFT delta)
             # Turn 1
@@ -889,6 +1067,7 @@ async def run_ue_worker(
                     {"role": "user", "content": user_turn1},
                 ],
                 "max_tokens": turn1_tokens,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "temperature": temperature,
                 "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
@@ -911,8 +1090,8 @@ async def run_ue_worker(
                 ttft_slo_threshold_ms=ttft_slo_threshold_ms,
                 is_warmup=False,
                 think_time_ms=think_ms,
+                record_sink=results_list.append,
             )
-            results_list.append(rec1)
 
             if stop_event.is_set():
                 break
@@ -931,6 +1110,7 @@ async def run_ue_worker(
                     {"role": "user", "content": user_turn2},
                 ],
                 "max_tokens": turn2_tokens,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "temperature": temperature,
                 "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
@@ -953,12 +1133,12 @@ async def run_ue_worker(
                 ttft_slo_threshold_ms=ttft_slo_threshold_ms,
                 is_warmup=False,
                 think_time_ms=0.0,
+                record_sink=results_list.append,
             )
-            results_list.append(rec2)
 
         # Error backoff: 1.5s on HTTP 503 shedding to prevent retry storms; 0.5s on other errors
         has_503 = (rec.http_status == 503) if not multi_turn else (rec1.http_status == 503 or rec2.http_status == 503)
-        has_err = (rec.http_status != 200) if not multi_turn else (rec1.http_status != 200 or rec2.http_status != 200)
+        has_err = (not rec.succeeded) if not multi_turn else (not rec1.succeeded or not rec2.succeeded)
         if has_503:
             await asyncio.sleep(1.5)
         elif has_err:
@@ -985,24 +1165,34 @@ def compute_phase_statistics(
     hardware_deltas: dict[str, float] | None = None,
     server_metrics: dict[str, float] | None = None,
     multi_turn: bool = False,
+    measurement_start_time: float | None = None,
+    measurement_end_time: float | None = None,
 ) -> dict[str, Any]:
     """Compute comprehensive aggregated phase telemetry across latency, queuing, and hardware."""
-    steady = [r for r in records if (not r.is_warmup) and r.http_status == 200]
     all_steady = [r for r in records if not r.is_warmup]
+    steady = [r for r in all_steady if r.succeeded]
     total_count = len(all_steady)
     success_count = len(steady)
     failed_count = total_count - success_count
     failed_503_count = sum(1 for r in all_steady if r.http_status == 503)
-    failed_timeout_count = sum(1 for r in all_steady if r.http_status == 0)
+    failed_timeout_count = sum(1 for r in all_steady if "timeout" in r.failure_type)
+    explicit_window = measurement_start_time is not None and measurement_end_time is not None
+    if (measurement_start_time is None) != (measurement_end_time is None):
+        raise ValueError("Both measurement window boundaries are required")
+    if not explicit_window:
+        measurement_start_time = min((r.start_time for r in records), default=0.0)
+        measurement_end_time = max((r.end_time for r in records), default=measurement_start_time)
+    duration_s = measurement_end_time - measurement_start_time
+    if duration_s < 0 or (explicit_window and duration_s == 0):
+        raise ValueError("Measurement window must have positive duration")
+    def rate(count: float) -> float:
+        return round(count / duration_s, 4) if duration_s > 0 else 0.0
 
     if steady:
         rtts = np.array([r.rtt_ms for r in steady])
         ttfts = np.array([r.ttft_ms for r in steady])
         itls = np.array([r.itl_mean_ms for r in steady if r.itl_mean_ms > 0])
-        total_tokens = sum(r.tokens_produced for r in steady)
-        start_ts = min(r.start_time for r in steady)
-        end_ts = max(r.end_time for r in steady)
-        duration_s = max(1.0, end_ts - start_ts)
+        total_tokens = sum(r.completion_tokens or 0 for r in steady)
         slo_violations = sum(1 for r in steady if r.rtt_ms > slo_threshold_ms)
         slo_violation_pct = round((slo_violations / success_count) * 100.0, 2)
         ttft_slo_violations = sum(1 for r in steady if r.ttft_ms > ttft_slo_threshold_ms)
@@ -1010,9 +1200,9 @@ def compute_phase_statistics(
         goodput_slo_requests = sum(
             1 for r in steady if (r.ttft_ms <= ttft_slo_threshold_ms and r.rtt_ms <= slo_threshold_ms)
         )
-        goodput_slo_rps = round(goodput_slo_requests / duration_s, 2)
-        rate_rps = round(success_count / duration_s, 2)
-        rate_tok_per_sec = round(total_tokens / duration_s, 2)
+        goodput_slo_rps = rate(goodput_slo_requests)
+        rate_rps = rate(success_count)
+        rate_tok_per_sec = rate(total_tokens)
 
         rtt_p50 = round(float(np.percentile(rtts, 50)), 1)
         rtt_p90 = round(float(np.percentile(rtts, 90)), 1)
@@ -1023,7 +1213,6 @@ def compute_phase_statistics(
         itl_p50 = round(float(np.percentile(itls, 50)), 2) if len(itls) > 0 else 0.0
         itl_p90 = round(float(np.percentile(itls, 90)), 2) if len(itls) > 0 else 0.0
     else:
-        duration_s = 0.0
         rate_rps = 0.0
         rate_tok_per_sec = 0.0
         total_tokens = 0
@@ -1073,17 +1262,40 @@ def compute_phase_statistics(
         "ttft_slo_threshold_ms": ttft_slo_threshold_ms,
         "goodput_slo_requests": goodput_slo_requests,
         "goodput_slo_rps": goodput_slo_rps,
+        "measurement_start_time": measurement_start_time,
+        "measurement_end_time": measurement_end_time,
+        "measurement_window_basis": "explicit_phase_including_warmup_and_drain" if explicit_window else "all_attempt_span_fallback",
+        "rate_basis": "non_warmup_attempt_cohort_over_full_phase_window",
+        "offered_rps": rate(total_count),
+        "admitted_requests": sum(r.http_status == 200 for r in all_steady),
+        "admitted_rps": rate(sum(r.http_status == 200 for r in all_steady)),
+        "completed_rps": rate_rps,
+        "availability_pct": round(success_count / total_count * 100.0, 2) if total_count else 0.0,
+        "all_attempt_joint_attainment_pct": round(goodput_slo_requests / total_count * 100.0, 2) if total_count else 0.0,
+        "failed_stream_requests": sum(r.http_status == 200 and not r.succeeded for r in all_steady),
+        "failed_connection_requests": sum(r.failure_type == "connection_error" for r in all_steady),
+        "failed_client_requests": sum(r.failure_type == "client_error" for r in all_steady),
+        "total_prompt_tokens": sum(r.prompt_tokens or 0 for r in steady),
+        "usage_known_requests": sum(r.completion_tokens is not None for r in steady),
+        "usage_missing_requests": sum(r.completion_tokens is None for r in steady),
+        "token_count_basis": "server_usage_only_missing_not_estimated",
+        "chunk_gap_mean_ms": itl_mean,
+        "chunk_gap_p50_ms": itl_p50,
+        "chunk_gap_p90_ms": itl_p90,
+        "itl_basis": "content_chunk_gap_not_token_itl",
     }
 
     # Per-GNB Origin Breakdown
     for prefix, target_gnb in [("gnb2", "gnb-2"), ("gnb3", "gnb-3")]:
         origin_all = [r for r in all_steady if r.target_gnb == target_gnb]
-        origin_succ = [r for r in origin_all if r.http_status == 200]
+        origin_succ = [r for r in origin_all if r.succeeded]
         stats[f"{prefix}_requests"] = len(origin_all)
         stats[f"{prefix}_success"] = len(origin_succ)
         stats[f"{prefix}_failed"] = len(origin_all) - len(origin_succ)
         stats[f"{prefix}_failed_503"] = sum(1 for r in origin_all if r.http_status == 503)
-        stats[f"{prefix}_failed_timeout"] = sum(1 for r in origin_all if r.http_status == 0)
+        stats[f"{prefix}_failed_timeout"] = sum(1 for r in origin_all if "timeout" in r.failure_type)
+        stats[f"{prefix}_offered_rps"] = rate(len(origin_all))
+        stats[f"{prefix}_completed_rps"] = rate(len(origin_succ))
 
         if origin_succ:
             o_rtts = np.array([r.rtt_ms for r in origin_succ])
@@ -1174,19 +1386,20 @@ def compute_phase_statistics(
 
 def print_phase_telemetry(s: dict[str, Any]) -> None:
     """Print clean terminal telemetry summary banner for each completed phase."""
-    slo_flag = "✓ PASS" if s["rtt_p90_ms"] <= s["slo_threshold_ms"] else "✗ BREACH"
-    ttft_slo_flag = "✓ PASS" if s["ttft_p90_ms"] <= s.get("ttft_slo_threshold_ms", 1000.0) else "✗ BREACH"
+    slo_flag = "✓ PASS" if s["success_requests"] and s["rtt_p90_ms"] <= s["slo_threshold_ms"] else "✗ BREACH/NO DATA"
+    ttft_slo_flag = "✓ PASS" if s["success_requests"] and s["ttft_p90_ms"] <= s.get("ttft_slo_threshold_ms", 1000.0) else "✗ BREACH/NO DATA"
     print("\n" + "=" * 90)
     print(f"  PHASE COMPLETE: {s['phase'].upper()} ({s['split_str']}) | WORKLOAD: {s['workload_ue']} UEs | MODE: {s['mode'].upper()}")
     print("=" * 90)
     print(
-        f"  [Latency & Quality]\n"
+        f"  [Latency & Quality: valid-success-conditioned percentiles]\n"
         f"    RTT P50: {s['rtt_p50_ms']:.1f}ms | RTT P90: {s['rtt_p90_ms']:.1f}ms [{slo_flag}] | RTT P99: {s['rtt_p99_ms']:.1f}ms\n"
-        f"    TTFT P50: {s['ttft_p50_ms']:.1f}ms | TTFT P90: {s['ttft_p90_ms']:.1f}ms [{ttft_slo_flag}] | ITL P50: {s['itl_p50_ms']:.1f}ms | ITL Mean: {s['itl_mean_ms']:.1f}ms\n"
+        f"    TTFT P50: {s['ttft_p50_ms']:.1f}ms | TTFT P90: {s['ttft_p90_ms']:.1f}ms [{ttft_slo_flag}] | Content-chunk gap P50: {s['itl_p50_ms']:.1f}ms | Mean: {s['itl_mean_ms']:.1f}ms (NOT token ITL)\n"
         f"    RTT SLO Violations (>{s['slo_threshold_ms']:.0f}ms): {s['slo_violation_pct']:.1f}% ({s['slo_violations']}/{s['success_requests']} reqs) | Knee % of SLO: {s['slo_pct_of_target']:.1f}%\n"
         f"    TTFT SLO Violations (>{s.get('ttft_slo_threshold_ms', 1000.0):.0f}ms): {s.get('ttft_slo_violation_pct', 0.0):.1f}% ({s.get('ttft_slo_violations', 0)}/{s['success_requests']} reqs)\n"
-        f"    Admission & Errors: 200={s['success_requests']} | 503={s.get('failed_503_requests', 0)} | Timeout(0)={s.get('failed_timeout_requests', 0)}\n"
-        f"    Throughput: {s['rate_rps']:.2f} rps ({s['rate_tok_per_sec']:.1f} tok/s, {s['total_tokens']} tokens) | SLO Goodput: {s.get('goodput_slo_rps', 0.0):.2f} rps ({s.get('goodput_slo_requests', 0)} reqs)"
+        f"    Admission & Errors: HTTP200={s['admitted_requests']} | Valid={s['success_requests']} | Failed={s['failed_requests']} | 503={s.get('failed_503_requests', 0)} | Timeout={s.get('failed_timeout_requests', 0)}\n"
+        f"    Throughput: {s['rate_rps']:.2f} rps ({s['rate_tok_per_sec']:.1f} server-usage tok/s; usage known {s['usage_known_requests']}/{s['success_requests']}) | SLO Goodput: {s.get('goodput_slo_rps', 0.0):.2f} rps\n"
+        f"    All-attempt joint attainment: {s['all_attempt_joint_attainment_pct']:.2f}% | Availability: {s['availability_pct']:.2f}% | Full phase window: {s['duration_s']:.2f}s"
     )
     if "turn1_ttft_p90_ms" in s:
         print(
@@ -1319,11 +1532,12 @@ def analyze_calibration(all_phase_summaries: list[dict[str, Any]], slo_ms: float
 # Dry-Run Verification Engine
 # ---------------------------------------------------------------------------
 
-async def execute_dry_run(args: argparse.Namespace) -> bool:
+async def execute_dry_run(args: argparse.Namespace, record_path: Path | None = None) -> bool:
     """Execute dry-run sanity check on all endpoints, Prometheus, and vLLM without full load."""
     print("\n" + "=" * 90)
     print(f"{'5G MEC BENCHMARK DRY RUN SANITY VERIFICATION':^90}")
     print("=" * 90)
+    checks_ok = True
 
     # 1. Prometheus Check
     print(f"[*] Checking Prometheus at {args.prom_url}...")
@@ -1331,12 +1545,15 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
         gpu_map = query_prometheus_vector(args.prom_url, 'DCGM_FI_DEV_GPU_UTIL{node=~"gnb-2|gnb-3"}')
         softirq_map = query_prometheus_vector(args.prom_url, 'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3"})')
         net_tx = query_prometheus_vector(args.prom_url, 'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})')
+        if not gpu_map or not softirq_map or not net_tx:
+            raise RuntimeError("Required Prometheus queries returned missing data")
         print(f"    [✓] Prometheus reachable! Nodes found: {list(set(list(gpu_map.keys()) + list(softirq_map.keys())))}")
         print(f"        DCGM GPU: {gpu_map}")
         print(f"        CPU SoftIRQ: {softirq_map}")
         print(f"        Network TX: {net_tx}")
     except Exception as exc:
         print(f"    [✗] Prometheus check failed: {exc}")
+        checks_ok = False
 
     # 2. Direct vLLM Metrics Check
     async with aiohttp.ClientSession() as session:
@@ -1345,6 +1562,7 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
         if m2:
             print(f"    [✓] gnb-2 vLLM metrics OK: waiting={m2.get('vllm:num_requests_waiting')}, running={m2.get('vllm:num_requests_running')}, kv_cache={m2.get('vllm:kv_cache_usage_perc')}")
         else:
+            checks_ok = False
             print(f"    [!] gnb-2 vLLM metrics unreachable or empty.")
 
         print(f"[*] Checking vLLM direct metrics gnb-3 ({args.gnb3_metrics_url})...")
@@ -1352,15 +1570,16 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
         if m3:
             print(f"    [✓] gnb-3 vLLM metrics OK: waiting={m3.get('vllm:num_requests_waiting')}, running={m3.get('vllm:num_requests_running')}, kv_cache={m3.get('vllm:kv_cache_usage_perc')}")
         else:
+            checks_ok = False
             print(f"    [!] gnb-3 vLLM metrics unreachable or empty.")
 
         # 3. Model Inference Endpoint Check
         target_urls = []
         if args.mode == "baseline" and not args.use_cell_endpoints:
-            target_urls.append(("baseline", args.baseline_url))
+            target_urls.append(("baseline", args.url or args.vllm_url or args.baseline_url))
         else:
-            target_urls.append(("gnb-2", args.gnb2_url))
-            target_urls.append(("gnb-3", args.gnb3_url))
+            target_urls.append(("gnb-2", args.url or args.vllm_url or args.gnb2_url))
+            target_urls.append(("gnb-3", args.url or args.vllm_url or args.gnb3_url))
 
         for name, url in target_urls:
             print(f"[*] Testing streaming SSE completion to {name} ({url})...")
@@ -1368,6 +1587,7 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
                 "model": args.model,
                 "messages": [{"role": "user", "content": "Dry run ping test"}],
                 "max_tokens": 4,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             }
@@ -1385,15 +1605,18 @@ async def execute_dry_run(args: argparse.Namespace) -> bool:
                 target_gnb=name,
                 ue_ip="10.63.1.99",
                 timeout_sec=8.0,
+                is_warmup=True,
+                record_sink=DurableRequestRecords(record_path).append if record_path is not None else None,
             )
-            if rec.http_status == 200:
+            if rec.succeeded:
                 print(f"    [✓] {name} Inference OK! TTFT: {rec.ttft_ms:.1f}ms, RTT: {rec.rtt_ms:.1f}ms, tokens: {rec.tokens_produced}, reply: '{reply.strip()}'")
             else:
+                checks_ok = False
                 print(f"    [✗] {name} Inference failed: HTTP {rec.http_status} - {rec.error_msg}")
 
     print("=" * 90)
-    print("  Dry-Run complete. Verification concluded successfully.\n")
-    return True
+    print("  Dry-Run complete. " + ("Verification succeeded.\n" if checks_ok else "Verification FAILED.\n"))
+    return checks_ok
 
 
 async def wait_for_endpoints_ready(
@@ -1401,8 +1624,9 @@ async def wait_for_endpoints_ready(
     model: str,
     timeout_sec: float = 90.0,
     poll_interval: float = 3.0,
+    record_path: Path | None = None,
 ) -> bool:
-    """Actively poll target vLLM endpoints until they respond with HTTP 200 or timeout."""
+    """Poll until every endpoint returns a valid, terminated content stream."""
     start_time = time.time()
     logger.info("=" * 80)
     logger.info("Verifying vLLM endpoint readiness (timeout: %.1fs)...", timeout_sec)
@@ -1417,6 +1641,7 @@ async def wait_for_endpoints_ready(
                         "model": model,
                         "messages": [{"role": "user", "content": "readiness ping"}],
                         "max_tokens": 4,
+                        "chat_template_kwargs": {"enable_thinking": False},
                         "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
                     }
@@ -1435,14 +1660,19 @@ async def wait_for_endpoints_ready(
                         ue_ip="10.63.1.99",
                         timeout_sec=10.0,
                         is_warmup=True,
+                        record_sink=DurableRequestRecords(record_path).append if record_path is not None else None,
                     )
-                    if rec.http_status == 200:
+                    if rec.succeeded:
                         elapsed = time.time() - endpoint_start
                         logger.info("  [✓] Endpoint %s is READY! (took %.1fs, TTFT: %.1fms)", name, elapsed, rec.ttft_ms)
                         ready = True
                         break
                     else:
                         logger.debug("Endpoint %s returned HTTP %d, waiting...", name, rec.http_status)
+                except OSError:
+                    # Network errors are captured in the request record; this is
+                    # a persistence failure and must not be treated as readiness retry.
+                    raise
                 except Exception as e:
                     logger.debug("Endpoint %s probe exception: %s", name, e)
 
@@ -1461,12 +1691,26 @@ async def wait_for_endpoints_ready(
 # ---------------------------------------------------------------------------
 # Main Benchmark Execution Suite
 # ---------------------------------------------------------------------------
+def collect_optional_network_gate(path: Path, clock_limit: float) -> dict[str, Any]:
+    """Preserve attribution collection failures as diagnostics, not phase gates."""
+    try:
+        return collect_network_gate(path, max_clock_bound_ms=clock_limit)
+    except Exception as exc:
+        return {"ready": False, "blockers": [f"collection failed: {type(exc).__name__}: {exc}"]}
 
-async def run_benchmark_suite(args: argparse.Namespace) -> None:
+
+def check_phase_coverage(resource_gate: dict[str, Any] | None,
+                         network_gate: dict[str, Any] | None) -> None:
+    """Enforce resource coverage while reporting optional attribution gaps."""
+    if resource_gate is not None and not resource_gate["ready"]:
+        raise RuntimeError("phase resource coverage gate blocked; evidence retained")
+    if network_gate is not None and not network_gate["ready"]:
+        logger.warning("Optional network/clock attribution incomplete; boundary evidence retained")
+
+
+
+async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecycle | None = None) -> None:
     """Execute complete benchmark suite across configured workloads and mobility phases."""
-    if args.dry_run:
-        await execute_dry_run(args)
-        return
 
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = Path(args.output_dir)
@@ -1481,9 +1725,27 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
     json_summary_path = out_dir / args.save_json
     csv_requests_path = out_dir / f"requests_{args.mode}_{suite_ts}.csv"
     jsonl_requests_path = out_dir / f"requests_{args.mode}_{suite_ts}.jsonl"
+    # Refuse collisions rather than overwriting evidence from an earlier attempt.
+    with jsonl_requests_path.open("x", encoding="utf-8") as trace:
+        trace.flush()
+        os.fsync(trace.fileno())
+    checkpoint_path = out_dir / f"phases_{args.mode}_{suite_ts}.jsonl"
+    network_samples_path = out_dir / f"network_samples_{args.mode}_{suite_ts}.jsonl"
+    telemetry_samples_path = out_dir / f"telemetry_samples_{args.mode}_{suite_ts}.jsonl"
+    network_counter_path = out_dir / f"network_counters_{args.mode}_{suite_ts}.jsonl"
+    network_sources = load_sources(Path(args.network_sources)) if getattr(args, "network_sources", None) else []
+    args.chat_template_kwargs = {"enable_thinking": False}
+    if args.dry_run:
+        if not await execute_dry_run(args, record_path=jsonl_requests_path):
+            raise RuntimeError("Dry-run verification failed; aborting")
+        return
+    if getattr(args, "allow_tun_fallback", False):
+        raise ValueError("--allow-tun-fallback is unsafe and no longer supported")
 
     # Workload parsing
     workloads = [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+    if not workloads or any(w <= 0 for w in workloads) or args.phase_duration <= 0:
+        raise ValueError("Positive workloads and phase duration are required")
 
     # Phases to execute
     if args.split:
@@ -1491,6 +1753,8 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
         try:
             p2_str, p3_str = args.split.split(":")
             p2_pct, p3_pct = int(p2_str), int(p3_str)
+            if p2_pct < 0 or p3_pct < 0 or p2_pct + p3_pct != 100:
+                raise ValueError("Split percentages must be nonnegative and sum to 100")
             phases_to_run = [{"phase": "single_split", "gnb2_pct": p2_pct, "gnb3_pct": p3_pct, "split_str": args.split}]
         except Exception:
             raise ValueError(f"Invalid split format '{args.split}'; expected 'GNB2:GNB3' (e.g. '50:50')")
@@ -1504,7 +1768,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
     # Resolve TUN interfaces if auto-detection enabled
     gnb2_tuns: list[dict[str, str]] = []
     gnb3_tuns: list[dict[str, str]] = []
-    if args.auto_detect_tuns:
+    if args.auto_detect_tuns and lifecycle is None:
         detected_gnb2, detected_gnb3 = discover_tun_interfaces()
         gnb2_tuns = detected_gnb2
         gnb3_tuns = detected_gnb3
@@ -1526,16 +1790,16 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
     req_counter = [0]
     conv_counter = [0]
 
-    script_dir = Path(__file__).resolve().parent
-
     if args.mode == "baseline" and not args.use_cell_endpoints:
-        pre_targets = [("baseline", args.baseline_url)]
+        pre_targets = [("baseline", args.url or args.vllm_url or args.baseline_url)]
     else:
-        pre_targets = [("gnb-2", args.gnb2_url), ("gnb-3", args.gnb3_url)]
+        pre_targets = [("gnb-2", args.url or args.vllm_url or args.gnb2_url),
+                       ("gnb-3", args.url or args.vllm_url or args.gnb3_url)]
 
     # Actively poll and wait for target endpoints to be ready up to --wait-ready-sec (default: 90s)
     if args.wait_ready_sec > 0:
-        await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec)
+        if not await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec, record_path=jsonl_requests_path):
+            raise RuntimeError("Required inference endpoints failed readiness; aborting")
     else:
         # Pre-warm all target endpoints to ensure CUDA graph capture / JIT compilation is complete
         logger.info("Performing pre-benchmark endpoint warmup ping...")
@@ -1549,6 +1813,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                             "model": args.model,
                             "messages": [{"role": "user", "content": "Warmup ping"}],
                             "max_tokens": 4,
+                            "chat_template_kwargs": {"enable_thinking": False},
                             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
                         },
@@ -1563,10 +1828,13 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                         ue_ip="10.63.1.99",
                         timeout_sec=45.0,
                         is_warmup=True,
+                        record_sink=DurableRequestRecords(jsonl_requests_path).append,
                     )
+                    if not rec.succeeded:
+                        raise RuntimeError(f"Pre-warmup failed for {name}: {rec.failure_type}")
                     logger.info("  [✓] Pre-warmup ping to %s completed in %.1f ms (HTTP %d)", name, rec.rtt_ms, rec.http_status)
                 except Exception as e:
-                    logger.warning("  [!] Pre-warmup ping to %s warning: %s", name, e)
+                    raise RuntimeError(f"Pre-warmup failed for {name}") from e
         await asyncio.sleep(2.0)
 
     for w_idx, wl in enumerate(workloads):
@@ -1577,11 +1845,19 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
             print("=" * 90)
             await asyncio.sleep(args.ramp_up_wait)
             if args.wait_ready_sec > 0:
-                await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec)
+                if not await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec, record_path=jsonl_requests_path):
+                    raise RuntimeError("Required inference endpoints failed readiness after cooldown")
 
         for p_info in phases_to_run:
             split_str = p_info["split_str"]
             p_name = p_info["phase"]
+
+            clock_limit = getattr(args, "max_clock_bound_ms", None)
+            if clock_limit is not None:
+                boundary_prefix = f"network_gate_{args.mode}_{suite_ts}_{w_idx}_{p_name}"
+                before_path = out_dir / f"{boundary_prefix}_before.json"
+                before_gate = await asyncio.to_thread(
+                    collect_optional_network_gate, before_path, clock_limit)
 
             print("\n" + "=" * 90)
             print(f"  STARTING PHASE: {p_name.upper()} ({split_str}) | WORKLOAD: {wl} UEs | MODE: {args.mode.upper()}")
@@ -1589,31 +1865,26 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
             # Auto-switch UERANSIM if requested
             if args.auto_switch_ues:
-                switch_ueransim_split(wl, split_str, script_dir)
-                await asyncio.sleep(4.0)
-                if args.auto_detect_tuns:
-                    gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
+                if lifecycle is None:
+                    raise RuntimeError("Owned UE lifecycle is required for auto-switch")
+                gnb2_tuns, gnb3_tuns = lifecycle.switch(wl, split_str)
 
             # Partition UEs between gnb-2 and gnb-3 matching Bash integer floor division
             gnb2_ues = int(wl * p_info["gnb2_pct"] // 100)
             gnb3_ues = wl - gnb2_ues
+            if p_info["gnb2_pct"] == 50 and gnb2_ues != gnb3_ues:
+                raise ValueError("A 50:50 phase requires an even UE population")
+            append_durable_jsonl(checkpoint_path, {
+                "event": "phase_preflight", "timestamp": time.time(), "phase": p_name,
+                "workload_ue": wl, "split_str": split_str,
+                "gnb2_ues": gnb2_ues, "gnb3_ues": gnb3_ues,
+                "traffic_path": "ue_tun" if args.auto_detect_tuns else "lan_diagnostic",
+            })
 
             # Verify and settle TUN interfaces if auto-detection is enabled
             if args.auto_detect_tuns:
-                for _ in range(20):
-                    if len(gnb2_tuns) >= gnb2_ues and len(gnb3_tuns) >= gnb3_ues:
-                        break
-                    await asyncio.sleep(1.0)
-                    gnb2_tuns, gnb3_tuns = discover_tun_interfaces()
-
-                if len(gnb2_tuns) < gnb2_ues or len(gnb3_tuns) < gnb3_ues:
-                    logger.warning(
-                        "TUN deficit (gnb2=%d/%d, gnb3=%d/%d). Executing 1 automatic self-healing switch retry...",
-                        len(gnb2_tuns), gnb2_ues, len(gnb3_tuns), gnb3_ues,
-                    )
-                    switch_ueransim_split(wl, split_str, script_dir)
-                    await asyncio.sleep(4.0)
-                    for _ in range(45):
+                if lifecycle is None:
+                    for _ in range(20):
                         if len(gnb2_tuns) >= gnb2_ues and len(gnb3_tuns) >= gnb3_ues:
                             break
                         await asyncio.sleep(1.0)
@@ -1625,8 +1896,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                         "but only %d gnb-2 and %d gnb-3 active interfaces detected after self-heal! Aborting phase.",
                         gnb2_ues, gnb3_ues, len(gnb2_tuns), len(gnb3_tuns)
                     )
-                    if not (getattr(args, "allow_tun_fallback", False) or os.environ.get("MOCK_UERANSIM")):
-                        raise RuntimeError(f"Missing required TUN interfaces: gnb2={len(gnb2_tuns)}/{gnb2_ues}, gnb3={len(gnb3_tuns)}/{gnb3_ues}")
+                    raise RuntimeError(f"Missing required TUN interfaces: gnb2={len(gnb2_tuns)}/{gnb2_ues}, gnb3={len(gnb3_tuns)}/{gnb3_ues}")
                 else:
                     logger.info(
                         "✓ Verified 1:1 interface mapping: %d gnb-2 TUNs, %d gnb-3 TUNs active for %d total UEs",
@@ -1638,10 +1908,9 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                     probe_ok = probe_tun_interfaces(active_tuns, target_ip=target_probe_ip)
                     if not probe_ok:
                         logger.warning("Active pre-flight ping probe had failures on some TUN interfaces")
-                        if not (getattr(args, "allow_tun_fallback", False) or os.environ.get("MOCK_UERANSIM")):
-                            await asyncio.sleep(2.0)
-                            if not probe_tun_interfaces(active_tuns, target_ip=target_probe_ip):
-                                raise RuntimeError("Active data-plane pre-flight ping probe failed on required TUN interfaces!")
+                        await asyncio.sleep(2.0)
+                        if not probe_tun_interfaces(active_tuns, target_ip=target_probe_ip):
+                            raise RuntimeError("Active data-plane pre-flight ping probe failed on required TUN interfaces!")
 
             # Determine Target URLs based on operational mode
             if args.mode == "baseline" and not args.use_cell_endpoints:
@@ -1674,20 +1943,67 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                 'sum by (node) (node_network_receive_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})',
             )
 
+            resource_collector = None
+            resource_task = None
+            resource_stop = asyncio.Event()
+            if getattr(args, "resource_coverage", False):
+                resource_collector = ResourceCollector(
+                    out_dir / f"resources_{args.mode}_{suite_ts}_{w_idx}_{p_name}.jsonl",
+                    args.prom_url, {"phase": p_name, "workload_ue": wl, "split_str": split_str},
+                    kubectl_host=getattr(args, "resource_kubectl_host", None))
+                issues = await asyncio.to_thread(resource_collector.sample, "phase_start")
+                if issues:
+                    append_durable_jsonl(checkpoint_path, {
+                        "event": "resource_gate", "timestamp": time.time(), "phase": p_name,
+                        "workload_ue": wl, "ready": False, "issues": issues,
+                        "artifact": str(resource_collector.path),
+                    })
+                    raise RuntimeError("phase resource coverage unavailable before workload")
+                resource_task = asyncio.create_task(resource_collector.periodic(resource_stop))
+
             # Start Periodic Queuing & Telemetry Poller
             sampler = TelemetrySampler(
                 prom_url=args.prom_url,
                 gnb2_metrics_url=args.gnb2_metrics_url,
                 gnb3_metrics_url=args.gnb3_metrics_url,
                 interval_s=2.0,
+                sample_path=telemetry_samples_path,
+                phase_context={"phase": p_name, "workload_ue": wl, "split_str": split_str},
             )
             sampler_task = asyncio.create_task(sampler.start())
 
-            phase_records: list[RequestRecord] = []
+            phase_records: list[RequestRecord] = DurableRequestRecords(jsonl_requests_path)
             stop_event = asyncio.Event()
             watchdog_task = None
+            network_probe_task = None
+            network_probe_stop = asyncio.Event()
             if gnb2_tuns or gnb3_tuns:
                 watchdog_task = asyncio.create_task(ueransim_carrier_watchdog(gnb2_tuns + gnb3_tuns, stop_event))
+                probe_targets = [
+                    *((tun, "10.34.211.196") for tun in gnb2_tuns[:gnb2_ues]),
+                    *((tun, "10.34.210.3") for tun in gnb3_tuns[:gnb3_ues]),
+                ]
+                network_probe_task = asyncio.create_task(
+                    sample_tun_network(
+                        probe_targets, network_samples_path, network_probe_stop,
+                        p_name, wl, split_str,
+                    )
+                )
+
+            counter_sources = list(network_sources)
+            active_tuns = [tun["iface"] for tun, _ in probe_targets] if (gnb2_tuns or gnb3_tuns) else []
+            if active_tuns:
+                if any(source["name"] == "nuc-active-tuns" for source in counter_sources):
+                    raise ValueError("network source name nuc-active-tuns is reserved")
+                counter_sources.append({"name": "nuc-active-tuns", "namespace": "runner network namespace",
+                                        "kind": "local", "interfaces": active_tuns})
+            counter_collector = NetworkCounterCollector(
+                counter_sources, network_counter_path,
+                {"phase": p_name, "workload_ue": wl, "split_str": split_str},
+            )
+            counter_stop = asyncio.Event()
+            await asyncio.to_thread(counter_collector.sample, "phase_start")
+            counter_task = asyncio.create_task(counter_collector.periodic(counter_stop))
 
             # Set up client sessions and launch UE workers
             async with AsyncExitStack() as phase_stack:
@@ -1790,9 +2106,30 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
                 # Progress loop
                 p_start = time.time()
+                append_durable_jsonl(checkpoint_path, {
+                    "event": "phase_started", "timestamp": p_start, "phase": p_name,
+                    "workload_ue": wl, "split_str": split_str,
+                    "planned_generation_duration_s": args.phase_duration,
+                    "gnb2_tuns": gnb2_tuns[:gnb2_ues], "gnb3_tuns": gnb3_tuns[:gnb3_ues],
+                })
+                next_checkpoint = p_start + 30.0
                 while time.time() - p_start < args.phase_duration:
                     await asyncio.sleep(1.0)
                     elapsed = time.time() - p_start
+                    if time.time() >= next_checkpoint:
+                        append_durable_jsonl(checkpoint_path, {
+                            "event": "phase_checkpoint", "timestamp": time.time(),
+                            "phase": p_name, "workload_ue": wl, "split_str": split_str,
+                            "elapsed_s": elapsed,
+                            "completed_attempts": len([r for r in phase_records if not r.is_warmup]),
+                        })
+                        next_checkpoint += 30.0
+                    if resource_task and resource_task.done():
+                        stop_event.set()
+                        break
+                    if any(t.done() and (t.cancelled() or t.exception() is not None) for t in tasks):
+                        stop_event.set()
+                        break
                     done_count = len([r for r in phase_records if not r.is_warmup])
                     sys.stdout.write(
                         f"\r  [{p_name} Progress: {elapsed:.0f}/{args.phase_duration:.0f}s] In-flight / Completed requests: {done_count}"
@@ -1801,14 +2138,69 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
                 # Stop workers and wait for in-flight requests to complete
                 stop_event.set()
+                generation_end = time.time()
+                resource_outcomes = []
+                if resource_collector:
+                    resource_stop.set()
+                    resource_outcomes.extend(await asyncio.gather(resource_task, return_exceptions=True))
+                    await asyncio.to_thread(resource_collector.sample, "generation_end")
+                    resource_stop = asyncio.Event()
+                    resource_task = asyncio.create_task(resource_collector.periodic(resource_stop))
+                counter_stop.set()
+                await counter_task
+                await asyncio.to_thread(counter_collector.sample, "generation_end")
+                counter_stop = asyncio.Event()
+                counter_task = asyncio.create_task(counter_collector.periodic(counter_stop))
                 if watchdog_task:
                     watchdog_task.cancel()
                 print("")
-                await asyncio.gather(*tasks, return_exceptions=True)
+                worker_outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                p_end = time.time()
+                network_probe_stop.set()
+                if network_probe_task:
+                    await asyncio.gather(network_probe_task, return_exceptions=True)
+                counter_stop.set()
+                await counter_task
+                await asyncio.to_thread(counter_collector.sample, "phase_drained")
+                resource_gate = None
+                if resource_collector:
+                    resource_stop.set()
+                    resource_outcomes.extend(await asyncio.gather(resource_task, return_exceptions=True))
+                    await asyncio.to_thread(resource_collector.sample, "phase_drained")
+                    resource_gate = resource_collector.gate()
+                    for outcome in resource_outcomes:
+                        if isinstance(outcome, BaseException):
+                            resource_gate["ready"] = False
+                            resource_gate["issues"].append("resource collector failed: " + str(outcome))
+                    append_durable_jsonl(checkpoint_path, {
+                        "event": "resource_gate", "timestamp": time.time(), "phase": p_name,
+                        "workload_ue": wl, **resource_gate,
+                    })
+                if clock_limit is not None:
+                    after_path = out_dir / f"{boundary_prefix}_after.json"
+                    after_gate = await asyncio.to_thread(
+                        collect_optional_network_gate, after_path, clock_limit)
+                    gate = phase_gate(before_gate, after_gate, counter_collector.issues)
+                    append_durable_jsonl(checkpoint_path, {
+                        "event": "network_gate", "timestamp": time.time(), "phase": p_name,
+                        "workload_ue": wl, "before": str(before_path), "after": str(after_path),
+                        **gate,
+                    })
+                with jsonl_requests_path.open("a", encoding="utf-8") as trace:
+                    os.fsync(trace.fileno())
+                append_durable_jsonl(checkpoint_path, {
+                    "event": "phase_drained", "timestamp": p_end, "phase": p_name,
+                    "workload_ue": wl, "generation_start_time": p_start,
+                    "generation_end_time": generation_end, "drain_end_time": p_end,
+                })
 
             # Stop Telemetry Sampler
             sampler.stop()
             await asyncio.gather(sampler_task, return_exceptions=True)
+            for outcome in worker_outcomes:
+                if isinstance(outcome, BaseException):
+                    raise RuntimeError("UE worker failed; partial request JSONL retained") from outcome
+            check_phase_coverage(resource_gate, gate if clock_limit is not None else None)
             telemetry_summary = sampler.summarize()
 
             # Capture post-phase Prometheus state and compute deltas
@@ -1863,6 +2255,8 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
                 telemetry_summary=telemetry_summary,
                 hardware_deltas=hardware_deltas,
                 multi_turn=args.multi_turn,
+                measurement_start_time=p_start,
+                measurement_end_time=p_end,
             )
 
             print_phase_telemetry(phase_stats)
@@ -1872,6 +2266,7 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
             # Incremental CSV write
             save_summary_csv(csv_summary_path, [phase_stats], append=True)
+            append_durable_jsonl(checkpoint_path, {"event": "phase_completed", "timestamp": time.time(), **phase_stats})
 
             # Phase Cooldown
             if args.cooldown > 0 and p_info != phases_to_run[-1]:
@@ -1897,9 +2292,6 @@ async def run_benchmark_suite(args: argparse.Namespace) -> None:
 
     # Export granular per-request traces (CSV & JSONL)
     save_requests_csv(csv_requests_path, all_raw_records)
-    with open(jsonl_requests_path, "w", encoding="utf-8") as f:
-        for r in all_raw_records:
-            f.write(json.dumps(r.to_dict()) + "\n")
     logger.info("Saved granular request logs to: %s", jsonl_requests_path)
     logger.info("Unified Benchmark run completed successfully!")
 
@@ -1957,8 +2349,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--wait-ready-sec",
         type=float,
-        default=90.0,
-        help="Maximum time in seconds to actively poll and wait for target vLLM endpoints to become Ready (default: 90.0)",
+        default=180.0,
+        help="Maximum time in seconds to actively poll and wait for target vLLM endpoints to become Ready (default: 180.0)",
     )
     parser.add_argument(
         "--ramp-up-wait",
@@ -2088,6 +2480,22 @@ def parse_args() -> argparse.Namespace:
 
     # 5G Network & TUN Bindings
     parser.add_argument(
+        "--network-sources",
+        help="JSON array of explicitly scoped read-only network counter sources",
+    )
+    parser.add_argument(
+        "--resource-coverage", action="store_true",
+        help="Require phase-wide serving-node and generator resource evidence",
+    )
+    parser.add_argument(
+        "--resource-kubectl-host",
+        help="SSH destination where the read-only pod inventory kubectl runs (for example member@core)",
+    )
+    parser.add_argument(
+        "--max-clock-bound-ms", type=float,
+        help="Collect optional phase-boundary host/route inventory and clock evidence with this pairwise limit",
+    )
+    parser.add_argument(
         "--auto-detect-tuns",
         action="store_true",
         default=True,
@@ -2103,7 +2511,7 @@ def parse_args() -> argparse.Namespace:
         "--auto-switch-ues",
         action="store_true",
         default=False,
-        help="Execute 'sudo ./run-multi-ue.sh start' before each split phase (default: False)",
+        help="Start and clean up campaign-owned UEs (root worker required)",
     )
     parser.add_argument(
         "--no-auto-switch-ues",
@@ -2115,7 +2523,7 @@ def parse_args() -> argparse.Namespace:
         "--allow-tun-fallback",
         action="store_true",
         default=False,
-        help="Allow benchmark to proceed with available TUNs on transient deficits rather than aborting",
+        help="Rejected: incomplete TUN mapping always aborts; use --no-auto-detect-tuns only for labeled LAN diagnostics",
     )
 
     # Output & Diagnostics
@@ -2149,12 +2557,39 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+async def run_with_owned_ues(args: argparse.Namespace) -> None:
+    if not args.auto_switch_ues or args.dry_run:
+        await run_benchmark_suite(args)
+        return
+    if not args.auto_detect_tuns:
+        raise ValueError("Owned UEs require TUN detection")
+    out_dir = Path(args.output_dir)
+    if not out_dir.is_absolute():
+        out_dir = Path(__file__).resolve().parent.parent / out_dir
+    if args.run_name:
+        out_dir /= args.run_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lifecycle = OwnedUELifecycle(out_dir / ("owned_ues_" + uuid.uuid4().hex))
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await run_benchmark_suite(args, lifecycle)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        lifecycle.close()
+
+
 def main() -> None:
     args = parse_args()
     try:
-        asyncio.run(run_benchmark_suite(args))
+        asyncio.run(run_with_owned_ues(args))
     except KeyboardInterrupt:
         logger.warning("\n[INTERRUPTED] Benchmark run stopped by user.")
+        raise SystemExit(130)
+    except Exception:
+        logger.exception("Benchmark failed; retained request/checkpoint artifacts must be marked invalid")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
