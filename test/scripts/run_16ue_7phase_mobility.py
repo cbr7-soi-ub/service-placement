@@ -62,29 +62,38 @@ def ssh_nuc(command: str, timeout: float = 60.0) -> str:
     return res.stdout.strip()
 
 
-def wait_vllm_ready_on_node(target_node: str, timeout: float = 180.0) -> str:
+def wait_vllm_ready_on_node(target_node: str, timeout: float = 240.0) -> str:
     deadline = time.monotonic() + timeout
     log(f"Waiting for vllm-edge-inference to become 2/2 Ready on '{target_node}' (timeout {timeout}s)...")
     while time.monotonic() < deadline:
         try:
             out = ssh_core(
-                "kubectl -n services get pods -l app=vllm-edge-inference -o json"
+                "kubectl -n services get pods -l app=vllm-edge-inference -o json",
+                timeout=15.0,
             )
             data = json.loads(out)
             items = data.get("items", [])
+            has_terminating = any(
+                p.get("metadata", {}).get("deletionTimestamp") is not None
+                or p.get("metadata", {}).get("deletion_timestamp") is not None
+                for p in items
+            )
             for p in items:
                 node = p.get("spec", {}).get("nodeName")
                 status = p.get("status", {})
                 phase = status.get("phase")
-                deletion = p.get("metadata", {}).get("deletionTimestamp")
-                if deletion is not None:
+                deletion = (
+                    p.get("metadata", {}).get("deletionTimestamp") is not None
+                    or p.get("metadata", {}).get("deletion_timestamp") is not None
+                )
+                if deletion:
                     continue
                 conditions = status.get("conditions", [])
                 ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
                 containers_ready = any(c.get("type") == "ContainersReady" and c.get("status") == "True" for c in conditions)
                 p_name = p.get("metadata", {}).get("name")
-                if node == target_node and ready and containers_ready and phase == "Running":
-                    log(f"Serving pod '{p_name}' is Ready (2/2) on '{target_node}'.")
+                if node == target_node and ready and containers_ready and phase == "Running" and not has_terminating:
+                    log(f"Serving pod '{p_name}' is Ready (2/2) on '{target_node}' (no terminating pods).")
                     return p_name
         except Exception as e:
             log(f"Check error: {e}")
@@ -127,8 +136,7 @@ def restart_coordinator_and_serving(initial_node: str = "gnb-2") -> None:
     )
     # Rollout restart to clear transient vLLM cache and peer memory
     ssh_core(
-        "kubectl -n services rollout restart deployment vllm-edge-inference && "
-        "kubectl -n services rollout status deployment vllm-edge-inference --timeout=180s"
+        "kubectl -n services rollout restart deployment vllm-edge-inference"
     )
     wait_vllm_ready_on_node(initial_node)
     time.sleep(5.0)
@@ -330,8 +338,7 @@ def cleanup_and_restore(run_dir_core: str, run_dir_nuc: str) -> None:
         f"--type=strategic -p='{json.dumps(restore_spec)}'"
     )
     ssh_core(
-        "kubectl -n services rollout restart deployment vllm-edge-inference && "
-        "kubectl -n services rollout status deployment vllm-edge-inference --timeout=180s"
+        "kubectl -n services rollout restart deployment vllm-edge-inference"
     )
     wait_vllm_ready_on_node("core-5g")
 
