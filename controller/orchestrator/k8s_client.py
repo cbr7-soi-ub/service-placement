@@ -1200,27 +1200,36 @@ class KubernetesPlacementClient:
                         logger.debug("[LMCACHE-KV-MIGRATION] Unable to query metrics on %s; waiting...", source_pod_ip)
                     time.sleep(0.5)
 
-            if not drained:
+            if not drained and source_pod_ip:
                 elapsed = time.monotonic() - drain_start
-                # Double-check if requests are STILL running before forcibly proceeding
-                running, waiting = (None, None)
-                if source_pod_ip:
-                    running, waiting = self.get_pod_active_requests(source_pod_ip)
+                running, waiting = self.get_pod_active_requests(source_pod_ip)
                 if running is not None and running > 0:
                     logger.warning(
-                        "[LMCACHE-KV-MIGRATION] Source pod '%s' drain window reached %.1fs but %d requests still active. Waiting up to 15.0s for current generations to finish...",
+                        "[LMCACHE-KV-MIGRATION] Source pod '%s' primary drain window reached %.1fs with %d active requests. Holding pod alive up to 60.0s safety bound for in-flight requests to complete...",
                         source_pod,
                         elapsed,
                         running,
                     )
-                    extra_start = time.monotonic()
-                    while time.monotonic() - extra_start < 15.0:
-                        r_extra, w_extra = self.get_pod_active_requests(source_pod_ip)
-                        if r_extra == 0:
+                    extra_deadline = time.monotonic() + 60.0
+                    r_extra = running
+                    while time.monotonic() < extra_deadline:
+                        r_extra, _ = self.get_pod_active_requests(source_pod_ip)
+                        if r_extra is not None and r_extra == 0:
                             drained = True
-                            logger.info("[LMCACHE-KV-MIGRATION] Source pod '%s' finished remaining generations during extra buffer.", source_pod)
+                            logger.info(
+                                "[LMCACHE-KV-MIGRATION] Source pod '%s' completely drained all active requests during extended buffer in %.2fs.",
+                                source_pod,
+                                time.monotonic() - drain_start,
+                            )
                             break
                         time.sleep(1.0)
+                    if not drained:
+                        logger.error(
+                            "[LMCACHE-KV-MIGRATION] Safety bound reached (%.1fs total). Source pod '%s' still reports %s active requests; proceeding with fallback termination.",
+                            time.monotonic() - drain_start,
+                            source_pod,
+                            str(r_extra),
+                        )
             # 9. Gracefully delete source pod
             try:
                 self._core_v1.delete_namespaced_pod(name=source_pod, namespace=ns)

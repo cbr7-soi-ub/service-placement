@@ -133,15 +133,6 @@ def restart_coordinator_and_serving(initial_node: str = "gnb-2") -> None:
     time.sleep(5.0)
 
 
-def preflight_setup(run_dir_core: str, run_dir_nuc: str) -> None:
-    log("Executing preflight setup...")
-    ssh_core(f"mkdir -p {run_dir_core}/preflight")
-    ssh_nuc(f"sudo mkdir -p {run_dir_nuc}/preflight && sudo chown -R yogarn:yogarn {run_dir_nuc}")
-
-    # Remove any lingering tc shaping
-    log("Clearing previous traffic shaping rules...")
-    ssh_core(f"cd {CORE_REPO} && python3 test/scripts/mobility_tc.py remove || true")
-
 def init_journal_for_role(role: str, run_dir_core: str) -> None:
     snap_path = f"{run_dir_core}/preflight/{role}-snapshot.json"
     cap_path = f"{run_dir_core}/preflight/{role}-capture.json"
@@ -167,9 +158,20 @@ def init_journal_for_role(role: str, run_dir_core: str) -> None:
         f"--journal {jpath}"
     )
 
+
+def preflight_setup(run_dir_core: str, run_dir_nuc: str) -> None:
+    log("Executing preflight setup...")
+    ssh_core(f"mkdir -p {run_dir_core}/preflight")
+    ssh_nuc(f"sudo mkdir -p {run_dir_nuc}/preflight && sudo chown -R yogarn:yogarn {run_dir_nuc}")
+
+    # Remove any lingering tc shaping
+    log("Clearing previous traffic shaping rules...")
+    ssh_core(f"cd {CORE_REPO} && python3 test/scripts/mobility_tc.py remove || true")
+
     # Initialize journals for baseline and proposed
     init_journal_for_role("baseline", run_dir_core)
     init_journal_for_role("proposed", run_dir_core)
+
     # Apply symmetric +20ms tc delay
     log("Applying symmetric +20ms cross-node delay shaping via mobility_tc.py...")
     ssh_core(
