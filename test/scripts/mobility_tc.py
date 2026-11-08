@@ -141,7 +141,12 @@ def main():
         for p_obj in pods:
             p_name = p_obj['metadata']['name']
             p_node = p_obj['spec'].get('nodeName')
-            if p_node and p_obj['status'].get('phase') == 'Running' and p_obj['metadata'].get('deletion_timestamp') is None:
+            meta = p_obj.get('metadata', {})
+            status = p_obj.get('status', {})
+            conditions = status.get('conditions', [])
+            is_ready = any(c.get('type') == 'Ready' and c.get('status') == 'True' for c in conditions)
+            is_terminating = (meta.get('deletionTimestamp') is not None) or (meta.get('deletion_timestamp') is not None)
+            if p_node and status.get('phase') == 'Running' and is_ready and not is_terminating:
                 apply_pod_shaping(p_name, p_node, journal_path=a.journal)
                 serving_targets.append({'namespace': 'services', 'pod': p_name, 'container': 'vllm-serve', 'node': p_node, 'owned': True})
 

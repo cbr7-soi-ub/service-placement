@@ -127,7 +127,8 @@ def restart_coordinator_and_serving(initial_node: str = "gnb-2") -> None:
     )
     # Rollout restart to clear transient vLLM cache and peer memory
     ssh_core(
-        "kubectl -n services rollout restart deployment vllm-edge-inference"
+        "kubectl -n services rollout restart deployment vllm-edge-inference && "
+        "kubectl -n services rollout status deployment vllm-edge-inference --timeout=180s"
     )
     wait_vllm_ready_on_node(initial_node)
     time.sleep(5.0)
@@ -328,7 +329,10 @@ def cleanup_and_restore(run_dir_core: str, run_dir_nuc: str) -> None:
         f"kubectl -n services patch deployment vllm-edge-inference "
         f"--type=strategic -p='{json.dumps(restore_spec)}'"
     )
-    ssh_core("kubectl -n services rollout restart deployment vllm-edge-inference")
+    ssh_core(
+        "kubectl -n services rollout restart deployment vllm-edge-inference && "
+        "kubectl -n services rollout status deployment vllm-edge-inference --timeout=180s"
+    )
     wait_vllm_ready_on_node("core-5g")
 
     # 3. Clean NUC UEs and chown
