@@ -12,10 +12,6 @@ spec:
     name: vllm-edge-inference
   minReplicaCount: 1
   maxReplicaCount: 3
-  pollingInterval: 15
-  # KEDA cooldownPeriod only governs scale-to-zero; HPA behavior below
-  # controls scale-down while remaining above minReplicaCount.
-  cooldownPeriod: 300
   advanced:
     horizontalPodAutoscalerConfig:
       behavior:

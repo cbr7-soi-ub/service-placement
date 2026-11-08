@@ -4,7 +4,7 @@
 
 Compare the vLLM waiting-queue baseline (KEDA) with the guarded TTFT/capacity policy (Python controller) under the same offered workload, routing, placement constraints, vLLM image/settings, replica bounds, and measurement window. A third concurrency-only arm is optional when the experiment plan calls for it; it is not a substitute for the guarded TTFT policy.
 
-The cluster has KEDA v2.21.0 installed in namespace `keda`. Its operator, metrics API server, and admission webhook are pinned to `core-5g`, not the GPU experiment nodes. The queue ScaledObject is `manifests/keda-vllm-queue-scaledobject.yaml`, namespace `services`, target `vllm-edge-inference`. KEDA's Prometheus query aggregates `vllm:num_requests_waiting` by the vLLM pod-name prefix; threshold 5, polling 15 s, min/max 1/3, HPA downscale stabilization 180 s. The KEDA operator is not an autoscaler until this ScaledObject is applied.
+The cluster has KEDA v2.21.0 installed in namespace `keda`. Its operator, metrics API server, and admission webhook are pinned to `core-5g`, not the GPU experiment nodes. The queue ScaledObject `manifests/keda-vllm-queue-scaledobject.yaml` targets `services/vllm-edge-inference`; it is currently applied. The Prometheus query aggregates `vllm:num_requests_waiting` by the vLLM pod-name prefix; threshold 5, min/max 1/3, HPA downscale stabilization 180 s. HPA metric refresh follows the cluster controller configuration; the ScaledObject does not configure scale-to-zero polling or cooldown. Do not start the Python controller until this ScaledObject and its generated HPA are removed.
 
 ## Safety gates
 
