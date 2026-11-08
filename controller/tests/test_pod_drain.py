@@ -107,12 +107,13 @@ class PodDrainUnitTests(unittest.TestCase):
                 return mock_r
             return mock_r
 
-        # Drain sequence: first check 2 running, second check 0 running
+        # Drain sequence: first check 2 running, then 3 consecutive checks of 0 running
         metric_responses = [
             (2, 0),
             (0, 0),
+            (0, 0),
+            (0, 0),
         ]
-
         with patch("urllib.request.urlopen", side_effect=mock_urlopen), \
              patch.object(self.client, "get_pod_active_requests", side_effect=metric_responses) as mock_get_reqs, \
              patch("time.sleep"):
@@ -123,9 +124,8 @@ class PodDrainUnitTests(unittest.TestCase):
                 namespace="services",
             )
             self.assertTrue(res.success)
-            # Verify active requests polled twice before deletion
-            self.assertEqual(mock_get_reqs.call_count, 2)
-            # Verify source pod deleted after drain
+            # Verify active requests polled 4 times before sustained quiescence deletion
+            self.assertEqual(mock_get_reqs.call_count, 4)
             self.mock_core_v1.delete_namespaced_pod.assert_called_once_with(
                 name="vllm-src", namespace="services"
             )

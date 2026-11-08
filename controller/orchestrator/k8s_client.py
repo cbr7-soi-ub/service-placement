@@ -1145,54 +1145,82 @@ class KubernetesPlacementClient:
             )
 
             # 8. Active in-flight requests drain
-            # Initial settle window allows EndpointSlice/Envoy EDS to propagate withdrawal to ingresses
-            initial_settle_sec = 3.0
+            # Settle window allows CoreDNS cache and Envoy DNS refresh to propagate withdrawal to ingresses
+            initial_settle_sec = 6.0
             logger.info(
                 "[LMCACHE-KV-MIGRATION] Waiting %.1fs for endpoint withdrawal to propagate across cluster ingresses...",
                 initial_settle_sec,
             )
             time.sleep(initial_settle_sec)
 
-            drain_timeout_sec = 30.0
+            drain_timeout_sec = 60.0
             drained = False
             drain_start = time.monotonic()
+            consecutive_zeros = 0
+            zeros_required = 3  # 3 consecutive checks (1.5s) of running=0 and waiting=0 to ensure sustained quiescence
             if source_pod_ip:
                 logger.info(
-                    "[LMCACHE-KV-MIGRATION] Actively monitoring source pod '%s' (IP: %s) until in-flight requests finish (timeout=%.1fs)...",
+                    "[LMCACHE-KV-MIGRATION] Actively monitoring source pod '%s' (IP: %s) until in-flight requests finish (timeout=%.1fs, required_zeros=%d)...",
                     source_pod,
                     source_pod_ip,
                     drain_timeout_sec,
+                    zeros_required,
                 )
                 while time.monotonic() - drain_start < drain_timeout_sec:
                     running, waiting = self.get_pod_active_requests(source_pod_ip)
                     if running is not None and waiting is not None:
                         if running == 0 and waiting == 0:
-                            drained = True
-                            elapsed = time.monotonic() - drain_start
+                            consecutive_zeros += 1
+                            if consecutive_zeros >= zeros_required:
+                                drained = True
+                                elapsed = time.monotonic() - drain_start
+                                logger.info(
+                                    "[LMCACHE-KV-MIGRATION] Source pod '%s' queue completely drained (%d consecutive zero-load checks) in %.2fs.",
+                                    source_pod,
+                                    zeros_required,
+                                    elapsed,
+                                )
+                                break
+                            else:
+                                logger.info(
+                                    "[LMCACHE-KV-MIGRATION] Source pod '%s' reports 0 active requests (%d/%d consecutive checks); verifying quiescence...",
+                                    source_pod,
+                                    consecutive_zeros,
+                                    zeros_required,
+                                )
+                        else:
+                            consecutive_zeros = 0
                             logger.info(
-                                "[LMCACHE-KV-MIGRATION] Source pod '%s' queue completely drained (running=0, waiting=0) in %.2fs.",
+                                "[LMCACHE-KV-MIGRATION] Source pod '%s' still has in-flight requests (running=%d, waiting=%d); holding pod alive...",
                                 source_pod,
-                                elapsed,
+                                running,
+                                waiting,
                             )
-                            break
-                        logger.info(
-                            "[LMCACHE-KV-MIGRATION] Source pod '%s' still has in-flight requests (running=%d, waiting=%d); holding pod alive...",
-                            source_pod,
-                            running,
-                            waiting,
-                        )
                     else:
                         logger.debug("[LMCACHE-KV-MIGRATION] Unable to query metrics on %s; waiting...", source_pod_ip)
                     time.sleep(0.5)
 
             if not drained:
                 elapsed = time.monotonic() - drain_start
-                logger.warning(
-                    "[LMCACHE-KV-MIGRATION] Source pod '%s' drain window finished after %.1fs. Proceeding with graceful termination.",
-                    source_pod,
-                    elapsed,
-                )
-
+                # Double-check if requests are STILL running before forcibly proceeding
+                running, waiting = (None, None)
+                if source_pod_ip:
+                    running, waiting = self.get_pod_active_requests(source_pod_ip)
+                if running is not None and running > 0:
+                    logger.warning(
+                        "[LMCACHE-KV-MIGRATION] Source pod '%s' drain window reached %.1fs but %d requests still active. Waiting up to 15.0s for current generations to finish...",
+                        source_pod,
+                        elapsed,
+                        running,
+                    )
+                    extra_start = time.monotonic()
+                    while time.monotonic() - extra_start < 15.0:
+                        r_extra, w_extra = self.get_pod_active_requests(source_pod_ip)
+                        if r_extra == 0:
+                            drained = True
+                            logger.info("[LMCACHE-KV-MIGRATION] Source pod '%s' finished remaining generations during extra buffer.", source_pod)
+                            break
+                        time.sleep(1.0)
             # 9. Gracefully delete source pod
             try:
                 self._core_v1.delete_namespaced_pod(name=source_pod, namespace=ns)

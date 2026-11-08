@@ -142,33 +142,34 @@ def preflight_setup(run_dir_core: str, run_dir_nuc: str) -> None:
     log("Clearing previous traffic shaping rules...")
     ssh_core(f"cd {CORE_REPO} && python3 test/scripts/mobility_tc.py remove || true")
 
-    # Capture snapshot
-    log("Capturing deployment snapshot...")
-    ssh_core(f"kubectl -n services get deployment vllm-edge-inference -o json > {run_dir_core}/preflight/snapshot.json")
-    snap_sha = ssh_core(f"sha256sum {run_dir_core}/preflight/snapshot.json | awk '{{print $1}}'")
+def init_journal_for_role(role: str, run_dir_core: str) -> None:
+    snap_path = f"{run_dir_core}/preflight/{role}-snapshot.json"
+    cap_path = f"{run_dir_core}/preflight/{role}-capture.json"
+    jpath = f"{run_dir_core}/preflight/{role}-journal.json"
+    ssh_core(f"rm -f {jpath}* {snap_path}* {cap_path}*")
+    ssh_core(f"kubectl -n services get deployment vllm-edge-inference -o json > {snap_path}")
+    snap_sha = ssh_core(f"sha256sum {snap_path} | awk '{{print $1}}'")
     uid = ssh_core("kubectl -n services get deployment vllm-edge-inference -o jsonpath='{.metadata.uid}'")
     spec_json = ssh_core("kubectl -n services get deployment vllm-edge-inference -o jsonpath='{.spec}'")
-
     capture_data = {
         "context": "default",
         "uid": uid,
         "snapshot_sha256": snap_sha,
-        "snapshot_path": f"{run_dir_core}/preflight/snapshot.json",
+        "snapshot_path": snap_path,
         "pre_run_spec": json.loads(spec_json),
     }
-    ssh_core(f"cat << 'EOF' > {run_dir_core}/preflight/capture.json\n{json.dumps(capture_data, indent=2)}\nEOF")
+    ssh_core(f"cat << 'EOF' > {cap_path}\n{json.dumps(capture_data, indent=2)}\nEOF")
+    cap_sha = ssh_core(f"sha256sum {cap_path} | awk '{{print $1}}'")
+    ssh_core(
+        f"cd {CORE_REPO} && .venv/bin/python3 test/scripts/ramp_journal.py "
+        f"--capture {cap_path} "
+        f"--capture-sha256 {cap_sha} "
+        f"--journal {jpath}"
+    )
 
     # Initialize journals for baseline and proposed
-    for role in ("baseline", "proposed"):
-        ssh_core(f"cp {run_dir_core}/preflight/snapshot.json {run_dir_core}/preflight/{role}-snapshot.json")
-        ssh_core(f"cp {run_dir_core}/preflight/capture.json {run_dir_core}/preflight/{role}-capture.json")
-        role_cap_sha = ssh_core(f"sha256sum {run_dir_core}/preflight/{role}-capture.json | awk '{{print $1}}'")
-        ssh_core(
-            f"cd {CORE_REPO} && .venv/bin/python3 test/scripts/ramp_journal.py "
-            f"--capture {run_dir_core}/preflight/{role}-capture.json "
-            f"--capture-sha256 {role_cap_sha} "
-            f"--journal {run_dir_core}/preflight/{role}-journal.json"
-        )
+    init_journal_for_role("baseline", run_dir_core)
+    init_journal_for_role("proposed", run_dir_core)
     # Apply symmetric +20ms tc delay
     log("Applying symmetric +20ms cross-node delay shaping via mobility_tc.py...")
     ssh_core(
@@ -330,9 +331,14 @@ def cleanup_and_restore(run_dir_core: str, run_dir_nuc: str) -> None:
 
     # 3. Clean NUC UEs and chown
     log("Cleaning up NUC UE processes and TUNs...")
-    ssh_nuc("sudo pkill -f 'nr-ue' || true")
-    ssh_nuc(f"sudo chown -R yogarn:yogarn {run_dir_nuc}")
-
+    try:
+        ssh_nuc("sudo pkill -f 'nr-ue' || true")
+    except Exception as e:
+        log(f"Notice during nr-ue cleanup: {e}")
+    try:
+        ssh_nuc(f"sudo chown -R yogarn:yogarn {run_dir_nuc}")
+    except Exception as e:
+        log(f"Notice during chown: {e}")
     # 4. Rsync NUC results to Core
     log("Syncing NUC results to Core repository...")
     ssh_nuc(f"rsync -avz --no-owner --no-group {run_dir_nuc}/ {CORE_HOST}:{run_dir_core}/nuc-results/")
@@ -383,9 +389,9 @@ def main() -> None:
         # 2. Baseline
         if not args.skip_baseline:
             run_condition("baseline", "gpu_hpa", run_dir_core, run_dir_nuc)
-            # Re-align placement to gnb-2 for proposed
+            # Re-align placement to gnb-2 for proposed and re-initialize proposed journal
             restart_coordinator_and_serving(initial_node="gnb-2")
-
+            init_journal_for_role("proposed", run_dir_core)
         # 3. Proposed
         if not args.skip_proposed:
             run_condition("proposed", "adaptive", run_dir_core, run_dir_nuc)

@@ -187,6 +187,7 @@ data:
         - name: vllm_local
           connect_timeout: 1s
           type: STRICT_DNS
+          dns_refresh_rate: 1s
           lb_policy: ROUND_ROBIN
           dns_lookup_family: V4_ONLY
           load_assignment:
