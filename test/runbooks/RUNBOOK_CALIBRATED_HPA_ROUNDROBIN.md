@@ -54,7 +54,7 @@ This calibrated experiment enforces a completely fair multi-pod scaling evaluati
 2. **On UE Laptop (`nalaa`):**
    ```bash
    cd /home/yogarn/projects/lab/5g-placement-controller/test
-   echo silentjeshwritespoem | sudo -S RESULTS_DIR=/home/yogarn/projects/lab/5g-placement-controller/test/results/unified_benchmark/envoy_roundrobin_calibrated_hpa \
+   sudo env RESULTS_DIR=/home/yogarn/projects/lab/5g-placement-controller/test/results/unified_benchmark/envoy_roundrobin_calibrated_hpa \
      ./run_rampup_benchmark.sh baseline "7,14,21,28" 60 60 --use-envoy
    ```
 
@@ -92,7 +92,7 @@ This calibrated experiment enforces a completely fair multi-pod scaling evaluati
 3. **On UE Laptop (`nalaa`):**
    ```bash
    cd /home/yogarn/projects/lab/5g-placement-controller/test
-   echo silentjeshwritespoem | sudo -S RESULTS_DIR=/home/yogarn/projects/lab/5g-placement-controller/test/results/unified_benchmark/envoy_roundrobin_calibrated_hpa \
+   sudo env RESULTS_DIR=/home/yogarn/projects/lab/5g-placement-controller/test/results/unified_benchmark/envoy_roundrobin_calibrated_hpa \
      ./run_rampup_benchmark.sh proposed "7,14,21,28" 60 60 --use-envoy
    ```
 

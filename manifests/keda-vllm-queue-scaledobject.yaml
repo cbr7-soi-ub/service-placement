@@ -1,0 +1,35 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-edge-queue-baseline
+  namespace: services
+  labels:
+    app.kubernetes.io/name: vllm-edge-inference
+    app.kubernetes.io/component: autoscaling
+    app.kubernetes.io/part-of: 5g-ai-edge-placement
+spec:
+  scaleTargetRef:
+    name: vllm-edge-inference
+  minReplicaCount: 1
+  maxReplicaCount: 3
+  pollingInterval: 15
+  # KEDA cooldownPeriod only governs scale-to-zero; HPA behavior below
+  # controls scale-down while remaining above minReplicaCount.
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 180
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60
+  triggers:
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://placement-prometheus.placement.svc:9090
+        query: sum(vllm:num_requests_waiting{pod=~"vllm-edge-inference-.*"})
+        threshold: "5"
+        ignoreNullValues: "false"

@@ -8,7 +8,7 @@ This guide details the redesigned measurement methodology, load generation harne
 
 | # | Critique Issue | Root Cause in Legacy Harness | Resolution in New Harness |
 |---|---|---|---|
-| **1** | **Impossible Latency Ordering** (`Client RTT < Envoy Latency`) | Legacy bash script executed uncoordinated background subshells with coarse non-monotonic timestamps and parsed asynchronous headers without connection binding. | Implemented streaming asynchronous client in Python (`test/sustained_load_test.py`) using `time.perf_counter()` monotonic timers bound to the single request lifecycle. Guarantees $TTFT \le RTT$ strictly for every request. |
+| **1** | **Impossible Latency Ordering** (`Client RTT < Envoy Latency`) | Legacy bash script executed uncoordinated background subshells with coarse non-monotonic timestamps and parsed asynchronous headers without connection binding. | Implemented streaming asynchronous client in Python (`test/scripts/legacy_tests/sustained_load_test.py`) using `time.perf_counter()` monotonic timers bound to the single request lifecycle. Guarantees $TTFT \le RTT$ strictly for every request. |
 | **2** | **Approximate / Inverted TTFT** ($P_{90} < P_{50}$) | Non-streaming `curl` was used, and JSON response bodies do not contain per-request TTFT; fallback values or histogram bucket scrape deltas caused inverted percentiles. | True client-side streaming (`"stream": true`): captures the exact millisecond arrival timestamp of the first SSE chunk (`data: {"choices": [{"delta": ...}]}`). |
 | **3** | **Cold-Start / First-Stage Overhead** | Initial requests suffered from cold GPU memory allocation, CUDA kernel JIT, and ARP resolution. | Integrated automatic sequential warm-up phase (default: 5 requests) prior to Stage 1. Warm-up requests are recorded separately and excluded from steady-state statistics. |
 | **4** | **Burst vs. Sustained Steady-State** | Bursts of 5–19s only measured static capacity because pods take $\sim 60\text{ s}$ ($T_{\text{startup}}$) to deploy. | Implemented sustained dwell times ($\ge 90\text{--}120\text{ s}$) with **steady-state tail isolation** (reporting metrics specifically over the final 40% of each stage). |
@@ -16,7 +16,7 @@ This guide details the redesigned measurement methodology, load generation harne
 
 ---
 
-## 2. Load Generator Harness (`test/sustained_load_test.py`)
+## 2. Legacy load generator (historical reference; current UE runs use `test/unified_benchmark_runner.py`)
 
 ### 2.1 Usage via UERANSIM (`nr-binder`)
 
@@ -116,9 +116,11 @@ and records must be trusted. This covers Deployment spec only, not pod
 deletions, services, controller settings, Envoy, Open5GS or complete campaign
 rollback. The separate campaign safety gates remain mandatory.
 
-### 3.1 Policy 1: Default Kubernetes GPU-HPA Baseline (Standard K8s / PPTX Slides 17–22)
-Simulates standard Kubernetes Horizontal Pod Autoscaler driven by GPU compute utilization (`DCGM_FI_DEV_GPU_UTIL > 80%`) paired with native `kube-scheduler` (blind to UE mobility and core backhaul latency):
-$$\text{ratio} = \frac{\overline{\text{GPU\_util}}}{80\%},\quad K_{\text{target}} = \min\left(R_{\max}, \left\lceil (\text{Ready} + \text{Pending}) \times \text{ratio} \right\rceil\right)$$
+### 3.1 Legacy GPU-utilization policy (historical comparison only)
+
+This is the repository's former GPU-HPA-like controller baseline, not the
+waiting-queue/KEDA baseline for new autoscaling comparisons. It uses GPU
+utilization and remains available only to reproduce historical experiments:
 
 ```bash
 PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/controller/main.py \
@@ -178,7 +180,50 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
   --loop --poll-interval 10.0
 ```
 
-### 3.6 Concurrency-only scaling
+### 3.6 KEDA waiting-queue baseline
+
+This baseline uses KEDA's Prometheus scaler and generated HPA to scale
+`services/vllm-edge-inference` from the aggregate vLLM waiting queue. It uses
+one query result (`sum(...)`), threshold 5 requests per replica,
+15-second polling, 1–3 replicas, and a 180-second HPA scale-down
+stabilization window. The threshold is a comparison parameter, not a universal
+capacity guarantee.
+
+KEDA v2.21.0 is installed in the target cluster from the [official release manifest](https://github.com/kedacore/keda/releases/tag/v2.21.0), applied server-side because the `scaledjobs` CRD exceeds client-side apply annotation limits. Its three Deployments are pinned to `core-5g` (`node-role.kubernetes.io/control-plane=true`) to keep the operator off GPU experiment nodes. Operator installation is separate from creating the ScaledObject; see the [unified execution runbook](../test/runbooks/RUNBOOK_UNIFIED_EXECUTION.md) for applying/removing the queue baseline without overlapping replica writers.
+
+Ensure Prometheus scrapes each Ready vLLM pod and exposes
+`vllm:num_requests_waiting` with a `pod` label. The query uses the pod-name
+prefix, matching this Deployment and the labels added by the repository's
+Prometheus scrape job.
+
+```bash
+# Operator setup, when needed on another cluster; do not reinstall this cluster.
+kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.21.0/keda-2.21.0.yaml
+
+# Start with the vLLM Deployment present at the chosen baseline replica count.
+# Stop the Python controller and any other replica writer for this Deployment.
+kubectl apply -f manifests/keda-vllm-queue-scaledobject.yaml
+kubectl -n services get scaledobject,hpa
+kubectl -n services describe scaledobject vllm-edge-queue-baseline
+```
+
+**Replica ownership:** while this ScaledObject exists, KEDA/HPA exclusively
+owns `spec.replicas`. Do not run `controller/main.py` against this Deployment,
+apply a manifest that reconciles its replica count, or attach another HPA.
+Python placement/migration paths also patch the Deployment; they are not safe
+to run concurrently with KEDA. For a campaign, stop all writers, remove the
+ScaledObject, verify its generated HPA is gone, then independently verify and
+authorize the next owner before starting it. Removing the ScaledObject does
+not restore the pre-KEDA replica count by default.
+
+Before measuring, verify the Prometheus query directly returns exactly one
+series and that its value matches the sum of waiting requests across the
+Deployment's pods. Compare offered workload, routing, placement, min/max
+replicas, and observation window with the other autoscaler arms. Record metric
+availability and scaling events; missing telemetry is an error because
+`ignoreNullValues` is false.
+
+### 3.7 Concurrency-only scaling
 
 `--policy concurrency` requires `--concurrency-n-safe` set to the independently calibrated safe number of outstanding vLLM requests per Ready replica; it has no default calibration. The desired replica count is `clamp(ceil((running + waiting) / n-safe), 1, --max-replicas)`. Scale-up uses one fresh sample immediately, without latency or a learned throughput estimate. Ready plus pending replicas count against additions; pending replicas are not treated as serving capacity and prevent scale-down. Scale-down requires the same lower target continuously for `--cooldown-down` seconds (default 180). A missing, incomplete, invalid, or older-than-`--concurrency-max-sample-age` (default 30 seconds) scrape holds the allocated count and resets the scale-down timer.
 
@@ -186,26 +231,9 @@ The collector scrapes every discovered Ready pod directly and requires both vLLM
 
 ---
 
-## 4. Results Analysis & Statistical Reporting (`test/analyze_results.py`)
+## 4. Legacy results analysis (historical JSONL output)
 
-Test logs are automatically saved as JSONL and JSON in `5g-placement-controller/test/results/`. Run the analysis tool to generate 95% confidence intervals:
-
-```bash
-python3 5g-placement-controller/test/analyze_results.py 5g-placement-controller/test/results/
-```
-
-Example Output:
-```text
-=========================================================================================================
- FILE: requests_1729165000.jsonl | Total Requests: 1840 | Overall SLO Violations: 4.2%
-=========================================================================================================
- Stage    | Steady N  | Rate (rps)  | Tokens/s   | RTT Mean ± 95% CI   | RTT P50   | RTT P90   | TTFT P90   | SLO Viol %
----------------------------------------------------------------------------------------------------------
- 5        | 120       | 4.35        | 556.8      | 1120 [1105-1135]    | 1110.0    | 1145.0    | 65.0       | 0.0%
- 10       | 240       | 8.31        | 1063.7     | 1195 [1180-1210]    | 1180.0    | 1230.0    | 72.0       | 0.0%
- 20       | 480       | 16.80       | 2150.4     | 1340 [1315-1365]    | 1320.0    | 1410.0    | 88.0       | 0.0%
- 50       | 800       | 25.10       | 3212.8     | 1780 [1750-1810]    | 1750.0    | 1890.0    | 145.0      | 1.8%
- 100      | 1200      | 33.40       | 4275.2     | 2450 [2390-2510]    | 2410.0    | 2620.0    | 210.0      | 82.5%
-=========================================================================================================
-```
+For archived output produced by the former sustained-load tool, use
+`test/scripts/legacy_plotters/analyze_results.py`; current campaigns use the
+analysis workflows in their campaign runbooks.
 

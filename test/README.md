@@ -1,12 +1,12 @@
 # 5G MEC: Mobility Traffic Ratio & SLO Evaluation Guide
 
-> **Today's execution plan (2026-11-06):** [Calibrate, then run the paired ramp](runbooks/2026_11_06_RAMP_EXPERIMENT_ACTION_PLAN.md). Attended experiments first; mobility and unattended supervisor integration are deferred. The plan reconciles yesterday's blocked calibration todos without treating preparatory automation as experiment results.
+> **Current autoscaling execution:** Use the [unified vLLM autoscaling runbook](runbooks/RUNBOOK_UNIFIED_EXECUTION.md). KEDA v2.21.0 is installed; apply its waiting-queue ScaledObject only for the KEDA baseline arm, with no concurrent Python replica writer.
 >
-> **Completed overnight evaluation:** Read the [final campaign report](results/overnight_20261104T155730Z/FINAL_REPORT.md) and [load-ramp/single-replica mobility runbook](runbooks/2026_11_04_OVERNIGHT_EXPERIMENT_PLAN.md), not the historical static-replica instructions below. Campaign `results/overnight_20261104T155730Z/` retains every attempt, raw requests, phase checkpoints, plots and reusable calibration registry. Consult `calibration-reuse.json` before recalibrating: rollback restored older serving/admission limits, so final runtime does not match calibration configuration.
+> **Latest completed experiment record:** [2026-11-08 handoff](runbooks/2026_11_06_EXPERIMENT_HANDOFF.md). Historical statuses in older plans are not live state; verify cluster and campaign state before acting.
 >
-> New traces require `success`/`stream_valid`, not HTTP 200 alone. `completion_tokens` comes from server usage; `itl_*` compatibility fields are content-chunk gaps, not token ITL. Use `scripts/overnight_plot.py --results-dir results/<campaign>` for these traces. The historical `scripts/overnight_campaign.py` is not an authorized unattended campaign supervisor; its former remote guard and restore are disabled because they modify Open5GS and cannot verify ownership. Remote worker deadlines alone do not provide independent rollback.
+> New traces require `success`/`stream_valid`, not HTTP 200 alone. `completion_tokens` comes from server usage; `itl_*` compatibility fields are content-chunk gaps, not token ITL. Use `scripts/overnight_plot.py --results-dir results/<campaign>` for overnight-format traces. The historical unattended campaign supervisor is not an authorized campaign launcher.
 >
-> **Grouped research graphs:** [22 curated autoscaler, mobility and calibration figures](results/overnight_20261104T155730Z_grouped/README.md) use paired solid/dashed lines for ordered policy comparisons, paired bars for placement/resources, and the two measured token caps (128/256) at matched UE counts. Rebuild with `scripts/plot_grouped_campaign.py --source results/overnight_20261104T155730Z --output results/overnight_20261104T155730Z_grouped`. Exact network/GPU causal attribution and unmeasured token caps are not inferred.
+> **Grouped historical graphs:** [22 curated figures](results/overnight_20261104T155730Z_grouped/README.md); rebuild only when reproducing that archived campaign.
 
 ## Worker outcomes and adaptive parameters
 
@@ -175,24 +175,20 @@ remain aggregate evidence only.
 
 ```text
 test/
-├── run_rampup_benchmark.sh                 # Primary multi-tier UE ramp-up benchmark runner
-├── run-multi-ue.sh                         # UERANSIM UE process lifecycle & policy routing manager
-├── unified_benchmark_runner.py             # Core benchmark workload engine & client telemetry collector
-├── runbooks/                               # Step-by-step benchmark execution runbooks & action plans
-│   ├── RUNBOOK_ENVOY_BENCHMARKS.md         # Active: Unified Envoy Round-Robin & Spillover
-│   ├── RUNBOOK_EXP1_ROUND_ROBIN_MAX3.md    # Reference: 3-Tier Round-Robin (7, 14, 21 UEs)
-│   ├── RUNBOOK_EXP2_ROUND_ROBIN_TIER28.md  # Reference: 4-Tier Stress Test (7, 14, 21, 28 UEs)
-│   ├── 26_11_01_ACTION_PLAN.md             # Action Plan: Nov 1 benchmark stabilization
-│   └── 26_11_02_ACTION_PLAN.md             # Action Plan: Nov 2 final repetition & pilot
-├── scripts/                                # Organized helper and plot scripts
-│   ├── legacy_plotters/                    # Plotting scripts (Scalability, Telemetry, Goodput, Locality)
-│   └── legacy_tests/                       # Historical load tests, calibration & single-pod scripts
-└── results/                                # Benchmark output directories
+├── run-multi-ue.sh                         # Owned UERANSIM lifecycle and policy routing
+├── unified_benchmark_runner.py             # Current UE workload and request telemetry
+├── runbooks/
+│   ├── RUNBOOK_UNIFIED_EXECUTION.md        # Canonical KEDA baseline vs. Python policy workflow
+│   └── 2026_11_06_EXPERIMENT_HANDOFF.md    # Completed experiment evidence and prior decisions
+├── scripts/                                # Current campaign, safety, mobility and analysis tools
+│   ├── legacy_plotters/                    # Historical result reproduction only
+│   └── legacy_tests/                       # Earlier tests/load tools; verify usage before cleanup
+└── results/                                # Preserved experiment artifacts
 ```
 
 ---
 
-This test suite evaluates how user mobility traffic shifts ($t_1 \to t_2 \to t_3 \to t_4$) across 5G cell sites (**gnb-2** vs **gnb-3**) impact End-to-End P90 Response Time and SLO Violation Rates (SLO target = 3,000 ms) against a **single static vLLM replica** running exclusively on **`gnb-2`** with **no controller** and **no pod migration**.
+The remaining sections preserve the historical static single-replica mobility test description. They are not current execution instructions; use the canonical runbook above.
 
 ---
 
@@ -266,7 +262,7 @@ All 50 subscribers are provisioned directly in Open5GS with reserved static IPs:
 
 To re-provision or verify the database at any time from `core-5g`:
 ```bash
-python3 test/provision_open5gs_ues.py
+python3 test/scripts/legacy_tests/provision_open5gs_ues.py
 ```
 
 ### Prerequisites on Laptop:
@@ -506,14 +502,14 @@ The CSV summary retains all 19 standard columns for compatibility and appends ne
 `run-hypothesis-test.sh` automatically runs the plotter upon test completion. You can also re-plot at any time:
 
 ```bash
-python3 plot_hypothesis.py \
+python3 test/scripts/legacy_plotters/plot_hypothesis.py \
   --results results/mobility_hypothesis/hypothesis_summary.csv \
   --output results/mobility_hypothesis/end_to_end_p90_slo_mobility_split.png
 ```
 
 If `--run-name` was specified during the test, point directly to the run folder:
 ```bash
-python3 plot_hypothesis.py \
+python3 test/scripts/legacy_plotters/plot_hypothesis.py \
   --results results/mobility_hypothesis/run_20_3/hypothesis_summary.csv \
   --output results/mobility_hypothesis/run_20_3/end_to_end_p90_slo_mobility_split.png
 ```
@@ -529,7 +525,7 @@ python3 plot_hypothesis.py \
 To analyze LAN runs (Run 3 and Run 4) and demonstrate how GPU computation overwhelms network propagation delay:
 
 ```bash
-python3 plot_run3_run4_compute_vs_propagation.py
+python3 test/scripts/legacy_plotters/plot_run3_run4_compute_vs_propagation.py
 ```
 
 This generates 3 focused, publication-ready figures in `results/mobility_hypothesis/consultation_1/`:

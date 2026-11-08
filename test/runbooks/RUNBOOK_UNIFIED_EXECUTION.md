@@ -1,186 +1,55 @@
-# Unified 5G MEC Benchmark Operations Runbook
+# Unified vLLM Autoscaling Experiment Runbook
 
-**Primary Architecture:** Two-Tier 5G Placement Controller vs. Native Kubernetes GPU-HPA  
-**Target Workload:** `vllm-edge-inference` (Qwen/Qwen3-4B-AWQ, `--max-num-seqs 7`)  
-**Target Cluster Nodes:** `core-5g` (`10.34.211.140`), `gnb-2` (`10.34.211.196`), `gnb-3` (`10.34.210.3`)  
-**Dedicated UERANSIM Client (NUC):** `yogarn@10.34.210.67` at `/home/yogarn/5g-placement-controller/test` (sudo password: `icnnumberone!`)
+## Scope and current cluster setup
 
----
+Compare the vLLM waiting-queue baseline (KEDA) with the guarded TTFT/capacity policy (Python controller) under the same offered workload, routing, placement constraints, vLLM image/settings, replica bounds, and measurement window. A third concurrency-only arm is optional when the experiment plan calls for it; it is not a substitute for the guarded TTFT policy.
 
-## 1. System Calibration Freeze
+The cluster has KEDA v2.21.0 installed in namespace `keda`. Its operator, metrics API server, and admission webhook are pinned to `core-5g`, not the GPU experiment nodes. The queue ScaledObject is `manifests/keda-vllm-queue-scaledobject.yaml`, namespace `services`, target `vllm-edge-inference`. KEDA's Prometheus query aggregates `vllm:num_requests_waiting` by the vLLM pod-name prefix; threshold 5, polling 15 s, min/max 1/3, HPA downscale stabilization 180 s. The KEDA operator is not an autoscaler until this ScaledObject is applied.
 
-| Parameter | Configuration | Engineering Rationale |
-| :--- | :--- | :--- |
-| **vLLM Concurrency** | `--max-num-seqs 7` | 1:1 alignment with 7-UE ramp-up tiers (Tier 7 = 1 pod, Tier 14 = 2 pods, Tier 21 = 3 pods, Tier 28 = cluster ceiling overload). |
-| **GPU Memory Util** | `0.40` (6.2 GB VRAM) | Ample KV-cache capacity for multi-turn sessions without GPU out-of-memory. |
-| **Target SLOs** | TTFT = `1,000 ms`, RTT = `3,000 ms` | Strict interactive serving criteria. |
-| **Baseline HPA Target** | `--gpu-target-util 70.0` | Scaling trigger: $70\% \times 1.10 = 77.0\%$. Accommodates memory-bound decode utilization. |
-| **Routing Mode** | **Spillover Offloading** | Priority 0 Local GPU breakout, Priority 1 Cluster backhaul fallback. |
+## Safety gates
 
----
+1. Obtain fresh approval for the exact workload, routing, UE schedule, output path, and duration before launching a new experiment. Historical approval does not authorize another run.
+2. Capture the Deployment UID/spec, vLLM image and arguments, routing state, Prometheus query result, node placement, and the unique result-directory intent. Preserve prior results; never overwrite or merge runs.
+3. Confirm the Deployment and its vLLM metrics are healthy. Verify the Prometheus query returns exactly one vector result and matches the sum of per-pod waiting gauges. Missing metrics are an error, not zero.
+4. Exactly one component may own replica count at a time. No Python controller, Deployment manifest reconciliation, second HPA, or manual replica patch while the KEDA ScaledObject exists. The Python orchestrator also changes placement and performs pod operations; never run it concurrently with KEDA.
+5. Keep the user-approved rollout, load, resource-coverage, failure, and rollback gates. A successful HTTP status alone is not a valid streamed request; retain `success` and `stream_valid` outcomes.
 
-## 2. Definitive 2×3 Evaluation Matrix Execution Protocol
+## KEDA queue-baseline arm
 
-The evaluation encompasses three suites executed sequentially:
-1. **Locality-Preferred Spillover (`envoy_spillover`):** Default / Hero System.
-2. **Cluster Round-Robin (`envoy_roundrobin`):** Ablation Control isolating spatial placement.
-3. **Strict Locality (`envoy_local`):** Siloed Edge testing queue collapse when backhaul cross-routing is disabled.
+Run from the controller host (`core-5g`) with the synchronized repository checkout:
 
-### Step 0: Pre-Run Directory Check, Archival & Routing Mode Setup
-
-1. **Check & Archive Existing Experiment Directories (On `core-5g`, NUC, and Local):**
-   Before starting any suite (`SUITE=envoy_spillover`, `envoy_roundrobin`, or `envoy_local`), check if the target directory already exists. If it contains prior run artifacts, archive it with a timestamp and create a fresh directory so `--telemetry-file` and `rsync` never mix runs:
-   ```bash
-   SUITE="envoy_local"   # Change to: envoy_spillover | envoy_roundrobin | envoy_local
-   TS="$(date +%Y%m%d_%H%M%S)"
-
-   # 1a. Remote core-5g (10.34.211.140)
-   ssh member@10.34.211.140 "cd ~/5g-placement-controller/test/results && \
-     if [ -d \"unified_benchmark/${SUITE}\" ] && [ -n \"\$(ls -A \"unified_benchmark/${SUITE}\" 2>/dev/null)\" ]; then \
-       mkdir -p archive && mv \"unified_benchmark/${SUITE}\" \"archive/${TS}_${SUITE}\" && \
-       echo \"[core-5g] Archived existing ${SUITE} -> archive/${TS}_${SUITE}\"; \
-     fi && \
-     mkdir -p \"unified_benchmark/${SUITE}/run_baseline\" \"unified_benchmark/${SUITE}/run_proposed\""
-
-   # 1b. Remote UERANSIM NUC (10.34.210.67)
-   ssh yogarn@10.34.210.67 "cd /home/yogarn/5g-placement-controller/test/results && \
-     if [ -d \"unified_benchmark/${SUITE}\" ] && [ -n \"\$(ls -A \"unified_benchmark/${SUITE}\" 2>/dev/null)\" ]; then \
-       mkdir -p archive && mv \"unified_benchmark/${SUITE}\" \"archive/${TS}_${SUITE}\" && \
-       echo \"[NUC] Archived existing ${SUITE} -> archive/${TS}_${SUITE}\"; \
-     fi && \
-     mkdir -p \"unified_benchmark/${SUITE}/run_baseline\" \"unified_benchmark/${SUITE}/run_proposed\""
-
-   # 1c. Local workstation
-   if [ -d "test/results/unified_benchmark/${SUITE}" ] && [ -n "$(ls -A "test/results/unified_benchmark/${SUITE}" 2>/dev/null)" ]; then
-     mkdir -p test/results/archive
-     mv "test/results/unified_benchmark/${SUITE}" "test/results/archive/${TS}_${SUITE}"
-     echo "[Local] Archived existing ${SUITE} -> test/results/archive/${TS}_${SUITE}"
-   fi
-   mkdir -p "test/results/unified_benchmark/${SUITE}/run_baseline" "test/results/unified_benchmark/${SUITE}/run_proposed"
-   ```
-
-2. **Apply Envoy Routing Mode on `core-5g`:**
-   ```bash
-   ssh member@10.34.211.140 "cd ~/5g-placement-controller && ./telemetry/switch-envoy-mode.sh <spillover | roundrobin | strict_local>"
-   ```
-
----
-
-### Step 1: Run Baseline (`gpu_hpa`, Native Kubernetes HPA)
-
-1. **Clean Reset Deployment to 1 Pod (Wait for Full Pod Termination First):**
-   - **For `spillover` and `roundrobin` (initial pod on `core-5g`):**
-     ```bash
-     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
-       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
-       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
-       kubectl -n services wait --for=condition=Available deployment/vllm-edge-inference --timeout=180s && \
-       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
-     ```
-   - **For `strict_local` (`envoy_local`) — Initial Edge Placement on `gnb-2` (Required for Fairness):**
-     In `strict_local` mode, UPFs only route to node-local pods (`vllm-local` on `gnb-2` and `gnb-3`) and no UEs attach to `core-5g`. Deploying the initial pod on `core-5g` makes it completely unreachable by UEs and traps `gpu_hpa` at `0%` GPU utilization (`100%` 503 outage). Both Baseline and Proposed in `strict_local` MUST start with the initial 1 pod on edge node `gnb-2` (with `gnb-3` as secondary preference for scale-up):
-     ```bash
-     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
-       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
-       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
-       kubectl -n services patch deployment vllm-edge-inference --type='json' -p='[
-         {\"op\":\"replace\",\"path\":\"/spec/template/spec/affinity/nodeAffinity/preferredDuringSchedulingIgnoredDuringExecution\",\"value\":[
-           {\"weight\":100,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-2\"]}]}},
-           {\"weight\":80,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-3\"]}]}}
-         ]}
-       ]' && \
-       kubectl -n services rollout status deployment/vllm-edge-inference --timeout=180s && \
-       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
-     ```
-2. **Launch Controller in Baseline Mode (On `core-5g`):**
-   ```bash
-   ssh -f member@10.34.211.140 "cd ~/5g-placement-controller && nohup ./.venv/bin/python3 controller/main.py \
-     --policy gpu_hpa \
-     --gpu-target-util 70.0 \
-     --max-replicas 3 \
-     --use-ttft \
-     --slo-ms 1000.0 \
-     --loop \
-     --poll-interval 5.0 \
-     --telemetry-file test/results/unified_benchmark/envoy_spillover/run_baseline/telemetry_baseline.jsonl \
-     > /tmp/controller_baseline.log 2>&1 < /dev/null"
-   ```
-
-3. **Launch UERANSIM Workload Generator (On NUC `10.34.210.67`):**
-   ```bash
-   ssh yogarn@10.34.210.67 "cd /home/yogarn/5g-placement-controller/test && ./run_bench_spillover.sh baseline"
-   ```
-   *(Or directly via `echo icnnumberone! | sudo -S RESULTS_DIR=/home/yogarn/5g-placement-controller/test/results/unified_benchmark/envoy_spillover ./run_rampup_benchmark.sh baseline '7,14,21,28' 60 60 --use-envoy`)*
-
-4. **Stop Controller & Sync Data (On `core-5g`):**
-   ```bash
-   ssh member@10.34.211.140 "pkill -f 'controller/main.py' || true"
-   # Sync results from NUC to core-5g:
-   ssh yogarn@10.34.210.67 "rsync -avz /home/yogarn/5g-placement-controller/test/results/unified_benchmark/envoy_spillover/run_baseline/ member@10.34.211.140:~/5g-placement-controller/test/results/unified_benchmark/envoy_spillover/run_baseline/"
-   ```
-
----
-
-### Step 2: Run Proposed Controller (`adaptive`, Hero Architecture)
-
-1. **Clean Reset Deployment to 1 Pod (Same Initial Node as Step 1.1):**
-   - **For `spillover` and `roundrobin` (initial pod on `core-5g`):**
-     ```bash
-     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
-       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
-       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
-       kubectl -n services wait --for=condition=Available deployment/vllm-edge-inference --timeout=180s && \
-       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
-     ```
-   - **For `strict_local` (`envoy_local`, initial pod on `gnb-2`):**
-     ```bash
-     ssh member@10.34.211.140 "kubectl -n services delete deployment vllm-edge-inference --ignore-not-found=true && \
-       kubectl -n services wait --for=delete pod -l app=vllm-edge-inference --timeout=120s && \
-       kubectl apply -f ~/5g-placement-controller/vllm/02-vllm-lmcache-pod.yaml && \
-       kubectl -n services patch deployment vllm-edge-inference --type='json' -p='[
-         {\"op\":\"replace\",\"path\":\"/spec/template/spec/affinity/nodeAffinity/preferredDuringSchedulingIgnoredDuringExecution\",\"value\":[
-           {\"weight\":100,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-2\"]}]}},
-           {\"weight\":80,\"preference\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"gnb-3\"]}]}}
-         ]}
-       ]' && \
-       kubectl -n services rollout status deployment/vllm-edge-inference --timeout=180s && \
-       kubectl -n services get pods -l app=vllm-edge-inference -o wide"
-     ```
-2. **Launch Proposed Controller (On `core-5g`):**
-   ```bash
-   ssh -f member@10.34.211.140 "cd ~/5g-placement-controller && nohup ./.venv/bin/python3 controller/main.py \
-     --policy adaptive \
-     --max-replicas 3 \
-     --use-ttft \
-     --slo-ms 1000.0 \
-     --loop \
-     --poll-interval 5.0 \
-     --telemetry-file test/results/unified_benchmark/envoy_spillover/run_proposed/telemetry_proposed.jsonl \
-     > /tmp/controller_proposed.log 2>&1 < /dev/null"
-   ```
-
-3. **Launch UERANSIM Workload Generator (On NUC `10.34.210.67`):**
-   ```bash
-   ssh yogarn@10.34.210.67 "cd /home/yogarn/5g-placement-controller/test && ./run_bench_spillover.sh proposed"
-   ```
-
-4. **Stop Controller & Sync Data (On `core-5g`):**
-   ```bash
-   ssh member@10.34.211.140 "pkill -f 'controller/main.py' || true"
-   # Sync results from NUC to core-5g:
-   ssh yogarn@10.34.210.67 "rsync -avz /home/yogarn/5g-placement-controller/test/results/unified_benchmark/envoy_spillover/run_proposed/ member@10.34.211.140:~/5g-placement-controller/test/results/unified_benchmark/envoy_spillover/run_proposed/"
-   ```
-
----
-
-### Step 3: Plotting & Results Analysis (On `core-5g`)
-
-Execute the 4 plotting scripts:
 ```bash
-ssh member@10.34.211.140 "cd ~/5g-placement-controller && \
-  EXP_DIR='/home/member/5g-placement-controller/test/results/unified_benchmark/envoy_spillover' && \
-  ./.venv/bin/python3 test/scripts/legacy_plotters/plot_rampup_scalability.py --results-dir \"\${EXP_DIR}\" && \
-  ./.venv/bin/python3 test/scripts/legacy_plotters/plot_locality_network_and_placement.py --results-dir \"\${EXP_DIR}\" && \
-  ./.venv/bin/python3 test/scripts/legacy_plotters/plot_goodput_and_fairness.py --results-dir \"\${EXP_DIR}\" && \
-  ./.venv/bin/python3 test/scripts/legacy_plotters/plot_telemetry_resource_usage.py --results-dir \"\${EXP_DIR}\""
+kubectl -n services get deployment vllm-edge-inference
+kubectl -n services get scaledobject,hpa
+kubectl apply -f manifests/keda-vllm-queue-scaledobject.yaml
+kubectl -n services wait --for=condition=Ready scaledobject/vllm-edge-queue-baseline --timeout=120s
+kubectl -n services get scaledobject,hpa
+kubectl -n services describe scaledobject vllm-edge-queue-baseline
 ```
+
+Before applying, resolve any existing ScaledObject/HPA or replica writer; do not blindly overwrite another owner. Verify the generated HPA targets only `vllm-edge-inference` and KEDA reports the Prometheus trigger healthy. Keep the initial Deployment replica count identical to the other arms. The ScaledObject uses `AverageValue`: threshold 5 is a queue-per-replica target, not a universal safe-capacity calibration.
+
+Launch the NUC workload only after the KEDA trigger and route checks pass and the experiment has explicit approval. Use `test/unified_benchmark_runner.py` with `--mode baseline` and the exact approved workload schedule; that mode labels/records the baseline but does not itself configure KEDA. For owned UE runs, use `--auto-switch-ues` from the authorized root worker, with `--use-envoy` when the approved route uses cell Envoy. Set a fresh `--run-name` and `--output-dir`. Do not copy credentials into commands, scripts, or runbooks.
+
+At the end, stop the load worker cleanly and verify UE cleanup, final HPA/ScaledObject state, Deployment identity, replica count, and result completeness before marking the arm valid.
+
+## Guarded TTFT/capacity arm
+
+1. Stop all baseline workers. Delete only the experiment's ScaledObject and wait until its generated HPA is gone:
+
+   ```bash
+   kubectl -n services delete -f manifests/keda-vllm-queue-scaledobject.yaml
+   kubectl -n services get scaledobject,hpa
+   ```
+
+2. Verify no other replica writer remains. Restore the approved starting Deployment state and wait for a healthy Ready pod. Do not infer that deleting the ScaledObject restored the original replica count; KEDA leaves the current count by default.
+3. Start the Python controller only with the experiment's initialized Deployment journal and explicit Kubernetes context. Use `--policy adaptive --use-ttft`, the frozen TTFT SLO, independently calibrated `--n-knee` and `--n-safe`, fixed `--startup-lag`, `--cooldown-down`, and `--max-replicas`. Do not use the controller's defaults as calibration evidence. Keep the controller's placement/migration behavior either enabled for both treatments or explicitly excluded from an autoscaling-only comparison.
+4. Run the same workload schedule, routes, serving settings, initial placement, result capture, and cleanup gates as the KEDA arm. Stop the controller after the workload and preserve its telemetry and journal.
+
+For an optional concurrency-only arm, use the controller's `--policy concurrency --concurrency-n-safe N` with an independently selected/frozen N; it does not use the TTFT policy.
+
+## Analysis and restoration
+
+Pair the same phase/workload identifiers across policies. Report all-attempt success and stream validity, TTFT/RTT SLO outcomes, throughput, queue metrics, allocated replica/pod-seconds, GPU resource use, scale timing/churn, failures, and missing telemetry. Keep calibration runs separate from evaluation runs; do not tune thresholds after viewing evaluation outcomes.
+
+After every arm, stop writers, verify worker/UE drain, and restore the captured Deployment and routing state through the approved ownership-checked restore procedure. Preserve the KEDA ScaledObject only when the next planned arm is the KEDA baseline; otherwise verify both its deletion and generated HPA removal. Keep raw artifacts immutable and update the campaign index/checkpoint before proceeding.

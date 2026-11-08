@@ -128,12 +128,12 @@ run_plot() {
   echo ""
   echo "[*] Generating publication hypothesis chart..."
   if [[ -f "${SUMMARY_CSV}" ]]; then
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/plot_hypothesis.py" \
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/../legacy_plotters/plot_hypothesis.py" \
       --results "${SUMMARY_CSV}" \
       --output "${CHART_OUTPUT}"
   else
     echo "[!] No live test CSV found at ${SUMMARY_CSV}. Plotting reference hypothesis dataset..."
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/plot_hypothesis.py" \
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/../legacy_plotters/plot_hypothesis.py" \
       --reference \
       --output "${CHART_OUTPUT}"
   fi
