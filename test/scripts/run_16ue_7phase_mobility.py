@@ -112,6 +112,10 @@ def restart_coordinator_and_serving(initial_node: str = "gnb-2") -> None:
     patch_spec = {
         "spec": {
             "replicas": 1,
+            "strategy": {
+                "type": "Recreate",
+                "rollingUpdate": None,
+            },
             "minReadySeconds": 0,
             "template": {
                 "metadata": {
@@ -315,6 +319,10 @@ def cleanup_and_restore(run_dir_core: str, run_dir_nuc: str) -> None:
     restore_spec = {
         "spec": {
             "replicas": 1,
+            "strategy": {
+                "type": "Recreate",
+                "rollingUpdate": None,
+            },
             "minReadySeconds": 0,
             "template": {
                 "metadata": {
