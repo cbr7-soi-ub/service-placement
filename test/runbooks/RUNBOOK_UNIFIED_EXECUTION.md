@@ -127,11 +127,13 @@ independent replication or proof of equivalence.
 Use `--max-num-seqs 16` on every serving replica, one to three replicas,
 TTFT SLO 1000 ms, RTT SLO 3000 ms, and a 180-second scale-down window.
 KEDA uses the configured six waiting requests per replica. Arms B and D
-use `--policy adaptive --use-ttft --slo-ms 1000 --n-knee 7 --n-safe 6
+use `--policy adaptive --use-ttft --slo-ms 1000 --n-knee 16 --n-safe 14
 --startup-lag 60 --cooldown-down 180 --max-replicas 3 --poll-interval 5`;
-add `--scaling-only` only for B. Knee 7 and safe 6 are uncalibrated pilot
-setpoints, not measured capacity. Phase length is shorter than the
-scale-down window; report any inconclusive downscale observations.
+add `--scaling-only` only for B. Knee 16 matches the configured
+`--max-num-seqs 16` ceiling; safe 14 is the operator-selected pilot setpoint.
+Neither value is calibrated evidence of SLO-safe capacity. Phase length is
+shorter than the scale-down window; report any inconclusive downscale
+observations.
 
 ### Ordered arms and controls
 
