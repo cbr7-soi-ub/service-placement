@@ -20,6 +20,18 @@ for the balanced ramp, or
 for seven-phase mobility. `--cooldown` controls the wait between scheduled
 phases; set it explicitly for reproducible runs.
 
+For completed matched nine-phase KEDA/adaptive summaries, generate a
+phase-indexed pilot comparison with
+`python3 test/scripts/plot_keda_adaptive_pilot.py --baseline BASELINE.csv --proposed PROPOSED.csv --output NEW.svg`.
+The script validates the ordered workload sequence and refuses to overwrite
+existing SVG or PNG output. A fixed-order pair is exploratory, not an
+independent-replication estimate.
+
+For paired TTFT P50/P90 and Ready-pod placement, run
+`python3 test/scripts/plot_autoscaler_ttft_placement.py --baseline BASELINE_DIR --proposed PROPOSED_DIR --out-dir NEW_DIR`.
+The stacked placement bars report the arithmetic mean Ready-pod count per node
+across each phase's inventory samples; samples can miss short transitions.
+
 ## Worker outcomes and adaptive parameters
 
 New `worker.json` terminal records retain the child's raw `returncode` and an explicit
