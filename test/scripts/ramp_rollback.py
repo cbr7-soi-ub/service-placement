@@ -78,11 +78,11 @@ def execute(capture_path: Path, capture_sha256: str, owned_path: Path,
         raise ValueError('a future finite rollback deadline is required')
     monotonic_deadline = time.monotonic() + (deadline - time.time())
 
-    def remaining() -> float:
+    def remaining(*, rollout=False) -> float:
         value = min(deadline - time.time(), monotonic_deadline - time.monotonic())
         if not math.isfinite(value) or value <= 0:
             raise TimeoutError('rollback deadline expired')
-        return min(value, 60.0)
+        return value if rollout else min(value, 60.0)
 
     # Reserve the journal before any external operation. Never overwrite it on a
     # subsequent invocation: a patch may still be in flight after this process dies.
@@ -136,8 +136,8 @@ def execute(capture_path: Path, capture_sha256: str, owned_path: Path,
         else:
             state['mutation'] = 'not_needed'
             _save(result_path, state)
-        timeout = remaining()
-        _kubectl(context, ['rollout', 'status', TARGET, f'--timeout={max(1, int(timeout))}s'], remaining())
+        timeout = remaining(rollout=True)
+        _kubectl(context, ['rollout', 'status', TARGET, f'--timeout={max(1, int(timeout))}s'], timeout)
         restored = json.loads(_kubectl(context, ['get', TARGET, '-o', 'json'], remaining()))
         if restored['metadata']['uid'] != uid or restored['spec'] != before:
             raise RuntimeError('Deployment restoration verification failed')

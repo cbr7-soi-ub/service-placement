@@ -33,10 +33,10 @@ def validate(plan: dict) -> None:
     roles = set()
     for host in hosts:
         required = {'host', 'role', 'run', 'script'}
-        optional = {'sudo', 'local'}
+        optional = {'sudo', 'local', 'guard_path'}
         if (not isinstance(host, dict) or not required <= set(host)
                 or set(host) - required - optional
-                or any(key in host and type(host[key]) is not bool for key in optional)
+                or any(key in host and type(host[key]) is not bool for key in ('sudo', 'local'))
                 or (host.get('sudo', False) and host.get('role') != 'client')):
             raise ValueError('invalid host intent')
         if (not isinstance(host['host'], str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]*', host['host'])
@@ -44,6 +44,11 @@ def validate(plan: dict) -> None:
                 or not all(isinstance(host[k], str) and os.path.isabs(host[k]) and '\n' not in host[k]
                            and '\x00' not in host[k] for k in ('run', 'script'))):
             raise ValueError('invalid SSH host, role or absolute remote paths')
+        if ('guard_path' in host and
+                (host['role'] != 'client' or host.get('local', False)
+                 or not isinstance(host['guard_path'], str) or not os.path.isabs(host['guard_path'])
+                 or '\n' in host['guard_path'] or '\x00' in host['guard_path'])):
+            raise ValueError('remote client guard_path must be an absolute path')
         roles.add(host['role'])
     if roles != {'client', 'controller'}:
         raise ValueError('exactly one client and controller are required')

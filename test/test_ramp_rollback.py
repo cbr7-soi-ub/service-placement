@@ -73,6 +73,25 @@ class RollbackExecutorTests(unittest.TestCase):
         self.assertEqual(result['mutation'], 'not_needed')
         self.assertEqual([c.args[1][0] for c in kube.call_args_list], ['get', 'rollout', 'get'])
 
+    def test_long_rollout_can_use_remaining_recovery_deadline(self):
+        def kubectl(_context, args, timeout):
+            if args[0] == 'rollout':
+                if timeout < 180:
+                    raise RuntimeError('rollout needs more than 180 seconds')
+                return ''
+            if args[0] == 'patch':
+                return ''
+            return self.deploy(self.owned if not self.result.exists() else self.before)
+
+        calls = [self.deploy(self.owned), '', kubectl, self.deploy(self.before)]
+        def respond(context, args, timeout):
+            response = calls.pop(0)
+            return response(context, args, timeout) if callable(response) else response
+        with patch.object(rollback, '_kubectl', side_effect=respond):
+            result = rollback.execute(self.capture, self.capture_hash, self.owned_path, self.owned_hash,
+                                      time.time() + 240, self.result)
+        self.assertEqual(result['state'], 'verified')
+
     def test_foreign_spec_or_uid_refused(self):
         for current in (self.deploy({'replicas': 9}), self.deploy(self.owned, uid='foreign')):
             with self.subTest(current=current), tempfile.TemporaryDirectory() as directory:

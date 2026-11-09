@@ -1990,7 +1990,9 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                 resource_collector = ResourceCollector(
                     out_dir / f"resources_{args.mode}_{suite_ts}_{w_idx}_{p_name}.jsonl",
                     args.prom_url, {"phase": p_name, "workload_ue": wl, "split_str": split_str},
-                    kubectl_host=getattr(args, "resource_kubectl_host", None))
+                    kubectl_host=getattr(args, "resource_kubectl_host", None),
+                    inventory_file=getattr(args, "resource_inventory_file", None),
+                    inventory_id=getattr(args, "resource_inventory_id", None))
                 issues = await asyncio.to_thread(resource_collector.sample, "phase_start")
                 if issues:
                     append_durable_jsonl(checkpoint_path, {
@@ -2537,6 +2539,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--resource-kubectl-host",
         help="SSH destination where the read-only pod inventory kubectl runs (for example member@core)",
+    )
+    parser.add_argument(
+        "--resource-inventory-file",
+        help="Workstation-published pod inventory JSON on this host",
+    )
+    parser.add_argument(
+        "--resource-inventory-id",
+        help="Expected unique workstation pod inventory identity",
     )
     parser.add_argument(
         "--max-clock-bound-ms", type=float,

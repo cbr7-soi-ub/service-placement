@@ -184,6 +184,34 @@ class RemoteSafetyTests(unittest.TestCase):
                 child.kill()
                 child.wait()
 
+    def test_remote_guard_requires_live_local_relay_and_fresh_monotonic_lease(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            deadline = remote.time.time() + 60
+            origin = {'pid': 123, 'start_ticks': 456, 'boot_id': 'workstation'}
+            coordinator = {'pid': 124, 'start_ticks': 457, 'boot_id': 'workstation'}
+            status = {'transport': 'ssh-lease-v1', 'state': 'armed', 'condition': 'attempt',
+                      'deadline': deadline, 'heartbeat': remote.time.time(),
+                      'monotonic_heartbeat': remote.time.monotonic(),
+                      'relay_identity': remote.process_identity(child.pid),
+                      'identity': origin, 'coordinator_identity': coordinator}
+            path = self.out / 'lease.json'
+            path.write_text(json.dumps(status))
+            self.assertTrue(remote._cross_host_guard(path, 'attempt', deadline))
+            self.assertFalse(remote._cross_host_guard(path, 'other', deadline))
+            status['monotonic_heartbeat'] -= 6
+            path.write_text(json.dumps(status))
+            self.assertFalse(remote._cross_host_guard(path, 'attempt', deadline))
+            status['monotonic_heartbeat'] = remote.time.monotonic()
+            path.write_text(json.dumps(status))
+            child.terminate()
+            child.wait(timeout=5)
+            self.assertFalse(remote._cross_host_guard(path, 'attempt', deadline))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
     def test_worker_stops_at_monotonic_deadline_after_wall_clock_recedes(self):
         args = argparse.Namespace(run=str(self.out), condition='attempt', role='controller',
                                   repo=str(self.out), deadline=1000, monotonic_deadline=10,

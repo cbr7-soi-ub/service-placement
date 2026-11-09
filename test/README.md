@@ -98,11 +98,64 @@ on the destination. Both source manifests and every local hash must match.
 The supervisor's campaign command remains blocked; `rehearse` is a harmless
 local fixture, not a production campaign. `scripts/cross_host_guard.py launch
 DIRECTORY PLAN` launches an independently monitored cross-host coordinator.
-An armed client can require the matching local `guard.json` via
-`--cross-host-guard ABSOLUTE_PATH`; it stops when the guard or coordinator dies.
+For a workstation-origin guard, both hosts in the plan are remote: the client
+entry has `"sudo": true` and an absolute, previously nonexistent `"guard_path"`
+on the NUC; omit `"local"` (or set it false). The controller entry and the
+rollback's `remote_host` point to core. Install the same `test/scripts` files
+on all three machines. The workstation must have noninteractive SSH to each
+host and `sudo -n python3` permission on the NUC; the NUC needs no SSH to core.
+The lease path's existing parent must be a private, trusted NUC directory
+writable by root. Use a new attempt directory and lease path for every launch;
+never delete or reuse uncertain evidence. Synchronize clocks: a source heartbeat
+more than five seconds old or more than two seconds in the future is rejected.
+
+For example, edit the following plan with the actual absolute paths, condition,
+future Unix deadlines, captured Deployment SHA-256 and initialized journal:
+
+```json
+{
+  "condition": "arm_b_attempt_01", "deadline": 2000000000,
+  "drain_grace_seconds": 300,
+  "hosts": [
+    {"host": "nuc", "role": "client", "run": "/runs/arm_b_01",
+     "script": "/repo/test/scripts/ramp_supervisor.py", "sudo": true,
+     "guard_path": "/runs/arm_b_01/guard-lease.json"},
+    {"host": "core", "role": "controller", "run": "/runs/arm_b_01",
+     "script": "/repo/test/scripts/ramp_supervisor.py"}
+  ],
+  "rollback": {
+    "capture": "/runs/arm_b_01/deployment-capture.json",
+    "capture_sha256": "REPLACE_WITH_CAPTURE_SHA256",
+    "journal": "/runs/arm_b_01/deployment-journal.json",
+    "deadline": 2000000600, "remote_host": "core",
+    "remote_script": "/repo/test/scripts/ramp_rollback.py",
+    "remote_coordinator": "/runs/arm_b_01/drain-evidence.json",
+    "remote_result": "/runs/arm_b_01/rollback-result.json"
+  }
+}
+```
+
+On the workstation run `python3 test/scripts/cross_host_guard.py launch
+/runs/arm_b_01_guard /path/to/plan.json`. Configure the armed NUC client with
+`--cross-host-guard /runs/arm_b_01/guard-lease.json` and the exact same
+condition and deadline; check both workstation `guard.json` and the NUC lease
+are `armed` before allowing work. The lease binds the workstation guard and
+coordinator identities to a live NUC relay identity and expires on lost SSH or
+stale heartbeat. Workstation PIDs are never interpreted as NUC PIDs. Existing
+local-client plans may continue to use the local `guard.json` directly.
+The relay trusts the workstation's SSH account and the protected lease path;
+it is not protection against a compromised host, privileged user, or loss of
+both monitors. A full zero-workload crash/drain exercise requires an isolated,
+explicitly approved worker and Kubernetes fixture with disposable capture and
+journal; the normal client starts a benchmark and a prearmed monitor alone
+does not establish a verified drain. This exercise can trigger rollback; never
+point it at production evidence or unapproved resources. Do not run a workload
+when the result or rollback ownership is uncertain.
 After a coordinator crash, the guard requests identity-checked stops and may
 perform one host-monitor rescue followed by a single guarded rollback if both
 drains are verified. Unknown outcomes remain blocked and are never retried.
+Rollback rollout verification can use the remaining recovery deadline rather
+than a 60-second limit; reserve enough time for model startup and KEDA restore.
 The optional KEDA restore stage recreates a captured ScaledObject only after
 verified worker drain and Deployment restoration, using a one-shot create.
 These components do not cover the entire setup, network-delay cleanup, or an
@@ -110,6 +163,50 @@ unattended multi-arm campaign. Do not treat them as a campaign launcher.
 `network-preflight OUTPUT --max-clock-bound-ms LIMIT` records read-only network
 inventory and clock evidence and exits nonzero when the network gate is blocked.
 It does not prove active UE attribution or establish campaign readiness.
+
+When the client host cannot SSH to core, pod inventory can instead be
+collected by a workstation with independently verified, noninteractive SSH
+access and pinned SSH host keys for both hosts. This is an alternative to
+`--resource-kubectl-host`, not a second inventory source. Synchronize the
+workstation and client clocks first: a snapshot more than two seconds in the
+future or 30 seconds old on the client is rejected. The timestamp is taken
+before the core query, so query and transfer time count against that limit.
+
+On the workstation, choose a new client directory under an existing parent
+and a fresh identity for this attempt, and run the publisher for the full
+condition (including phase collection):
+
+```bash
+ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+NUC_DIR="/absolute/client/path/inventory-$ID"
+DEADLINE="<future Unix deadline>"
+python3 test/scripts/workstation_inventory.py \
+  --core member@CORE --nuc member@NUC --directory "$NUC_DIR" \
+  --id "$ID" --deadline "$DEADLINE"
+```
+
+Keep this process running in a supervised workstation terminal and retain its
+output. It creates the directory exclusively, with mode 0700, and refuses to
+reuse an existing path; it writes only its own atomic `inventory.json` there.
+The NUC worker (including its sudo context) must be able to read that path.
+Wait for a `Published snapshot` line before launching the worker. Pass the
+same path and identity to the client `overnight_remote.py spawn` invocation:
+
+```text
+--resource-inventory-file /absolute/client/path/inventory-IDENTITY/inventory.json
+--resource-inventory-id IDENTITY
+```
+
+Substitute the actual values of `NUC_DIR` and `ID`; do not pass
+`--resource-kubectl-host` simultaneously. The identity binds snapshots to
+this attempt, not to a cryptographically authenticated producer; protect the
+private directory and trust the workstation and NUC accounts. A missing,
+malformed, mismatched, stale, or future snapshot fails the resource gate and
+never falls back to another source. Publisher SSH, kubectl, or write errors
+stop publishing; investigate and preserve the attempt rather than assuming
+inventory remains valid. Publisher termination or transport loss makes the
+last snapshot stale automatically. These snapshots do not replace the other
+campaign readiness and coverage gates.
 
 `scripts/ramp_campaign_preflight.py launch --run NEW_DIRECTORY --plan PLAN.json`
 detaches a **read-only assessment**, not a campaign launcher. The plan requires

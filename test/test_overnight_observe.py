@@ -100,3 +100,52 @@ def test_cli_writes_periodic_observer_record(tmp_path, monkeypatch):
         'timestamp': 1.0, 'errors': {},
         'pods': [{'ready': True, 'deleting': False}],
     }]
+
+
+def test_workstation_inventory_requires_fresh_matching_identity(tmp_path):
+    identity = 'a' * 32
+    path = tmp_path / 'inventory.json'
+    snapshot = {
+        'schema': 'workstation-pod-inventory-v1', 'id': identity,
+        'core': 'member@core', 'captured_at': time.time(),
+        'inventory': {'items': [{
+            'metadata': {'name': 'vllm-1', 'uid': 'uid-1', 'namespace': 'services'},
+            'spec': {'nodeName': 'gnb-2'},
+            'status': {'phase': 'Running', 'containerStatuses': [{'ready': True}]},
+        }]},
+    }
+
+    def collect():
+        path.write_text(json.dumps(snapshot))
+        return sample('unused', time.time() + 30, query_keys=[],
+                      inventory_file=str(path), inventory_id=identity)[0]
+
+    record = collect()
+    assert record['pods'][0]['uid'] == 'uid-1'
+    assert 'pods' not in record['errors']
+    snapshot['id'] = 'b' * 32
+    assert 'identity' in collect()['errors']['pods']
+    snapshot['id'] = identity
+    snapshot['captured_at'] = time.time() - 31
+    assert 'stale' in collect()['errors']['pods']
+    snapshot['captured_at'] = time.time() + 10
+    assert 'future' in collect()['errors']['pods']
+
+
+def test_workstation_inventory_never_falls_back_to_kubectl(tmp_path):
+    with patch('scripts.overnight_observe.subprocess.run') as run:
+        record, _ = sample('unused', time.time() + 30, query_keys=[],
+                           inventory_file=str(tmp_path / 'missing'),
+                           inventory_id='a' * 32)
+    assert 'pods' in record['errors']
+    run.assert_not_called()
+
+
+def test_workstation_inventory_rejects_conflicting_sources(tmp_path):
+    with patch('scripts.overnight_observe.subprocess.run') as run:
+        record, _ = sample('unused', time.time() + 30, query_keys=[],
+                           kubectl_host='member@core',
+                           inventory_file=str(tmp_path / 'inventory.json'),
+                           inventory_id='a' * 32)
+    assert 'mutually exclusive' in record['errors']['pods']
+    run.assert_not_called()

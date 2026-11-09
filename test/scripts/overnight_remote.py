@@ -93,6 +93,14 @@ def validate_policy_args(args: argparse.Namespace) -> None:
     if guard is not None and (args.role != 'client' or not getattr(args, 'armed', False)
                               or not os.path.isabs(guard)):
         raise ValueError('--cross-host-guard requires an armed client and an absolute path')
+    inventory_file = getattr(args, 'resource_inventory_file', None)
+    inventory_id = getattr(args, 'resource_inventory_id', None)
+    if bool(inventory_file) != bool(inventory_id):
+        raise ValueError('--resource-inventory-file and --resource-inventory-id must be supplied together')
+    if inventory_file and getattr(args, 'resource_kubectl_host', None):
+        raise ValueError('resource inventory file and SSH inventory are mutually exclusive')
+    if inventory_file and args.role != 'client':
+        raise ValueError('resource inventory is valid only for client workers')
 
 def verify_ue_cleanup(out: Path, deadline: float | None = None) -> dict:
     """Inspect this attempt's journal and the local kernel; never mutate either."""
@@ -190,6 +198,23 @@ def _cross_host_guard(path: Path, condition: str, deadline: float) -> bool:
                 or not isinstance(status.get('heartbeat'), (int, float))
                 or not 0 <= now - status['heartbeat'] <= 10):
             return False
+        if status.get('transport') == 'ssh-lease-v1':
+            relay = status.get('relay_identity')
+            monotonic_heartbeat = status.get('monotonic_heartbeat')
+            if (not isinstance(relay, dict) or process_identity(relay['pid']) != relay
+                    or type(monotonic_heartbeat) not in (int, float)
+                    or not 0 <= time.monotonic() - monotonic_heartbeat <= 5
+                    or now >= deadline):
+                return False
+            stat = Path(f"/proc/{relay['pid']}/stat").read_text()
+            if stat[stat.rfind(')') + 2:].split()[0] in ('Z', 'X', 'x'):
+                return False
+            origin = (status.get('identity'), status.get('coordinator_identity'))
+            return (all(isinstance(item, dict) and set(item) == {'pid', 'start_ticks', 'boot_id'}
+                        and type(item['pid']) is int and item['pid'] > 0
+                        and type(item['start_ticks']) is int and item['start_ticks'] > 0
+                        and isinstance(item['boot_id'], str) and bool(item['boot_id'])
+                        for item in origin) and origin[0] != origin[1])
         if status.get('identity') == status.get('coordinator_identity'):
             return False
         for key in ('identity', 'coordinator_identity'):
@@ -200,7 +225,7 @@ def _cross_host_guard(path: Path, condition: str, deadline: float) -> bool:
             if stat[stat.rfind(')') + 2:].split()[0] in ('Z', 'X'):
                 return False
         return True
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         return False
 
 
@@ -264,6 +289,9 @@ def run_worker(args: argparse.Namespace) -> None:
             argv += ['--max-clock-bound-ms', str(args.max_clock_bound_ms)]
         if getattr(args, 'resource_kubectl_host', None):
             argv += ['--resource-kubectl-host', args.resource_kubectl_host]
+        if getattr(args, 'resource_inventory_file', None):
+            argv += ['--resource-inventory-file', args.resource_inventory_file,
+                     '--resource-inventory-id', args.resource_inventory_id]
     elif args.policy == 'keda_observer':
         argv = [python, str(repo / 'test/scripts/campaign_health.py'),
                 '--context', args.kube_context, '--container', 'vllm-serve',
@@ -505,6 +533,10 @@ def main() -> None:
                         help='Predeclared maximum pairwise clock offset bound for phase evidence')
     parser.add_argument('--resource-kubectl-host',
                         help='SSH destination for core-side read-only pod inventory')
+    parser.add_argument('--resource-inventory-file',
+                        help='Local workstation-fed resource inventory snapshot')
+    parser.add_argument('--resource-inventory-id',
+                        help='Expected unique inventory attempt identifier')
     parser.add_argument('--armed', action='store_true',
                         help='Arm an independent host monitor before starting the worker')
     parser.add_argument('--cross-host-guard',

@@ -14,8 +14,8 @@ drain snapshots from both hosts. It claims rollback only if the coordinator
 lock is available and no prior claim or workflow exists. A refusal, timeout,
 unverified drain, or possibly in-flight rollback is `unknown`, never a retry.
 This is not a replacement for host monitors or protection against loss of the
-guard host. The plan must use a local sudo client, remote controller and remote
-rollback; all identities and paths must refer to exclusive, frozen run records.
+guard host. The client may be local or use an SSH-fed, host-local lease relay;
+the controller and rollback are remote. Paths refer to exclusive run records.
 """
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import select
+import shlex
 import subprocess
 import sys
 import time
@@ -38,9 +40,10 @@ def launch(directory: Path, plan: dict) -> dict:
     cross.validate(plan)
     client = next(h for h in plan['hosts'] if h['role'] == 'client')
     controller = next(h for h in plan['hosts'] if h['role'] == 'controller')
-    if (not client.get('local') or not client.get('sudo') or controller.get('local')
+    if (not client.get('sudo') or controller.get('local')
+            or (not client.get('local') and 'guard_path' not in client)
             or 'rollback' not in plan or 'remote_host' not in plan['rollback']):
-        raise ValueError('guard requires local sudo client, remote controller and remote rollback')
+        raise ValueError('guard requires sudo client, remote controller and remote rollback; remote client requires guard_path')
     if plan['deadline'] <= time.time():
         raise ValueError('future deadline required')
     directory.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -62,6 +65,56 @@ def launch(directory: Path, plan: dict) -> dict:
               'created': time.time()}
     local.durable_json(directory / 'guard-process.json', result)
     return result
+
+def relay(path: Path, condition: str, deadline: float) -> int:
+    """Receive short-lived leases over one SSH stdin; never reconnect or replay."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    identity = local.process_identity(os.getpid())
+    state = {'state': 'starting', 'relay_identity': identity, 'condition': condition,
+             'deadline': deadline, 'transport': 'ssh-lease-v1'}
+    local.durable_json(path, state)
+    pinned = None
+    buffer = b''
+    try:
+        while time.time() < deadline:
+            ready, _, _ = select.select([sys.stdin.fileno()], [], [], 5.0)
+            if not ready:
+                raise TimeoutError('guard lease timed out')
+            data = os.read(sys.stdin.fileno(), 4096)
+            if not data:
+                raise EOFError('guard lease transport closed')
+            buffer += data
+            if len(buffer) > 8192:
+                raise ValueError('guard lease exceeds limit')
+            while b'\n' in buffer:
+                line, buffer = buffer.split(b'\n', 1)
+                source = json.loads(line)
+                now = time.time()
+                pair = (source.get('identity'), source.get('coordinator_identity'))
+                if (source.get('state') != 'armed' or source.get('condition') != condition
+                        or source.get('deadline') != deadline
+                        or type(source.get('heartbeat')) not in (int, float)
+                        or not -2 <= now - source['heartbeat'] <= 5
+                        or any(not isinstance(item, dict) or set(item) != {'pid', 'start_ticks', 'boot_id'}
+                               or type(item['pid']) is not int or item['pid'] <= 0
+                               or type(item['start_ticks']) is not int or item['start_ticks'] <= 0
+                               or not isinstance(item['boot_id'], str) or not item['boot_id']
+                               for item in pair)
+                        or pair[0] == pair[1] or (pinned is not None and pair != pinned)):
+                    raise ValueError('invalid or changed guard lease')
+                pinned = pair
+                state.update(state='armed', identity=pair[0], coordinator_identity=pair[1],
+                             heartbeat=now, monotonic_heartbeat=time.monotonic(),
+                             source_heartbeat=source['heartbeat'])
+                local.durable_json(path, state)
+    except Exception as exc:
+        state.update(state='disconnected', error=f'{type(exc).__name__}: {exc}')
+        local.durable_json(path, state)
+        return 1
+    state['state'] = 'expired'
+    local.durable_json(path, state)
+    return 0
 
 
 def supervise(directory: Path) -> int:
@@ -89,6 +142,8 @@ def supervise(directory: Path) -> int:
 
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
+    relay_process = None
+    relay_closed = False
     child = None
     try:
         with (directory / 'coordinator.log').open('a') as log:
@@ -117,7 +172,38 @@ def supervise(directory: Path) -> int:
             else:
                 state['heartbeat'] = time.time()
             local.durable_json(path, state)
+            client = next(h for h in plan['hosts'] if h['role'] == 'client')
+            if not client.get('local'):
+                if state['state'] == 'armed':
+                    if relay_closed:
+                        raise RuntimeError('guard lease already closed')
+                    if child.poll() is not None or not local.matches_identity(identity):
+                        raise RuntimeError('coordinator identity no longer live')
+                    if relay_process is None:
+                        remote_script = str(Path(client['script']).with_name('cross_host_guard.py'))
+                        argv = ['sudo', '-n', 'python3', remote_script, 'relay',
+                                client['guard_path'], condition, str(deadline)]
+                        relay_process = subprocess.Popen(
+                            ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                             client['host'], shlex.join(argv)], stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0)
+                        os.set_blocking(relay_process.stdin.fileno(), False)
+                    if relay_process.poll() is not None:
+                        raise RuntimeError('guard lease SSH exited')
+                    data = (json.dumps(state, separators=(',', ':')) + '\n').encode()
+                    try:
+                        written = os.write(relay_process.stdin.fileno(), data)
+                    except BlockingIOError:
+                        written = 0  # Lease expires if the transport stays congested.
+                    if written not in (0, len(data)):
+                        raise RuntimeError('partial guard lease write')
+                elif relay_process is not None and not relay_closed:
+                    relay_process.stdin.close()
+                    relay_closed = True
             time.sleep(0.5)
+        if relay_process is not None and not relay_closed:
+            relay_process.stdin.close()
+            relay_closed = True
         if child.poll() is None:
             state.update(state='stopping', heartbeat=time.time(), reason='signal' if interrupted else 'deadline')
             local.durable_json(path, state)
@@ -234,6 +320,9 @@ def supervise(directory: Path) -> int:
         # A launch failure may have left a coordinator running.  Fail closed and
         # ask it to drain; its own guarded check also notices this status.
         state.update(state='unknown', error=f'{type(exc).__name__}: {exc}', ended=time.time())
+        if relay_process is not None and not relay_closed:
+            relay_process.stdin.close()
+            relay_closed = True
         local.durable_json(path, state)
         if child is not None and child.poll() is None and 'coordinator_identity' in state:
             try:
@@ -258,6 +347,8 @@ def supervise(directory: Path) -> int:
             local.durable_json(path, state)
         return 1
     finally:
+        if relay_process is not None and not relay_closed:
+            relay_process.stdin.close()
         lock.close()
 
 
@@ -269,10 +360,16 @@ def main() -> int:
     start.add_argument('plan')
     worker = sub.add_parser('supervise', help=argparse.SUPPRESS)
     worker.add_argument('directory')
+    receiver = sub.add_parser('relay', help=argparse.SUPPRESS)
+    receiver.add_argument('path')
+    receiver.add_argument('condition')
+    receiver.add_argument('deadline', type=float)
     args = parser.parse_args()
     if args.action == 'launch':
         print(json.dumps(launch(Path(args.directory), json.loads(Path(args.plan).read_text()))))
         return 0
+    if args.action == 'relay':
+        return relay(Path(args.path), args.condition, args.deadline)
     return supervise(Path(args.directory).resolve())
 
 

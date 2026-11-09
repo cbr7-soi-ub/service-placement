@@ -60,9 +60,11 @@ def sample_issues(host, observer):
 
 
 class ResourceCollector:
-    def __init__(self, path, prom_url, phase, interval=5.0, kubectl_host=None):
+    def __init__(self, path, prom_url, phase, interval=5.0, kubectl_host=None,
+                 inventory_file=None, inventory_id=None):
         self.path, self.prom_url, self.phase, self.interval = path, prom_url, phase, interval
         self.kubectl_host = kubectl_host
+        self.inventory_file, self.inventory_id = inventory_file, inventory_id
         self.previous = {}
         self.host_previous = {}
         self.records = []
@@ -71,7 +73,8 @@ class ResourceCollector:
         host = load_host_resources.sample()
         observer, self.previous = overnight_observe.sample(
             self.prom_url, time.time() + 60, interval=self.interval, previous=self.previous,
-            query_keys=NODE_METRICS, kubectl_host=self.kubectl_host)
+            query_keys=NODE_METRICS, kubectl_host=self.kubectl_host,
+            inventory_file=self.inventory_file, inventory_id=self.inventory_id)
         current = load_host_resources.counters(host)
         decreases = [key for key, value in current.items()
                      if key in self.host_previous and value < self.host_previous[key]]

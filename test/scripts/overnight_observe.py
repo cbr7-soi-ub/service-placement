@@ -102,7 +102,7 @@ def counter_discontinuities(metrics, previous):
     return current, decreases
 
 def sample(prom_url, deadline, interval=5, previous=None, query_keys=None,
-           kubectl_host=None):
+           kubectl_host=None, inventory_file=None, inventory_id=None):
     started = time.time()
     queries = QUERIES if query_keys is None else {key: QUERIES[key] for key in query_keys}
     record = {'timestamp': started, 'source': prom_url, 'queries': queries,
@@ -148,21 +148,41 @@ def sample(prom_url, deadline, interval=5, previous=None, query_keys=None,
             raise TimeoutError('observer deadline reached')
         kubectl = ['kubectl', '-n', 'services', 'get', 'pods',
                    '-l', 'app=vllm-edge-inference', '-o', 'json']
-        if kubectl_host is None:
-            command = kubectl
+        if inventory_file is not None:
+            if kubectl_host is not None:
+                raise ValueError('inventory file and kubectl host are mutually exclusive')
+            if not inventory_id or len(inventory_id) != 32 or any(c not in '0123456789abcdef' for c in inventory_id):
+                raise ValueError('inventory identity must be 32 lowercase hexadecimal characters')
+            with open(inventory_file, encoding='utf-8') as source:
+                snapshot = json.load(source)
+            if snapshot.get('schema') != 'workstation-pod-inventory-v1' or snapshot.get('id') != inventory_id:
+                raise ValueError('inventory identity or schema mismatch')
+            captured = snapshot.get('captured_at')
+            now = time.time()
+            if (isinstance(captured, bool) or not isinstance(captured, (int, float))
+                    or not math.isfinite(captured) or captured > now + 2 or now - captured > 30):
+                raise ValueError('inventory snapshot is stale or has a future timestamp')
+            record['pod_inventory_source'] = f"workstation via {snapshot['core']} ({inventory_id})"
+            inventory = snapshot['inventory']
         else:
-            if not isinstance(kubectl_host, str) or not kubectl_host or kubectl_host.startswith('-'):
-                raise ValueError('invalid SSH destination for core-side pod inventory')
-            command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
-                       kubectl_host, shlex.join(kubectl)]
-            sudo_user = os.environ.get('SUDO_USER')
-            if os.geteuid() == 0 and sudo_user:
-                command = ['sudo', '-n', '-u', sudo_user, '--', *command]
-        record['pod_inventory_source'] = (
-            'local kubectl' if kubectl_host is None else
-            f'ssh {kubectl_host} -> core kubectl')
-        result = subprocess.run(command, capture_output=True, text=True,
-                                timeout=min(8, remaining), check=True)
+            if inventory_id is not None:
+                raise ValueError('inventory identity requires an inventory file')
+            if kubectl_host is None:
+                command = kubectl
+            else:
+                if not isinstance(kubectl_host, str) or not kubectl_host or kubectl_host.startswith('-'):
+                    raise ValueError('invalid SSH destination for core-side pod inventory')
+                command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                           kubectl_host, shlex.join(kubectl)]
+                sudo_user = os.environ.get('SUDO_USER')
+                if os.geteuid() == 0 and sudo_user:
+                    command = ['sudo', '-n', '-u', sudo_user, '--', *command]
+            record['pod_inventory_source'] = (
+                'local kubectl' if kubectl_host is None else
+                f'ssh {kubectl_host} -> core kubectl')
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=min(8, remaining), check=True)
+            inventory = json.loads(result.stdout)
         record['pods'] = [
             {'name': pod['metadata']['name'], 'uid': pod['metadata'].get('uid'),
              'namespace': pod['metadata'].get('namespace'), 'node': pod['spec'].get('nodeName'),
@@ -174,7 +194,7 @@ def sample(prom_url, deadline, interval=5, previous=None, query_keys=None,
              'ready': all(c.get('ready', False) for c in pod['status'].get('containerStatuses', [])) and bool(pod['status'].get('containerStatuses')),
              'deleting': bool(pod['metadata'].get('deletionTimestamp')),
              'phase': pod['status'].get('phase')}
-            for pod in json.loads(result.stdout)['items']]
+            for pod in inventory['items']]
     except Exception as exc:
         record['errors']['pods'] = str(exc)
     current, record['counter_decreases'] = counter_discontinuities(record['metrics'], previous or {})
@@ -189,6 +209,8 @@ def main():
     parser.add_argument('--interval', type=float, default=5)
     parser.add_argument('--kubectl-host',
                         help='SSH destination where read-only Kubernetes pod inventory runs')
+    parser.add_argument('--inventory-file', help='Workstation-published inventory JSON on this host')
+    parser.add_argument('--inventory-id', help='Expected unique workstation inventory identity')
     args = parser.parse_args()
     if not math.isfinite(args.interval) or args.interval <= 0 or not math.isfinite(args.deadline):
         parser.error('--interval must be positive and interval/deadline finite')
@@ -197,7 +219,8 @@ def main():
     with (run / 'observer.jsonl').open('a', buffering=1) as output:
         while time.time() < args.deadline and not (run / 'restore.request').exists():
             record, previous = sample(args.prom_url, args.deadline, args.interval,
-                                      previous, kubectl_host=args.kubectl_host)
+                                      previous, kubectl_host=args.kubectl_host,
+                                      inventory_file=args.inventory_file, inventory_id=args.inventory_id)
             output.write(json.dumps(record) + '\n')
             print(json.dumps({'timestamp': record['timestamp'], 'ready': sum(p['ready'] and not p['deleting'] for p in record.get('pods', [])), 'errors': record['errors']}), flush=True)
             time.sleep(max(0, min(args.interval - (time.time() - record['timestamp']), args.deadline - time.time())))
