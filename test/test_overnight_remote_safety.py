@@ -2,6 +2,7 @@ import argparse
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -157,6 +158,31 @@ class RemoteSafetyTests(unittest.TestCase):
             self.assertFalse(remote._armed_monitor(out, 'attempt', 'client', deadline, worker, child))
         with patch.object(remote, 'process_identity', return_value=None):
             self.assertFalse(remote._armed_monitor(out, 'attempt', 'client', deadline))
+
+    def test_client_guard_rejects_dead_or_stale_coordinator(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            deadline = remote.time.time() + 60
+            status = {'state': 'armed', 'condition': 'attempt', 'deadline': deadline,
+                      'heartbeat': remote.time.time(),
+                      'identity': remote.process_identity(os.getpid()),
+                      'coordinator_identity': remote.process_identity(child.pid)}
+            path = self.out / 'guard.json'
+            path.write_text(json.dumps(status))
+            self.assertTrue(remote._cross_host_guard(path, 'attempt', deadline))
+            self.assertFalse(remote._cross_host_guard(path, 'other', deadline))
+            status['heartbeat'] -= 20
+            path.write_text(json.dumps(status))
+            self.assertFalse(remote._cross_host_guard(path, 'attempt', deadline))
+            status['heartbeat'] = remote.time.time()
+            path.write_text(json.dumps(status))
+            child.terminate()
+            child.wait(timeout=5)
+            self.assertFalse(remote._cross_host_guard(path, 'attempt', deadline))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
     def test_worker_stops_at_monotonic_deadline_after_wall_clock_recedes(self):
         args = argparse.Namespace(run=str(self.out), condition='attempt', role='controller',

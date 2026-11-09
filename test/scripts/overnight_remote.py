@@ -75,6 +75,24 @@ def validate_policy_args(args: argparse.Namespace) -> None:
             raise ValueError('concurrency policy requires a calibrated positive --concurrency-n-safe')
     elif value is not None:
         raise ValueError('--concurrency-n-safe is valid only with controller --policy concurrency')
+    if getattr(args, 'scaling_only', False) and (
+            args.role != 'controller' or getattr(args, 'policy', None) != 'adaptive'):
+        raise ValueError('--scaling-only requires the adaptive controller worker')
+    if getattr(args, 'phase_schedule', None) and args.role != 'client':
+        raise ValueError('--phase-schedule is valid only for client workers')
+    if getattr(args, 'policy', None) == 'keda_observer' and (
+            args.role != 'controller' or not getattr(args, 'armed', False)
+            or not getattr(args, 'kube_context', None)
+            or getattr(args, 'deployment_journal', None)):
+        raise ValueError('keda_observer requires an armed controller worker with context and no journal')
+    if getattr(args, 'health_owner', None) and (
+            args.role != 'controller' or getattr(args, 'policy', None) == 'keda_observer'
+            or not getattr(args, 'armed', False) or not getattr(args, 'kube_context', None)):
+        raise ValueError('--health-owner requires an armed, journaled Python controller worker')
+    guard = getattr(args, 'cross_host_guard', None)
+    if guard is not None and (args.role != 'client' or not getattr(args, 'armed', False)
+                              or not os.path.isabs(guard)):
+        raise ValueError('--cross-host-guard requires an armed client and an absolute path')
 
 def verify_ue_cleanup(out: Path, deadline: float | None = None) -> dict:
     """Inspect this attempt's journal and the local kernel; never mutate either."""
@@ -162,6 +180,39 @@ def _armed_monitor(out: Path, condition: str, role: str, deadline: float,
         return True
     except (OSError, ValueError, KeyError, TypeError):
         return False
+def _cross_host_guard(path: Path, condition: str, deadline: float) -> bool:
+    """Require the independently pinned coordinator and its live crash guard."""
+    try:
+        status = json.loads(path.read_text())
+        now = time.time()
+        if (status.get('state') != 'armed' or status.get('condition') != condition
+                or status.get('deadline') != deadline
+                or not isinstance(status.get('heartbeat'), (int, float))
+                or not 0 <= now - status['heartbeat'] <= 10):
+            return False
+        if status.get('identity') == status.get('coordinator_identity'):
+            return False
+        for key in ('identity', 'coordinator_identity'):
+            identity = status[key]
+            if not isinstance(identity, dict) or process_identity(identity['pid']) != identity:
+                return False
+            stat = Path(f"/proc/{identity['pid']}/stat").read_text()
+            if stat[stat.rfind(')') + 2:].split()[0] in ('Z', 'X'):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _await_cross_host_guard(path: Path, args: argparse.Namespace, monotonic_deadline: float) -> None:
+    end = min(monotonic_deadline, time.monotonic() + 30)
+    while time.time() < args.deadline and time.monotonic() < end:
+        if _cross_host_guard(path, args.condition, args.deadline):
+            return
+        time.sleep(0.1)
+    raise RuntimeError('cross-host guard and coordinator did not arm before startup deadline')
+
+
 
 
 def _await_armed(out: Path, args: argparse.Namespace, monotonic_deadline: float,
@@ -205,12 +256,20 @@ def run_worker(args: argparse.Namespace) -> None:
                 '--temperature', '0', '--slo-threshold-ms', '3000',
                 '--ttft-slo-threshold-ms', '1000', '--output-dir', str(run),
                 '--run-name', args.condition]
+        if getattr(args, 'phase_schedule', None):
+            argv += ['--phase-schedule', args.phase_schedule]
         if getattr(args, 'network_sources', None):
             argv += ['--network-sources', args.network_sources]
         if getattr(args, 'max_clock_bound_ms', None) is not None:
             argv += ['--max-clock-bound-ms', str(args.max_clock_bound_ms)]
         if getattr(args, 'resource_kubectl_host', None):
             argv += ['--resource-kubectl-host', args.resource_kubectl_host]
+    elif args.policy == 'keda_observer':
+        argv = [python, str(repo / 'test/scripts/campaign_health.py'),
+                '--context', args.kube_context, '--container', 'vllm-serve',
+                '--owner', 'keda', '--worker-state', str(out / 'worker.json'),
+                '--condition', args.condition, '--role', 'controller',
+                '--deadline', str(args.deadline)]
     else:
         argv = [python, str(repo / 'controller/main.py'), '--policy', args.policy,
                 '--gpu-target-util', str(args.gpu_target), '--max-replicas', str(args.max_replicas),
@@ -222,12 +281,16 @@ def run_worker(args: argparse.Namespace) -> None:
                 '--n-safe', str(args.n_safe), '--loop', '--telemetry-file', str(out / 'telemetry.jsonl')]
         if args.policy == 'concurrency':
             argv += ['--concurrency-n-safe', str(args.concurrency_n_safe)]
+        if getattr(args, 'scaling_only', False):
+            argv.append('--scaling-only')
         if not getattr(args, 'enable_lmcache', False):
             argv.append('--disable-lmcache')
     env = None
     journal = getattr(args, 'deployment_journal', None)
     context = getattr(args, 'kube_context', None)
-    if journal is not None or context is not None:
+    if getattr(args, 'policy', None) == 'keda_observer':
+        pass  # The observer receives its context as an argument and never mutates Kubernetes.
+    elif journal is not None or context is not None:
         if (args.role != 'controller' or not journal or not os.path.isabs(journal)
                 or not isinstance(context, str) or not context.strip()):
             raise ValueError('controller journal requires an absolute path and explicit Kubernetes context')
@@ -242,12 +305,21 @@ def run_worker(args: argparse.Namespace) -> None:
         gate_read, gate_write = os.pipe()
         # EOF means the wrapper died: no workload is executed. exec preserves
         # the child's pinned PID and start time.
-        gate_code = ("import os,sys; fd=int(sys.argv[1]); "
-                     "token=os.read(fd,1); os.close(fd); "
-                     "sys.exit(125) if token != b'G' else None; "
-                     "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)")
+        gate_code = (
+            "import os,sys\n"
+            "fd=int(sys.argv[1]); token=os.read(fd,1); os.close(fd)\n"
+            "if token != b'G': sys.exit(125)\n"
+            "if sys.argv[3]:\n"
+            " sys.path.insert(0,os.path.dirname(sys.argv[2]))\n"
+            " from pathlib import Path\n"
+            " from overnight_remote import _cross_host_guard\n"
+            " if not _cross_host_guard(Path(sys.argv[3]),sys.argv[4],float(sys.argv[5])): sys.exit(125)\n"
+            "os.execvpe(sys.argv[6],sys.argv[6:],os.environ)\n"
+        )
         try:
-            child = subprocess.Popen([sys.executable, '-c', gate_code, str(gate_read), *argv],
+            child = subprocess.Popen([sys.executable, '-c', gate_code, str(gate_read),
+                                      str(Path(__file__).resolve()), getattr(args, 'cross_host_guard', None) or '',
+                                      args.condition, str(args.deadline), *argv],
                                      cwd=repo, stdout=log, stderr=subprocess.STDOUT,
                                      start_new_session=True, pass_fds=(gate_read,),
                                      **({'env': env} if env is not None else {}))
@@ -262,6 +334,8 @@ def run_worker(args: argparse.Namespace) -> None:
     interrupted_signal = None
     stop_reason = None
     termination_signal = None
+    health = None
+    health_log = None
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal interrupted_signal
@@ -273,6 +347,15 @@ def run_worker(args: argparse.Namespace) -> None:
         if gate_write is not None:
             try:
                 _await_armed(out, args, monotonic_deadline, state['identity'], state['child_identity'])
+                if getattr(args, 'cross_host_guard', None):
+                    _await_cross_host_guard(Path(args.cross_host_guard), args, monotonic_deadline)
+                if getattr(args, 'health_owner', None) == 'python':
+                    from keda_ownership import status as keda_status
+                    remaining = min(args.deadline - time.time(), monotonic_deadline - time.monotonic())
+                    if remaining <= 0 or not keda_status(
+                            args.kube_context, 'services', 'vllm-edge-inference',
+                            'vllm-edge-queue-baseline', timeout=min(10, remaining))['python_safe']:
+                        raise RuntimeError('Python replica ownership is not verified before controller release')
                 if stop_requested(out / 'stop.request', state['identity']) or interrupted_signal:
                     raise RuntimeError('startup interrupted before workload release')
                 os.write(gate_write, b'G')
@@ -291,6 +374,22 @@ def run_worker(args: argparse.Namespace) -> None:
                 if gate_write is not None:
                     os.close(gate_write)
                 gate_write = None
+        if getattr(args, 'health_owner', None):
+            health_log = (out / 'health.log').open('a', buffering=1)
+            health_args = [python, str(repo / 'test/scripts/campaign_health.py'),
+                           '--context', args.kube_context, '--container', 'vllm-serve',
+                           '--owner', args.health_owner, '--worker-state', str(out / 'worker.json'),
+                           '--condition', args.condition, '--role', 'controller',
+                           '--deadline', str(args.deadline)]
+            try:
+                health = subprocess.Popen(health_args, cwd=repo, stdout=health_log,
+                                          stderr=subprocess.STDOUT, start_new_session=True)
+            except Exception:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=45)
+                state.update(state='failed', terminal_reason='health_monitor_start_failed',
+                             returncode=child.returncode, ended=time.time())
+                raise
         while child.poll() is None:
             state['heartbeat'] = time.time()
             save(out / 'worker.json', state)
@@ -304,6 +403,11 @@ def run_worker(args: argparse.Namespace) -> None:
             elif getattr(args, 'armed', False) and not _armed_monitor(out, args.condition, args.role, args.deadline,
                                                    state['identity'], state['child_identity']):
                 reason = 'monitor_unavailable'
+            elif getattr(args, 'cross_host_guard', None) and not _cross_host_guard(
+                    Path(args.cross_host_guard), args.condition, args.deadline):
+                reason = 'cross_host_guard_unavailable'
+            elif health is not None and health.poll() is not None:
+                reason = 'health_monitor_failed'
             elif (run / 'restore.request').exists():
                 reason = 'restore_request'
             if reason is not None:
@@ -335,12 +439,23 @@ def run_worker(args: argparse.Namespace) -> None:
             stop_reason is not None and returncode in (-signal.SIGTERM, -termination_signal)
         )
         terminal_state = 'failed'
-        if expected_exit and stop_reason != 'monitor_unavailable':
+        if expected_exit and stop_reason not in ('monitor_unavailable', 'health_monitor_failed',
+                                                 'cross_host_guard_unavailable'):
             terminal_state = 'interrupted' if stop_reason in ('signal', 'deadline', 'restore_request') else 'completed'
         state.update(state=terminal_state, returncode=returncode, ended=time.time(),
                      terminal_reason=terminal_reason, worker_signal=interrupted_signal,
                      termination_signal=termination_signal)
     finally:
+        if health is not None:
+            if health.poll() is None:
+                health.terminate()
+                try:
+                    health.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    health.kill()
+                    health.wait()
+            if health_log is not None:
+                health_log.close()
         if args.role == 'client':
             cleanup_deadline = time.monotonic() + 60
             try:
@@ -381,6 +496,8 @@ def main() -> None:
                         help='Calibrated safe outstanding requests per ready replica')
     parser.add_argument('--workloads', default='2')
     parser.add_argument('--split', default='50:50')
+    parser.add_argument('--phase-schedule',
+                        help='Exact ordered UE allocations total:gnb2:gnb3 for client worker')
     parser.add_argument('--duration', type=float, default=90)
     parser.add_argument('--tokens', type=int, default=32)
     parser.add_argument('--network-sources', help='Read-only network source JSON on the client host')
@@ -390,8 +507,14 @@ def main() -> None:
                         help='SSH destination for core-side read-only pod inventory')
     parser.add_argument('--armed', action='store_true',
                         help='Arm an independent host monitor before starting the worker')
+    parser.add_argument('--cross-host-guard',
+                        help='Absolute local guard.json required throughout an armed client run')
     parser.add_argument('--enable-lmcache', action='store_true',
                         help='Enable proactive LMCache KV migration in controller')
+    parser.add_argument('--scaling-only', action='store_true',
+                        help='Run adaptive controller with replica-only actuation')
+    parser.add_argument('--health-owner', choices=['python'],
+                        help='Monitor deployment and exclusive Python autoscaler ownership')
     parser.add_argument('--deployment-journal', help='Absolute preinitialized controller journal path')
     parser.add_argument('--kube-context', help='Explicit Kubernetes context for a journaled controller')
     parser.add_argument('--monotonic-deadline', type=float, help=argparse.SUPPRESS)
@@ -405,7 +528,7 @@ def main() -> None:
         validate_policy_args(args)
         if args.monotonic_deadline is not None or args.deadline_boot_id is not None:
             raise ValueError('spawn calculates its own monotonic deadline')
-        if (args.deployment_journal is not None or args.kube_context is not None) and (
+        if args.policy != 'keda_observer' and (args.deployment_journal is not None or args.kube_context is not None) and (
                 args.role != 'controller' or not args.deployment_journal
                 or not os.path.isabs(args.deployment_journal)
                 or not args.kube_context or not args.kube_context.strip()):

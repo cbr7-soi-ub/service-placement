@@ -27,6 +27,26 @@ remote = importlib.util.module_from_spec(REMOTE_SPEC)
 REMOTE_SPEC.loader.exec_module(remote)
 
 
+class PhaseScheduleTests(unittest.TestCase):
+    def test_exact_ramp_and_mobility_allocations_are_preserved_in_order(self):
+        ramp = runner.parse_phase_schedule(
+            "2:1:1,8:4:4,16:8:8,32:16:16,50:25:25,32:16:16,16:8:8,8:4:4,2:1:1"
+        )
+        mobility = runner.parse_phase_schedule(
+            "16:14:2,16:12:4,16:10:6,16:8:8,16:6:10,16:4:12,16:2:14"
+        )
+        self.assertEqual([p["workload_ue"] for p in ramp], [2, 8, 16, 32, 50, 32, 16, 8, 2])
+        self.assertEqual(
+            [(p["gnb2_ues"], p["gnb3_ues"]) for p in mobility],
+            [(14, 2), (12, 4), (10, 6), (8, 8), (6, 10), (4, 12), (2, 14)],
+        )
+        self.assertEqual([p["phase"] for p in mobility], [f"phase_{i:02d}" for i in range(1, 8)])
+
+    def test_invalid_or_inconsistent_allocations_fail_closed(self):
+        for schedule in ("", "16:14", "16:14:1", "0:0:0", "16:-1:17", "bad"):
+            with self.subTest(schedule=schedule), self.assertRaises(ValueError):
+                runner.parse_phase_schedule(schedule)
+
 class WorkerTerminalTests(unittest.TestCase):
     def run_worker_case(self, returncode, polls, *, marker=None, signum=None,
                         deadline=1000, force_kill=False, missing_process=False):

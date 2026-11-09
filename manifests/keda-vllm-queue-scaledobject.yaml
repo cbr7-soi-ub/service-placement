@@ -27,5 +27,5 @@ spec:
       metadata:
         serverAddress: http://placement-prometheus.placement.svc:9090
         query: sum(vllm:num_requests_waiting{pod=~"vllm-edge-inference-.*"})
-        threshold: "5"
+        threshold: "6"
         ignoreNullValues: "false"

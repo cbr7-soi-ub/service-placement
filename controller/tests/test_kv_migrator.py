@@ -548,6 +548,7 @@ class TestK8sKVOrchestration(unittest.TestCase):
 
     def test_live_mode_migrate_deployment_with_kv_orchestration(self) -> None:
         mock_apps_v1 = MagicMock()
+        mock_apps_v1.read_namespaced_deployment.return_value.spec.template.spec.readiness_gates = None
         mock_core_v1 = MagicMock()
 
         src_pod = MagicMock()
@@ -684,6 +685,7 @@ class TestK8sKVOrchestration(unittest.TestCase):
         current_dep = MagicMock()
         current_dep.spec.replicas = 1
         current_dep.spec.template.spec.node_selector = {"hardware-type": "gpu", "site": "core"}
+        current_dep.spec.template.spec.readiness_gates = None
         mock_apps_v1.read_namespaced_deployment.return_value = current_dep
 
         src_pod = MagicMock()

@@ -163,3 +163,59 @@ def patch_deployment(apps: Any, path: str, namespace: str, name: str, body: dict
                       committed_at=time.time())
         _write(journal, record)
         return response
+
+
+def adopt_replica_count(apps: Any, path: str, namespace: str, name: str) -> dict:
+    """Record replica-count drift after the prior autoscaler is verified stopped.
+
+    Callers must establish exclusive writer ownership before adoption. Any other
+    Deployment-spec change is rejected.
+    """
+    with _locked_journal(path, initialize=False) as journal:
+        record = _read_record(journal, namespace, name)
+        current = apps.read_namespaced_deployment(
+            name=name, namespace=namespace, _preload_content=False)
+        uid, resource_version, spec = _deployment(current, namespace, name)
+        prior = record['spec']
+        if uid != record['uid']:
+            raise DeploymentJournalError('Deployment UID changed before replica adoption')
+        if (not isinstance(spec.get('replicas'), int) or isinstance(spec.get('replicas'), bool)
+                or not isinstance(prior.get('replicas'), int)
+                or {k: v for k, v in spec.items() if k != 'replicas'}
+                != {k: v for k, v in prior.items() if k != 'replicas'}):
+            raise DeploymentJournalError('non-replica Deployment drift blocks adoption')
+        record.update(spec=spec, resource_version=resource_version,
+                      adopted_at=time.time())
+        _write(journal, record)
+        return record
+
+
+def restore_deployment(apps: Any, path: str, namespace: str, name: str) -> Any:
+    """Restore the initial spec only while UID and last owned spec still match."""
+    with _locked_journal(path, initialize=False) as journal:
+        record = _read_record(journal, namespace, name)
+        current = apps.read_namespaced_deployment(
+            name=name, namespace=namespace, _preload_content=False)
+        uid, resource_version, spec = _deployment(current, namespace, name)
+        if uid != record['uid'] or spec != record['spec']:
+            raise DeploymentJournalError('Deployment no longer matches owned spec or UID')
+        patch = [
+            {'op': 'test', 'path': '/metadata/uid', 'value': uid},
+            {'op': 'test', 'path': '/metadata/resourceVersion', 'value': resource_version},
+            {'op': 'test', 'path': '/spec', 'value': copy.deepcopy(spec)},
+            {'op': 'replace', 'path': '/spec', 'value': copy.deepcopy(record['initial_spec'])},
+        ]
+        record = {**record, 'state': 'pending', 'request': copy.deepcopy(patch),
+                  'precondition_resource_version': resource_version,
+                  'restore_pending_at': time.time()}
+        _write(journal, record)
+        response = apps.patch_namespaced_deployment(
+            name=name, namespace=namespace, body=patch,
+            _preload_content=False)
+        result_uid, result_version, result_spec = _deployment(response, namespace, name)
+        if result_uid != uid or result_spec != record['initial_spec']:
+            raise DeploymentJournalError('restore response did not match captured identity and spec')
+        record.update(state='committed', spec=result_spec,
+                      resource_version=result_version, restored_at=time.time())
+        _write(journal, record)
+        return response

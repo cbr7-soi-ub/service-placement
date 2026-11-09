@@ -1709,6 +1709,28 @@ def check_phase_coverage(resource_gate: dict[str, Any] | None,
 
 
 
+def parse_phase_schedule(value: str) -> list[dict[str, Any]]:
+    """Parse exact ordered UE allocations as total:gnb2:gnb3 entries."""
+    phases = []
+    for index, entry in enumerate(value.split(","), start=1):
+        fields = [field.strip() for field in entry.split(":")]
+        if len(fields) != 3 or any(not field.isdecimal() for field in fields):
+            raise ValueError("phase schedule entries must be total:gnb2:gnb3")
+        total, gnb2, gnb3 = map(int, fields)
+        if total < 1 or gnb2 + gnb3 != total:
+            raise ValueError("phase schedule counts must be nonnegative and sum to total UEs")
+        phases.append({
+            "phase": f"phase_{index:02d}",
+            "workload_ue": total,
+            "gnb2_ues": gnb2,
+            "gnb3_ues": gnb3,
+            "split_str": f"{gnb2}:{gnb3}",
+            "exact_counts": True,
+        })
+    if not phases:
+        raise ValueError("phase schedule must contain at least one phase")
+    return phases
+
 async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecycle | None = None) -> None:
     """Execute complete benchmark suite across configured workloads and mobility phases."""
 
@@ -1742,14 +1764,20 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
     if getattr(args, "allow_tun_fallback", False):
         raise ValueError("--allow-tun-fallback is unsafe and no longer supported")
 
-    # Workload parsing
-    workloads = [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+    # Workload parsing and optional exact per-phase allocation.
+    scheduled_phases = parse_phase_schedule(args.phase_schedule) if args.phase_schedule else None
+    workloads = (
+        [phase["workload_ue"] for phase in scheduled_phases]
+        if scheduled_phases
+        else [int(w.strip()) for w in args.workloads.split(",") if w.strip()]
+    )
     if not workloads or any(w <= 0 for w in workloads) or args.phase_duration <= 0:
         raise ValueError("Positive workloads and phase duration are required")
 
-    # Phases to execute
-    if args.split:
-        # User specified a fixed single split (e.g. 50:50)
+    if scheduled_phases:
+        phases_to_run = [{"phase": "scheduled", "gnb2_pct": 50,
+                          "gnb3_pct": 50, "split_str": "scheduled"}]
+    elif args.split:
         try:
             p2_str, p3_str = args.split.split(":")
             p2_pct, p3_pct = int(p2_str), int(p3_str)
@@ -1759,10 +1787,8 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
         except Exception:
             raise ValueError(f"Invalid split format '{args.split}'; expected 'GNB2:GNB3' (e.g. '50:50')")
     elif args.calibrate:
-        # Calibration mode defaults to 50:50 split
         phases_to_run = [{"phase": "calib_50_50", "gnb2_pct": 50, "gnb3_pct": 50, "split_str": "50:50"}]
     else:
-        # Standard mobility traffic splits (t1 -> t4)
         phases_to_run = MOBILITY_PHASES
 
     # Resolve TUN interfaces if auto-detection enabled
@@ -1777,7 +1803,11 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
     logger.info("5G MEC UNIFIED BENCHMARK HARNESS")
     logger.info("Mode             : %s", args.mode.upper())
     logger.info("Workload(s)      : %s concurrent UEs", workloads)
-    logger.info("Phase(s)         : %s", [p["split_str"] for p in phases_to_run])
+    phase_labels = (
+        [phase["split_str"] for phase in scheduled_phases]
+        if scheduled_phases else [phase["split_str"] for phase in phases_to_run]
+    )
+    logger.info("Phase(s)         : %s", phase_labels)
     logger.info("Phase Duration   : %.1f seconds", args.phase_duration)
     logger.info("Multi-Turn Eval  : %s", args.multi_turn)
     logger.info("Target SLO       : %.0f ms", args.slo_threshold_ms)
@@ -1838,7 +1868,7 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
         await asyncio.sleep(2.0)
 
     for w_idx, wl in enumerate(workloads):
-        if w_idx > 0 and args.ramp_up_wait > 0:
+        if w_idx > 0 and not scheduled_phases and args.ramp_up_wait > 0:
             print("\n" + "=" * 90)
             print(f"  RAMP-UP COOLDOWN: Resting {args.ramp_up_wait:.1f}s before advancing to {wl} UEs...")
             print("  (Allows cluster queues to clear and new pods to deploy/stabilize)")
@@ -1848,7 +1878,10 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                 if not await wait_for_endpoints_ready(pre_targets, model=args.model, timeout_sec=args.wait_ready_sec, record_path=jsonl_requests_path):
                     raise RuntimeError("Required inference endpoints failed readiness after cooldown")
 
-        for p_info in phases_to_run:
+        for phase_info in phases_to_run:
+            p_info = scheduled_phases[w_idx] if scheduled_phases else phase_info
+            if scheduled_phases and p_info["workload_ue"] != wl:
+                raise RuntimeError("scheduled workload sequence is inconsistent")
             split_str = p_info["split_str"]
             p_name = p_info["phase"]
 
@@ -1867,12 +1900,19 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
             if args.auto_switch_ues:
                 if lifecycle is None:
                     raise RuntimeError("Owned UE lifecycle is required for auto-switch")
-                gnb2_tuns, gnb3_tuns = lifecycle.switch(wl, split_str)
+                if p_info.get("exact_counts"):
+                    gnb2_tuns, gnb3_tuns = lifecycle.switch_counts(
+                        wl, p_info["gnb2_ues"], p_info["gnb3_ues"])
+                else:
+                    gnb2_tuns, gnb3_tuns = lifecycle.switch(wl, split_str)
 
-            # Partition UEs between gnb-2 and gnb-3 matching Bash integer floor division
-            gnb2_ues = int(wl * p_info["gnb2_pct"] // 100)
-            gnb3_ues = wl - gnb2_ues
-            if p_info["gnb2_pct"] == 50 and gnb2_ues != gnb3_ues:
+            # Exact schedules retain integer UE counts; percentage schedules use floor division.
+            if p_info.get("exact_counts"):
+                gnb2_ues, gnb3_ues = p_info["gnb2_ues"], p_info["gnb3_ues"]
+            else:
+                gnb2_ues = int(wl * p_info["gnb2_pct"] // 100)
+                gnb3_ues = wl - gnb2_ues
+            if p_info.get("gnb2_pct") == 50 and gnb2_ues != gnb3_ues:
                 raise ValueError("A 50:50 phase requires an even UE population")
             append_durable_jsonl(checkpoint_path, {
                 "event": "phase_preflight", "timestamp": time.time(), "phase": p_name,
@@ -2268,11 +2308,14 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
             save_summary_csv(csv_summary_path, [phase_stats], append=True)
             append_durable_jsonl(checkpoint_path, {"event": "phase_completed", "timestamp": time.time(), **phase_stats})
 
-            # Phase Cooldown
-            if args.cooldown > 0 and p_info != phases_to_run[-1]:
+
+            has_next_phase = (
+                w_idx < len(workloads) - 1
+                or (not scheduled_phases and p_info != phases_to_run[-1])
+            )
+            if args.cooldown > 0 and has_next_phase:
                 logger.info("Phase cooldown: resting %.1f seconds...", args.cooldown)
                 await asyncio.sleep(args.cooldown)
-
     # Calibration Evaluation (if requested)
     calibration_analysis = None
     if args.calibrate:
@@ -2359,6 +2402,10 @@ def parse_args() -> argparse.Namespace:
         help="Rest / stabilization wait time in seconds between UE workloads during ramp-up (default: 90.0)",
     )
 
+    parser.add_argument(
+        "--phase-schedule",
+        help="Exact ordered phases as comma-separated total:gnb2:gnb3 UE counts",
+    )
     # Phase & Calibration
     parser.add_argument(
         "--split",

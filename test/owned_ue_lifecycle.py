@@ -14,10 +14,28 @@ from pathlib import Path
 import re
 import shutil
 import select
+import stat
 import signal
 import subprocess
 import sys
 import time
+
+def _subscriber_lock():
+    """Open the existing lock read-only, including under fs.protected_regular."""
+    path = '/tmp/benchmark-owned-ue.lock'
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(path, flags)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise RuntimeError('subscriber lock is not a regular file')
+    return os.fdopen(fd, 'r')
+
 
 
 class OwnedUELifecycle:
@@ -26,7 +44,7 @@ class OwnedUELifecycle:
             raise RuntimeError("owned UE lifecycle requires a root worker")
         self.state_dir = state_dir
         state_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
-        self.lock = open('/tmp/benchmark-owned-ue.lock', 'a+')
+        self.lock = _subscriber_lock()
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -85,18 +103,24 @@ class OwnedUELifecycle:
         raise RuntimeError('nr-ue binary not found; set UERANSIM_BIN')
 
     def switch(self, workload: int, split: str):
-        self.stop()
-        if not 1 <= workload <= 50:
-            raise ValueError('owned subscriber pool supports 1..50 UEs')
         parts = split.split(':')
         if len(parts) != 2 or any(not p.isdecimal() for p in parts):
             raise ValueError('invalid UE split')
         p2, p3 = map(int, parts)
         if p2 + p3 != 100:
             raise ValueError('invalid UE split')
-        n2 = workload * p2 // 100
         if p2 == 50 and workload % 2:
             raise ValueError('50:50 requires an even UE population')
+        n2 = workload * p2 // 100
+        return self.switch_counts(workload, n2, workload - n2)
+
+    def switch_counts(self, workload: int, gnb2_ues: int, gnb3_ues: int):
+        self.stop()
+        if not 1 <= workload <= 50:
+            raise ValueError('owned subscriber pool supports 1..50 UEs')
+        if min(gnb2_ues, gnb3_ues) < 0 or gnb2_ues + gnb3_ues != workload:
+            raise ValueError('exact UE allocations must be nonnegative and sum to workload')
+        n2 = gnb2_ues
         if self._other_ues():
             raise RuntimeError('existing nr-ue process: subscriber ownership cannot be established')
         before = json.loads(self._ip('addr', 'show'))
@@ -440,7 +464,7 @@ def recover_owned_ues(out: Path, deadline=None):
     _remaining(deadline)
     if os.geteuid() != 0:
         raise RuntimeError('owned UE recovery requires root')
-    with open('/tmp/benchmark-owned-ue.lock', 'a+') as lock:
+    with _subscriber_lock() as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:

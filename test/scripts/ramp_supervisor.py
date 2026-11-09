@@ -57,7 +57,10 @@ def process_identity(pid: int) -> dict:
 
 def matches_identity(identity: dict) -> bool:
     try:
-        return process_identity(identity['pid']) == identity
+        if process_identity(identity['pid']) != identity:
+            return False
+        stat = Path(f"/proc/{identity['pid']}/stat").read_text()
+        return stat[stat.rfind(')') + 2:].split()[0] not in ('Z', 'X')
     except (FileNotFoundError, ProcessLookupError):
         return False
 
@@ -684,6 +687,50 @@ def owned_status(run: Path, condition: str, role: str, deadline: float) -> dict:
             'child_alive': matches_identity(worker['child_identity']),
             'monitor': monitor, 'monitor_alive': alive}
 
+def rescue_owned(run: Path, condition: str, role: str, deadline: float) -> dict:
+    """One-shot recovery after the independently pinned host monitor dies."""
+    out = _worker_path(run, condition)
+    with (out / 'ramp-monitor.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        worker = _read_owned_worker(out, condition, role, deadline)
+        launch = json.loads((out / 'ramp-monitor-launch.json').read_text())
+        process = json.loads((out / 'ramp-monitor-process.json').read_text())
+        path = out / 'ramp-monitor.json'
+        monitor = json.loads(path.read_text())
+        if (any(launch.get(key) != value or monitor.get(key) != value
+                for key, value in (('condition', condition), ('role', role), ('deadline', deadline)))
+                or monitor.get('state') != 'running'
+                or not isinstance(process.get('identity'), dict)
+                or process.get('pid') != process['identity'].get('pid')
+                or monitor.get('identity') != process['identity']
+                or monitor.get('worker_identity') != worker['identity']
+                or monitor.get('child_identity') != worker['child_identity']
+                or matches_identity(process['identity'])):
+            raise RuntimeError('dead monitor and acknowledged worker identities are not verified')
+        intent = out / 'ramp-monitor-rescue.json'
+        fd = os.open(intent, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump({'state': 'pending', 'monitor': monitor, 'started': time.time()}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        try:
+            drain = drain_owned_worker(out, worker)
+            monitor.update(state='failed', terminal_reason='monitor_died_rescued',
+                           drain=drain, ended=time.time())
+            durable_json(path, monitor)
+            result = {'state': 'verified', 'monitor': monitor}
+            durable_json(intent, result)
+            return result
+        except Exception as exc:
+            durable_json(intent, {'state': 'unverified', 'error': f'{type(exc).__name__}: {exc}',
+                                  'monitor': monitor, 'ended': time.time()})
+            raise
+
 
 def artifact_manifest(out: Path, condition: str, role: str, deadline: float) -> dict:
     """Hash a stopped worker's artifacts; refuse links and uncertain writers."""
@@ -742,7 +789,7 @@ def main() -> int:
     fixture = sub.add_parser('fixture-worker', help=argparse.SUPPRESS)
     fixture.add_argument('seconds', type=float)
     fixture.add_argument('exit_code', type=int)
-    for action in ('launch-monitor', 'monitor-worker', 'artifact-manifest', 'owned-status', 'stop-owned'):
+    for action in ('launch-monitor', 'monitor-worker', 'artifact-manifest', 'owned-status', 'stop-owned', 'rescue-owned'):
         command = sub.add_parser(action)
         command.add_argument('run')
         command.add_argument('condition')
@@ -786,6 +833,9 @@ def main() -> int:
         out = _worker_path(Path(args.run), args.condition)
         state = _read_owned_worker(out, args.condition, args.role, args.deadline)
         print(json.dumps({'stop_requested': request_owned_stop(out, state)}))
+        return 0
+    if args.action == 'rescue-owned':
+        print(json.dumps(rescue_owned(Path(args.run), args.condition, args.role, args.deadline), sort_keys=True))
         return 0
     if args.action == 'artifact-manifest':
         print(json.dumps(artifact_manifest(_worker_path(Path(args.run), args.condition),

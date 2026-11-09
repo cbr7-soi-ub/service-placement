@@ -391,6 +391,27 @@ class OwnedMonitorTests(unittest.TestCase):
             (self.out / 'ramp-monitor.json').write_text(json.dumps(monitor))
             with self.assertRaisesRegex(RuntimeError, 'launch identity'):
                 supervisor.owned_status(self.run, 'attempt', 'client', self.deadline)
+    def test_monitor_rescue_requires_dead_acknowledged_monitor_and_is_one_shot(self):
+        self.save()
+        monitor_identity = {'pid': 43212, 'start_ticks': 12, 'boot_id': 'boot'}
+        intent = {'condition': 'attempt', 'role': 'client', 'deadline': self.deadline}
+        (self.out / 'ramp-monitor-launch.json').write_text(json.dumps(intent))
+        (self.out / 'ramp-monitor-process.json').write_text(json.dumps(
+            {'pid': monitor_identity['pid'], 'identity': monitor_identity}))
+        monitor = {**intent, 'identity': monitor_identity, 'state': 'running',
+                   'worker_identity': self.identity, 'child_identity': self.child_identity}
+        (self.out / 'ramp-monitor.json').write_text(json.dumps(monitor))
+        with patch.object(supervisor, 'matches_identity', return_value=True):
+            with self.assertRaisesRegex(RuntimeError, 'dead monitor'):
+                supervisor.rescue_owned(self.run, 'attempt', 'client', self.deadline)
+        with patch.object(supervisor, 'matches_identity', return_value=False), \
+                patch.object(supervisor, 'drain_owned_worker', return_value={'state': 'verified'}):
+            result = supervisor.rescue_owned(self.run, 'attempt', 'client', self.deadline)
+            self.assertEqual(result['monitor']['drain']['state'], 'verified')
+            self.assertEqual(supervisor.owned_status(self.run, 'attempt', 'client', self.deadline)['monitor']['state'], 'failed')
+            with self.assertRaisesRegex(RuntimeError, 'dead monitor'):
+                supervisor.rescue_owned(self.run, 'attempt', 'client', self.deadline)
+
 
 
 if __name__ == '__main__':

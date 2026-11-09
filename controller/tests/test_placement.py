@@ -21,11 +21,14 @@ from engine.models import (
     ResourceVector,
     Workload,
 )
+from engine.policies.base import PolicyDecision
 from engine.pipeline import DecisionPipeline, TargetSelector
 from engine.scorers.resource_headroom_scorer import ResourceHeadroomScorer
 from engine.scorers.traffic_locality_scorer import TrafficLocalityScorer
+from telemetry.mobility_collector import MobilityMetricsSnapshot
+from telemetry.slo_collector import SLOMetricsSnapshot
 from main import build_default_controller
-from orchestrator.k8s_client import KubernetesPlacementClient
+from orchestrator.k8s_client import ActuationResult, KubernetesPlacementClient
 
 
 def make_test_cluster_nodes() -> list[Node]:
@@ -282,6 +285,60 @@ class TestResourceAwarePlacement(unittest.TestCase):
         assert result.selected_node is not None
         self.assertEqual(result.selected_node.name, "ran-mec-gnb-2")
 
+    def test_scaling_only_controller_ignores_placement_decision(self) -> None:
+        policy = MagicMock()
+        policy.evaluate.return_value = PolicyDecision(
+            policy_name="adaptive-guarded",
+            target_replicas=2,
+            current_replicas=1,
+            pending_replicas=0,
+            target_nodes=["ran-mec-edge-1"],
+            scale_direction="UP",
+            scale_reason="test scale-up",
+            placement_reason="would relocate",
+            latency_ratio=1.2,
+            estimated_mu_rps=3.8,
+            deschedule_nodes=["ran-mec-gnb-2"],
+        )
+        settings = ControllerSettings(
+            kubernetes=KubernetesSettings(default_namespace="services", dry_run=True)
+        )
+        controller = build_default_controller(
+            settings=settings,
+            mock_nodes=self.nodes,
+            policy=policy,
+            scaling_only=True,
+        )
+        controller._slo_collector = MagicMock(collect=MagicMock(return_value=SLOMetricsSnapshot()))
+        controller._mobility_collector = MagicMock(
+            collect=MagicMock(return_value=MobilityMetricsSnapshot())
+        )
+        k8s_client = MagicMock()
+        k8s_client.get_deployment_replica_status.return_value = (1, 0, 1)
+        k8s_client.get_deployment_pod_nodes.return_value = ["ran-mec-gnb-2"]
+        k8s_client.patch_replica_count.return_value = ActuationResult(
+            success=True,
+            workload_name=self.workload.name,
+            namespace=self.workload.namespace,
+            target_node="",
+            mechanism="replica-only-scaling",
+            dry_run=True,
+            message="dry run",
+        )
+        controller._k8s_client = k8s_client
+
+        _, actuation = controller.reconcile_once(self.workload)
+
+        self.assertIsNotNone(actuation)
+        k8s_client.patch_replica_count.assert_called_once_with(
+            workload=self.workload,
+            target_replicas=2,
+        )
+        k8s_client.actuate_policy_decision.assert_not_called()
+        self.assertEqual(
+            k8s_client.get_deployment_pod_nodes.return_value, ["ran-mec-gnb-2"]
+        )
+
     def test_end_to_end_controller_and_k8s_client_actuation(self) -> None:
         """Verify MECPlacementController invokes KubernetesPlacementClient on placement."""
         mock_apps_v1 = MagicMock()
@@ -369,6 +426,28 @@ class TestResourceAwarePlacement(unittest.TestCase):
             created_body["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"],
             "ran-mec-edge-1",
         )
+
+    def test_replica_only_patch_changes_only_spec_replicas(self) -> None:
+        mock_apps_v1 = MagicMock()
+        mock_core_v1 = MagicMock()
+        k8s = KubernetesPlacementClient(
+            settings=KubernetesSettings(default_namespace="services", dry_run=False),
+            apps_v1=mock_apps_v1,
+            core_v1=mock_core_v1,
+        )
+
+        result = k8s.patch_replica_count(self.workload, target_replicas=2)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.mechanism, "replica-only-scaling")
+        mock_apps_v1.patch_namespaced_deployment.assert_called_once_with(
+            name="vllm-edge-inference",
+            namespace="services",
+            body={"spec": {"replicas": 2}},
+        )
+        mock_apps_v1.read_namespaced_deployment.assert_not_called()
+        mock_core_v1.delete_namespaced_pod.assert_not_called()
+
 
     def test_deschedule_worst_pod_annotates_and_deletes_pod(self) -> None:
         """deschedule_worst_pod must annotate lowest-cost deletion annotation and delete pod on worst node."""

@@ -54,12 +54,14 @@ class MECPlacementController:
         policy: BasePolicy | None = None,
         slo_collector: MetricCollector[SLOMetricsSnapshot] | None = None,
         mobility_collector: MetricCollector[MobilityMetricsSnapshot] | None = None,
+        scaling_only: bool = False,
     ) -> None:
         self._settings = settings
         self._node_collector = node_collector
         self._pipeline = pipeline
         self._k8s_client = k8s_client
         self._policy = policy
+        self._scaling_only = scaling_only
         self._slo_collector = slo_collector or SLOCollector(settings=settings.prometheus)
         self._mobility_collector = mobility_collector or MobilityCollector(
             settings=settings.prometheus
@@ -113,11 +115,16 @@ class MECPlacementController:
             cold_start = desired_reps == 0 and policy_decision.target_replicas > 0
             replicas_mismatched = desired_reps != policy_decision.target_replicas
             placement_needed = (
-                bool(policy_decision.target_nodes)
+                not self._scaling_only
+                and bool(policy_decision.target_nodes)
                 and set(actual_pod_nodes) != set(policy_decision.target_nodes)
                 and pending_reps == 0
             )
-            deschedule_needed = bool(policy_decision.deschedule_nodes) and pending_reps == 0
+            deschedule_needed = (
+                not self._scaling_only
+                and bool(policy_decision.deschedule_nodes)
+                and pending_reps == 0
+            )
             mutation_needed = (
                 scale_needed
                 or cold_start
@@ -138,14 +145,20 @@ class MECPlacementController:
                 )
 
             if mutation_needed:
-                actuation = self._k8s_client.actuate_policy_decision(
-                    workload=workload,
-                    target_replicas=policy_decision.target_replicas,
-                    target_nodes=policy_decision.target_nodes,
-                    scale_direction=policy_decision.scale_direction,
-                    deschedule_nodes=policy_decision.deschedule_nodes,
-                    node_scores=policy_decision.node_scores,
-                )
+                if self._scaling_only:
+                    actuation = self._k8s_client.patch_replica_count(
+                        workload=workload,
+                        target_replicas=policy_decision.target_replicas,
+                    )
+                else:
+                    actuation = self._k8s_client.actuate_policy_decision(
+                        workload=workload,
+                        target_replicas=policy_decision.target_replicas,
+                        target_nodes=policy_decision.target_nodes,
+                        scale_direction=policy_decision.scale_direction,
+                        deschedule_nodes=policy_decision.deschedule_nodes,
+                        node_scores=policy_decision.node_scores,
+                    )
                 if print_summary and actuation is not None:
                     print_actuation_outcome(actuation)
             else:
@@ -491,8 +504,9 @@ def build_default_controller(
     mock_nodes: list[Node] | None = None,
     policy: BasePolicy | None = None,
     metric_mode: str = "rtt",
+    scaling_only: bool = False,
 ) -> MECPlacementController:
-    """Factory wiring all modular components via dependency injection."""
+    """Wire controller dependencies; scaling_only suppresses placement actuation."""
     cfg = settings or ControllerSettings(metric_mode=metric_mode)
     active_metric = getattr(cfg, "metric_mode", metric_mode)
 
@@ -545,6 +559,7 @@ def build_default_controller(
         policy=policy,
         slo_collector=slo_collector,
         mobility_collector=mobility_collector,
+        scaling_only=scaling_only,
     )
 
 
@@ -1125,11 +1140,20 @@ def parse_args() -> argparse.Namespace:
         default=6.0,
         help="Calibrated safe in-flight concurrency per replica before proactive scale-up (default: 6.0)",
     )
+    parser.add_argument(
+        "--scaling-only",
+        action="store_true",
+        help="For --policy adaptive, actuate only Deployment replica count; leave placement to Kubernetes",
+    )
     args = parser.parse_args()
     if args.policy == "concurrency" and args.concurrency_n_safe is None:
         parser.error("--policy concurrency requires a calibrated --concurrency-n-safe")
     if args.policy == "concurrency" and (args.deployment != "vllm-edge-inference" or args.namespace != "services"):
         parser.error("concurrency demand discovery currently supports only services/vllm-edge-inference")
+    if args.scaling_only and args.policy != "adaptive":
+        parser.error("--scaling-only requires --policy adaptive")
+    if args.scaling_only and args.deschedule:
+        parser.error("--scaling-only cannot be combined with --deschedule")
     return args
 
 
@@ -1241,7 +1265,12 @@ def main() -> None:
     elif args.policy == "pipeline_only":
         policy = None
 
-    controller = build_default_controller(settings=settings, policy=policy, metric_mode=metric_mode)
+    controller = build_default_controller(
+        settings=settings,
+        policy=policy,
+        metric_mode=metric_mode,
+        scaling_only=args.scaling_only,
+    )
 
     if args.deschedule:
         logger.info("Executing on-demand descheduler run...")

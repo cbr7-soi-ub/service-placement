@@ -20,11 +20,11 @@ class WorkflowExercise(unittest.TestCase):
             before, owned = {'replicas': 1}, {'replicas': 2}
             snapshot = root / 'snapshot.json'
             snapshot.write_text(json.dumps({'kind': 'Deployment', 'metadata': {
-                'name': 'vllm-edge-inference', 'namespace': 'services'}, 'spec': before}))
+                'name': 'vllm-edge-inference', 'namespace': 'services', 'uid': 'fixture-uid'}, 'spec': before}))
             capture = root / 'capture.json'
             capture.write_text(json.dumps({'context': 'fixture', 'uid': 'fixture-uid',
                 'snapshot_sha256': hashlib.sha256(snapshot.read_bytes()).hexdigest(),
-                'pre_run_spec': before}))
+                'snapshot_path': str(snapshot), 'pre_run_spec': before}))
             journal = root / 'journal.json'
             journal.write_text(json.dumps({'version': 1, 'state': 'committed',
                 'namespace': 'services', 'name': 'vllm-edge-inference', 'uid': 'fixture-uid',
@@ -61,7 +61,6 @@ class WorkflowExercise(unittest.TestCase):
                 return ''
 
             with mock.patch.object(ramp_cross_host, 'remote', side_effect=remote), \
-                 mock.patch.object(ramp_rollback, 'SNAPSHOT', snapshot), \
                  mock.patch.object(ramp_rollback, '_kubectl', side_effect=kubectl):
                 self.assertEqual(ramp_cross_host.supervise(root), 0)
             self.assertEqual(json.loads((root / 'workflow.json').read_text())['rollback'], 'verified')

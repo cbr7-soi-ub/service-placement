@@ -184,11 +184,13 @@ PYTHONPATH=5g-placement-controller/controller python3 5g-placement-controller/co
 
 This baseline uses KEDA's Prometheus scaler and generated HPA to scale
 `services/vllm-edge-inference` from the aggregate vLLM waiting queue. It uses
-one query result (`sum(...)`), threshold 5 requests per replica, 1–3 replicas,
-and a 180-second HPA scale-down stabilization window. HPA metric refresh uses
-the cluster controller's configured sync period; the ScaledObject does not
-configure scale-to-zero polling or cooldown. The threshold is not a universal
-capacity guarantee.
+one query result (`sum(...)`), threshold 6 waiting requests per replica,
+1–3 replicas, and a 180-second HPA scale-down stabilization window. HPA metric
+refresh uses the cluster controller's configured sync period; the ScaledObject
+does not configure scale-to-zero polling or cooldown. The threshold is not a
+capacity guarantee. It counts queued requests, not requests already running in
+the model; a target of six queued requests per replica does not mean six total
+in-flight requests per replica are guaranteed before scale-out.
 
 KEDA v2.21.0 is installed in the target cluster from the [official release manifest](https://github.com/kedacore/keda/releases/tag/v2.21.0), applied server-side because the `scaledjobs` CRD exceeds client-side apply annotation limits. Its three Deployments are pinned to `core-5g` (`node-role.kubernetes.io/control-plane=true`) to keep the operator off GPU experiment nodes. Operator installation is separate from creating the ScaledObject; see the [unified execution runbook](../test/runbooks/RUNBOOK_UNIFIED_EXECUTION.md) for applying/removing the queue baseline without overlapping replica writers.
 

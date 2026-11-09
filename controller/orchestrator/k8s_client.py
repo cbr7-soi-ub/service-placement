@@ -636,6 +636,9 @@ class KubernetesPlacementClient:
                 target_node=target_node,
                 namespace=ns,
             )
+        original_node_selector: dict[str, Any] | None = None
+        original_readiness_gates: list[dict[str, str]] | None = None
+        migration_started = False
 
         try:
             # 1. Discover current active pod on source_node
@@ -703,7 +706,7 @@ class KubernetesPlacementClient:
                         sessions=sessions,
                     )
 
-            original_node_selector: dict[str, Any] | None = None
+            # Preserve all existing readiness gates, including campaign traffic gates.
             try:
                 curr_dep = self._apps_v1.read_namespaced_deployment(
                     name=deployment_name, namespace=ns
@@ -718,8 +721,27 @@ class KubernetesPlacementClient:
                 )
                 if isinstance(raw_sel, dict):
                     original_node_selector = dict(raw_sel)
+                raw_gates = getattr(raw_tmpl_spec, "readiness_gates", None) if raw_tmpl_spec else None
+                if raw_gates is None:
+                    original_readiness_gates = []
+                elif isinstance(raw_gates, list):
+                    original_readiness_gates = []
+                    for gate in raw_gates:
+                        condition = (gate.get("conditionType") if isinstance(gate, dict)
+                                     else getattr(gate, "condition_type", None))
+                        if not isinstance(condition, str) or not condition:
+                            raise ValueError("invalid existing pod readiness gate")
+                        original_readiness_gates.append({"conditionType": condition})
+                else:
+                    raise ValueError("invalid existing pod readiness gates")
             except Exception as read_exc:
-                logger.debug("Could not read original nodeSelector before migration: %s", read_exc)
+                msg = f"Cannot capture source placement and readiness gates before migration: {read_exc}"
+                logger.error(msg)
+                return ActuationResult(
+                    success=False, workload_name=deployment_name, namespace=ns,
+                    target_node=target_node, mechanism="lmcache-kv-migration",
+                    dry_run=False, message=msg,
+                )
 
             # Compute dynamic responsive timeouts based on source pod L1 cache size
             hold_seconds, verify_timeout = self._kv_migrator.compute_responsive_timeouts(
@@ -761,14 +783,17 @@ class KubernetesPlacementClient:
                                 "site": None,
                                 self._settings.node_selector_key: target_node,
                             },
-                            "readinessGates": [
-                                {"conditionType": "services.5g-placement.io/kv-ready"}
-                            ],
+                            "readinessGates": original_readiness_gates + (
+                                [] if any(g["conditionType"] == "services.5g-placement.io/kv-ready"
+                                          for g in original_readiness_gates)
+                                else [{"conditionType": "services.5g-placement.io/kv-ready"}]
+                            ),
                         }
                     },
                 }
             }
 
+            migration_started = True
             self._patch_deployment(
                 name=deployment_name,
                 namespace=ns,
@@ -873,7 +898,7 @@ class KubernetesPlacementClient:
                             "template": {
                                 "spec": {
                                     "nodeSelector": revert_selector,
-                                    "readinessGates": [],
+                                    "readinessGates": original_readiness_gates,
                                 }
                             },
                         }
@@ -993,7 +1018,7 @@ class KubernetesPlacementClient:
                             "template": {
                                 "spec": {
                                     "nodeSelector": revert_selector,
-                                    "readinessGates": [],
+                                    "readinessGates": original_readiness_gates,
                                 }
                             },
                         }
@@ -1089,7 +1114,7 @@ class KubernetesPlacementClient:
                             "template": {
                                 "spec": {
                                     "nodeSelector": revert_selector,
-                                    "readinessGates": [],
+                                    "readinessGates": original_readiness_gates,
                                 }
                             },
                         }
@@ -1259,6 +1284,12 @@ class KubernetesPlacementClient:
         except Exception as exc:
             msg = f"Unexpected error during KV migration of '{ns}/{deployment_name}': {exc}"
             logger.error(msg)
+            if not migration_started:
+                return ActuationResult(
+                    success=False, workload_name=deployment_name, namespace=ns,
+                    target_node=target_node, mechanism="lmcache-kv-migration",
+                    dry_run=False, message=msg,
+                )
             try:
                 revert_sel = (
                     original_node_selector
@@ -1286,7 +1317,7 @@ class KubernetesPlacementClient:
                             "template": {
                                 "spec": {
                                     "nodeSelector": revert_sel,
-                                    "readinessGates": [],
+                                    "readinessGates": original_readiness_gates,
                                 }
                             },
                         }
@@ -1590,6 +1621,55 @@ class KubernetesPlacementClient:
                 namespace=ns,
                 target_node="",
                 mechanism="descheduler-pod-eviction",
+                dry_run=False,
+                message=msg,
+            )
+
+    def patch_replica_count(
+        self, workload: Workload, target_replicas: int
+    ) -> ActuationResult:
+        """Patch only Deployment spec.replicas; never alter pod placement or evict pods."""
+        ns = workload.namespace
+        name = workload.name
+        body = {"spec": {"replicas": target_replicas}}
+        if self._settings.dry_run or not self._connected or self._apps_v1 is None:
+            msg = (
+                f"[DRY-RUN] Replica-only scaling for '{ns}/{name}': "
+                f"spec.replicas={target_replicas}"
+            )
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=name,
+                namespace=ns,
+                target_node="",
+                mechanism="replica-only-scaling",
+                dry_run=True,
+                message=msg,
+            )
+
+        try:
+            self._patch_deployment(name=name, namespace=ns, body=body)
+            msg = f"Patched '{ns}/{name}' spec.replicas={target_replicas} (replica-only scaling)."
+            logger.info(msg)
+            return ActuationResult(
+                success=True,
+                workload_name=name,
+                namespace=ns,
+                target_node="",
+                mechanism="replica-only-scaling",
+                dry_run=False,
+                message=msg,
+            )
+        except Exception as exc:
+            msg = f"Failed replica-only patch for '{ns}/{name}': {exc}"
+            logger.error(msg)
+            return ActuationResult(
+                success=False,
+                workload_name=name,
+                namespace=ns,
+                target_node="",
+                mechanism="replica-only-scaling",
                 dry_run=False,
                 message=msg,
             )

@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 
 from config.settings import KubernetesSettings
 from orchestrator.deployment_journal import (
-    DeploymentJournalError, initialize_deployment, patch_deployment,
+    DeploymentJournalError, adopt_replica_count, initialize_deployment,
+    patch_deployment, restore_deployment,
 )
 from orchestrator.k8s_client import KubernetesPlacementClient
 
@@ -134,6 +135,44 @@ class DeploymentJournalTests(unittest.TestCase):
             body={'metadata': {'uid': 'uid-1', 'resourceVersion': '1'},
                   'spec': {'replicas': 2}})
         self.assertTrue(Path(str(self.path) + '.lock').exists())
+
+    def test_replica_adoption_allows_only_replica_drift(self):
+        self.apps.read_namespaced_deployment.return_value = raw(
+            deployment({'replicas': 3, 'futureField': {'x': 1}}, version='4'))
+        record = adopt_replica_count(self.apps, str(self.path), NAMESPACE, NAME)
+        self.assertEqual(record['spec']['replicas'], 3)
+        self.assertEqual(record['initial_spec'], deployment()['spec'])
+        self.apps.read_namespaced_deployment.return_value = raw(
+            deployment({'replicas': 3, 'futureField': {'x': 2}}, version='5'))
+        with self.assertRaisesRegex(DeploymentJournalError, 'non-replica'):
+            adopt_replica_count(self.apps, str(self.path), NAMESPACE, NAME)
+
+    def test_restore_requires_exact_last_owned_spec_and_restores_baseline(self):
+        self.mutate()
+        current_spec = self.record()['spec']
+        self.apps.read_namespaced_deployment.return_value = raw(
+            deployment(current_spec, version='2'))
+        self.apps.patch_namespaced_deployment.return_value = raw(
+            deployment(deployment()['spec'], version='3'))
+        restore_deployment(self.apps, str(self.path), NAMESPACE, NAME)
+        self.assertEqual(self.record()['spec'], deployment()['spec'])
+        self.assertEqual(self.record()['initial_spec'], deployment()['spec'])
+        self.apps.patch_namespaced_deployment.assert_called_with(
+            name=NAME, namespace=NAMESPACE, _preload_content=False,
+            body=[{'op': 'test', 'path': '/metadata/uid', 'value': 'uid-1'},
+                  {'op': 'test', 'path': '/metadata/resourceVersion', 'value': '2'},
+                  {'op': 'test', 'path': '/spec', 'value': current_spec},
+                  {'op': 'replace', 'path': '/spec', 'value': deployment()['spec']}])
+
+    def test_restore_blocks_unowned_change_and_uid_replacement(self):
+        self.mutate()
+        owned = self.record()['spec']
+        for current in (deployment({**owned, 'replicas': 3}, version='3'),
+                        deployment(owned, uid='replacement', version='3')):
+            self.apps.read_namespaced_deployment.return_value = raw(current)
+            with self.assertRaisesRegex(DeploymentJournalError, 'no longer matches'):
+                restore_deployment(self.apps, str(self.path), NAMESPACE, NAME)
+        self.apps.patch_namespaced_deployment.assert_called_once()
 
     def test_sequential_mutations_keep_first_baseline(self):
         self.mutate()
@@ -303,6 +342,9 @@ class DeploymentJournalTests(unittest.TestCase):
         dst.status.conditions = [SimpleNamespace(type='Ready', status='True')]
         dep = MagicMock()
         dep.spec.template.spec.node_selector = {'site': 'source'}
+        dep.spec.template.spec.readiness_gates = [
+            SimpleNamespace(condition_type='services.5g-placement.io/tc-ready')
+        ]
         self.apps.read_namespaced_deployment.return_value = dep
         for mode in ('cutover', 'timeout', 'failure'):
             with self.subTest(mode=mode):
@@ -323,4 +365,12 @@ class DeploymentJournalTests(unittest.TestCase):
                                                    target_ready_timeout=0 if mode == 'timeout' else 1)
                 self.assertEqual(journal.call_count, 2)
                 self.assertEqual(journal.call_args_list[0].args[4]['spec']['minReadySeconds'], 1)
+                gates = journal.call_args_list[0].args[4]['spec']['template']['spec']['readinessGates']
+                self.assertEqual(gates, [
+                    {'conditionType': 'services.5g-placement.io/tc-ready'},
+                    {'conditionType': 'services.5g-placement.io/kv-ready'},
+                ])
+                if mode != 'cutover':
+                    restored_gates = journal.call_args_list[1].args[4]['spec']['template']['spec']['readinessGates']
+                    self.assertEqual(restored_gates, [{'conditionType': 'services.5g-placement.io/tc-ready'}])
                 self.assertEqual(journal.call_args_list[1].args[4]['spec']['minReadySeconds'], 0)

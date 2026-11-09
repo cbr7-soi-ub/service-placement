@@ -8,6 +8,18 @@
 >
 > **Grouped historical graphs:** [22 curated figures](results/overnight_20261104T155730Z_grouped/README.md); rebuild only when reproducing that archived campaign.
 
+## Exact ordered UE schedules
+
+`test/unified_benchmark_runner.py --phase-schedule TOTAL:GNB2:GNB3,...`
+executes integer UE allocations in order and records each as a distinct phase.
+With `--auto-switch-ues`, owned UEs are assigned by those exact counts rather
+than rounded percentages. For example, use
+`2:1:1,8:4:4,16:8:8,32:16:16,50:25:25,32:16:16,16:8:8,8:4:4,2:1:1`
+for the balanced ramp, or
+`16:14:2,16:12:4,16:10:6,16:8:8,16:6:10,16:4:12,16:2:14`
+for seven-phase mobility. `--cooldown` controls the wait between scheduled
+phases; set it explicitly for reproducible runs.
+
 ## Worker outcomes and adaptive parameters
 
 New `worker.json` terminal records retain the child's raw `returncode` and an explicit
@@ -45,6 +57,15 @@ to another boot. This is not an autonomous Deployment rollback guard.
 Controller workers may receive `--deployment-journal ABSOLUTE_PATH` together
 with `--kube-context CONTEXT`. These are passed as
 `CONTROLLER_DEPLOYMENT_JOURNAL` and `CONTROLLER_KUBE_CONTEXT` to the controller.
+The armed controller worker accepts `--scaling-only` only with
+`--role controller --policy adaptive`; it passes replica-only actuation to the
+controller. Client workers accept `--phase-schedule` with exact
+`total:gnb2:gnb3` entries. An armed `--policy keda_observer --kube-context
+CONTEXT` controller worker watches KEDA ownership and serving health without
+mutating Kubernetes. For a journaled Python controller, `--health-owner python`
+starts the same read-only ownership/health watchdog; an early watchdog exit
+stops and fails that worker. These workers do not themselves coordinate KEDA
+handoffs, network-delay rollback, or an autonomous campaign.
 On the controller/rollback host, `scripts/ramp_journal.py --capture CAPTURE
 --capture-sha256 SHA256 --journal ABSOLUTE_PATH` initializes the new journal
 read-only and requires its live UID and initial spec to match the pinned capture
@@ -63,10 +84,17 @@ source after the worker and monitor stop, rsync the condition directory, capture
 the manifest again, and run `verify-collection BEFORE_JSON AFTER_JSON LOCAL_DIR`
 on the destination. Both source manifests and every local hash must match.
 The supervisor's campaign command remains blocked; `rehearse` is a harmless
-local fixture, not a production campaign. A separate cross-host coordinator can
-drain already-armed workers and attempt the permitted Deployment restoration,
-but it does not launch workers or recover from the coordinator itself dying.
-Do not treat its existence as authorization for an unattended live campaign.
+local fixture, not a production campaign. `scripts/cross_host_guard.py launch
+DIRECTORY PLAN` launches an independently monitored cross-host coordinator.
+An armed client can require the matching local `guard.json` via
+`--cross-host-guard ABSOLUTE_PATH`; it stops when the guard or coordinator dies.
+After a coordinator crash, the guard requests identity-checked stops and may
+perform one host-monitor rescue followed by a single guarded rollback if both
+drains are verified. Unknown outcomes remain blocked and are never retried.
+The optional KEDA restore stage recreates a captured ScaledObject only after
+verified worker drain and Deployment restoration, using a one-shot create.
+These components do not cover the entire setup, network-delay cleanup, or an
+unattended multi-arm campaign. Do not treat them as a campaign launcher.
 `network-preflight OUTPUT --max-clock-bound-ms LIMIT` records read-only network
 inventory and clock evidence and exits nonzero when the network gate is blocked.
 It does not prove active UE attribution or establish campaign readiness.
@@ -84,11 +112,16 @@ The assessment remains blocked pending an end-to-end campaign and verified
 recovery path. It starts neither workers nor rollback.
 
 `scripts/ramp_cross_host.py launch NEW_DIRECTORY PLAN.json` detaches a
-coordinator on the controller/journal host. The plan has `condition`,
-`deadline` (worker Unix deadline), `drain_grace_seconds`, and two `hosts` entries
-(`host`, `role`, `run`, `script`), one each for `client` and `controller`.
-Each host's script is the absolute path to `ramp_supervisor.py`. Workers must
-use `overnight_remote.py spawn --armed` with the same condition, role and
+coordinator. The plan has `condition`, `deadline` (worker Unix deadline),
+`drain_grace_seconds`, and two `hosts` entries (`host`, `role`, `run`,
+`script`), one each for `client` and `controller`. Each script is the absolute
+path to `ramp_supervisor.py`. A host entry may set `"local": true` to inspect
+its worker locally instead of SSH.
+The client entry may set `"sudo": true` to run identity-checked status and
+stop commands with `sudo -n` when the UE monitor and worker are root-owned.
+The coordinator must still have independently verified noninteractive SSH and
+sudo access for the entire drain period. Workers must use
+`overnight_remote.py spawn --armed` with the same condition, role and
 deadline; the controller must also use the initialized deployment journal and
 explicit context described above. No unknown spawn or stop may be retried.
 An optional `rollback` object contains absolute `capture` and `journal` paths,
@@ -102,6 +135,27 @@ immutable drain evidence; `workflow.json` reports the combined outcome, and
 evidence, a dead coordinator, an unverified drain, a pending journal or an
 indeterminate patch is a blocker requiring inspection, not permission to retry.
 The coordinator does not modify Open5GS.
+
+When the coordinator runs on the client host, the rollback object additionally
+requires `remote_host`, `remote_script`, `remote_coordinator`, and
+`remote_result`: the controller host, an absolute rollback script, a fresh
+absolute path for pinned coordinator evidence, and a fresh result path. An
+optional absolute `remote_python` selects the interpreter. For a KEDA arm,
+use `keda_rollback.py`, the virtualenv interpreter, and the pre-captured
+`keda_uid`; the helper verifies drain and KEDA ownership, deletes the
+ScaledObject with UID/resourceVersion preconditions, adopts only replica drift
+into the Deployment journal, and restores the captured spec. Its one-shot
+handoff record is preserved on failure. Evidence transfer is exclusive and
+hash-checked; a failed or uncertain remote operation is never retried
+automatically. Synthetic cross-host drain and rollback and a local fake-API
+KEDA handoff exercise passed; the full campaign, network shaping, and health
+monitor still require end-to-end integration and live verification.
+
+An optional remote rollback intent may also supply `restart_script`,
+`restart_journal`, and `restart_context` for the `coordinator_restart.py`
+journal. After verified serving rollback, the coordinator restores the captured
+LMCache coordinator spec with UID/resourceVersion/spec preconditions; a pending
+or failed restore remains unverified and is never retried automatically.
 
 Adaptive `initial_mu_rps`, `n_knee_per_replica`, and `n_safe_per_replica` must be
 finite and positive, with `n_safe_per_replica <= n_knee_per_replica`. The safe

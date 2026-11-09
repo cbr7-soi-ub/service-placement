@@ -91,7 +91,7 @@ class OwnedLifecycleTests(unittest.TestCase):
              patch.object(OwnedUELifecycle, '_run') as run, \
              patch('owned_ue_lifecycle.subprocess.Popen', side_effect=launch), \
              patch('owned_ue_lifecycle.time.sleep'):
-            g2, g3 = self.ue.switch(2, '50:50')
+            g2, g3 = self.ue.switch_counts(2, 1, 1)
             self.assertEqual(g2, [{'iface': 'uesimtun0', 'ip': '10.63.1.101'}])
             self.assertEqual(g3, [{'iface': 'uesimtun1', 'ip': '10.64.1.102'}])
             self.ue.stop()
