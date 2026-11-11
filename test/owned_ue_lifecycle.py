@@ -68,7 +68,11 @@ class OwnedUELifecycle:
 
     @staticmethod
     def _run(*args, timeout=10):
-        subprocess.run(['ip', *args], check=True, capture_output=True, text=True, timeout=timeout)
+        try:
+            subprocess.run(['ip', *args], check=True, capture_output=True, text=True, timeout=timeout)
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or '').strip()
+            raise RuntimeError(f"ip {' '.join(args)} failed (exit {exc.returncode}): {err}") from exc
 
     @staticmethod
     def _other_ues():
@@ -91,6 +95,7 @@ class OwnedUELifecycle:
     def _binary(self):
         root = Path(__file__).resolve().parent
         candidates = [os.environ.get('UERANSIM_BIN'), str(root / 'build/nr-ue'),
+                      '/home/member/5g-ai-edge/ueransim/build/nr-ue',
                       str(root / '../../5g-ai-edge/ueransim/build/nr-ue'),
                       str(root / '../Open5GS-Testbed/ueransim/build/nr-ue'),
                       '/home/member/Open5GS-Testbed/ueransim/build/nr-ue',
@@ -156,8 +161,9 @@ class OwnedUELifecycle:
                 proc.stdin.write(b'1')
                 proc.stdin.close()
                 while True:
-                    if any(p.poll() is not None for p in self.processes):
-                        raise RuntimeError('owned nr-ue exited during registration')
+                    dead = [(idx + 1, p.pid, p.poll()) for idx, p in enumerate(self.processes) if p.poll() is not None]
+                    if dead:
+                        raise RuntimeError(f'owned nr-ue exited during registration: {dead}')
                     links = json.loads(self._ip('addr', 'show'))
                     observed = {}
                     for link in links:
@@ -187,7 +193,7 @@ class OwnedUELifecycle:
                 raise RuntimeError('owned UE registration incomplete')
             rules = json.loads(self._ip('rule', 'show'))
             routes = json.loads(self._ip('route', 'show', 'table', 'all'))
-            used = {str(r.get('table')) for r in rules + routes if r.get('table') is not None}
+            used = {str(r.get('table')) for r in rules + routes if isinstance(r, dict) and r.get('table') is not None}
             available = (n for n in range(20000, 60000) if str(n) not in used)
             g2, g3 = [], []
             for i in range(1, workload + 1):
@@ -234,7 +240,7 @@ class OwnedUELifecycle:
                 rules = json.loads(self._ip('-N', 'rule', 'show'))
                 kernel_routes = json.loads(self._ip('-N', 'route', 'show', 'table', 'all'))
                 if any(str(entry.get('table')) in owned_tables
-                       for entry in rules + kernel_routes):
+                       for entry in rules + kernel_routes if isinstance(entry, dict)):
                     raise RuntimeError('owned UE table remains after cleanup')
             except Exception as exc:
                 errors.append(str(exc))
@@ -368,7 +374,7 @@ def _recover_routes(routes, deadline=None):
         for route in table_routes:
             if (set(route) - {'dst', 'dev', 'table', 'protocol', 'scope', 'flags'} or
                     route.get('dst') != 'default' or route.get('dev') != iface or
-                    route.get('flags', []) != []):
+                    set(route.get('flags', [])) - {'linkdown', 'dead', 'onlink'} != set()):
                 raise RuntimeError(f'ambiguous route in owned table {table}')
         if len(table_rules) > 1 or len(table_routes) > 1:
             raise RuntimeError(f'duplicate entries in owned table {table}')
@@ -438,7 +444,8 @@ def _remove_ueransim_rules_for_ips(ips, deadline=None):
     rules = json.loads(OwnedUELifecycle._ip('rule', 'show', timeout=timeout()))
     owned = []
     for ip in set(ips):
-        source_rules = [rule for rule in rules if rule.get('src') in (ip, ip + '/32')]
+        source_rules = [rule for rule in rules if rule.get('src') in (ip, ip + '/32')
+                        and str(rule.get('table', '')).startswith('rt_uesimtun')]
         if not source_rules:
             continue
         if len(source_rules) != 1:

@@ -203,7 +203,7 @@ def _cross_host_guard(path: Path, condition: str, deadline: float) -> bool:
             monotonic_heartbeat = status.get('monotonic_heartbeat')
             if (not isinstance(relay, dict) or process_identity(relay['pid']) != relay
                     or type(monotonic_heartbeat) not in (int, float)
-                    or not 0 <= time.monotonic() - monotonic_heartbeat <= 5
+                    or not 0 <= time.monotonic() - monotonic_heartbeat <= 30
                     or now >= deadline):
                 return False
             stat = Path(f"/proc/{relay['pid']}/stat").read_text()
@@ -503,6 +503,9 @@ def run_worker(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ('owned-status', 'stop-owned', 'rescue-owned', 'artifact-manifest'):
+        import ramp_supervisor
+        sys.exit(ramp_supervisor.main())
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['spawn', 'worker', 'guard', 'restore'])
     parser.add_argument('--run', required=True)

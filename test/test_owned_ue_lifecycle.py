@@ -105,6 +105,26 @@ class OwnedLifecycleTests(unittest.TestCase):
                 proc.terminate.assert_called_once()
                 proc.wait.assert_called_once()
 
+    def test_linkdown_flag_in_owned_route_is_cleaned_without_ambiguous_error(self):
+        links = [{'ifname': 'uesimtun0', 'addr_info': [{'local': '10.63.1.101'}]}]
+        proc = MagicMock(pid=101)
+        proc.poll.return_value = None
+        custom_rules = [{'priority': 1000, 'src': '10.63.1.101', 'table': 20001}]
+        custom_routes = [{'dst': 'default', 'dev': 'uesimtun0', 'table': 20001, 'flags': ['linkdown']}]
+        rules = [{'priority': 32765, 'src': '10.63.1.101', 'table': 'rt_uesimtun0'}]
+        ip_data = [[], links, [{'table': 20000}], [], custom_rules, custom_routes, [], [], rules, rules, [], []]
+        with patch.object(self.ue, '_other_ues', return_value=False), \
+             patch.object(self.ue, '_binary', return_value='/fake/nr-ue'), \
+             patch.object(self.ue, '_identity', return_value=(123, 'boot-id')), \
+             patch.object(OwnedUELifecycle, '_ip', side_effect=map(json.dumps, ip_data)), \
+             patch.object(OwnedUELifecycle, '_run') as run, \
+             patch('owned_ue_lifecycle.subprocess.Popen', return_value=proc), \
+             patch('owned_ue_lifecycle.time.sleep'):
+            self.ue.switch_counts(1, 1, 0)
+            self.ue.stop()
+            commands = [call.args for call in run.call_args_list]
+            self.assertIn(('route', 'del', 'default', 'dev', 'uesimtun0', 'table', '20001'), commands)
+
     def test_route_failure_cleans_only_successful_mutations(self):
         links = [{'ifname': 'uesimtun0', 'addr_info': [{'local': '10.63.1.101'}]}]
         proc = MagicMock(pid=101)

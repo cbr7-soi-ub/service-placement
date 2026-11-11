@@ -33,6 +33,23 @@ class OwnershipError(RuntimeError):
 
 _NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 
+def _resolve_kubeconfig():
+    try:
+        from pathlib import Path
+        repo = Path(__file__).resolve().parents[2]
+        controller_path = str(repo / "controller")
+        if controller_path not in sys.path:
+            sys.path.insert(0, controller_path)
+        from config.settings import KubernetesSettings
+        path = KubernetesSettings().kubeconfig_path
+        if path:
+            return path
+    except Exception:
+        pass
+    import os
+    from pathlib import Path
+    return os.environ.get("KUBECONFIG") or ("/etc/rancher/k3s/k3s.yaml" if Path("/etc/rancher/k3s/k3s.yaml").exists() else None)
+
 
 def _validate(context, namespace, deployment, scaled_object, timeout):
     if not isinstance(context, str) or not context.strip() or context.startswith("-"):
@@ -185,7 +202,11 @@ def _delete_scaled_object(context, namespace, scaled_object, uid, resource_versi
         raise OwnershipError("deadline expired before DELETE; no mutation attempted")
     try:
         from kubernetes import client, config
-        config.load_kube_config(context=context)
+        cfg = _resolve_kubeconfig()
+        if cfg:
+            config.load_kube_config(config_file=cfg, context=context)
+        else:
+            config.load_kube_config(context=context)
         api = client.CustomObjectsApi()
         options = client.V1DeleteOptions(
             preconditions=client.V1Preconditions(uid=uid, resource_version=resource_version)

@@ -508,6 +508,50 @@ async def scrape_vllm_node_metrics(session: aiohttp.ClientSession, url: str | No
         return {}
 
 
+def query_prometheus_raw(prom_url: str, query: str) -> list[dict[str, Any]] | None:
+    """Execute an instant vector query against Prometheus and return raw result objects.
+
+    Returns None on connection/HTTP error or non-success status, distinguishing network/query
+    failures from genuine zero-match responses.
+    """
+    if not prom_url:
+        return None
+    try:
+        resp = requests.get(
+            f"{prom_url}/api/v1/query",
+            params={"query": query},
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if data.get("status") != "success":
+            return None
+        return data.get("data", {}).get("result", [])
+    except Exception as exc:
+        logger.debug("Prometheus query error for '%s': %s", query, exc)
+        return None
+
+
+def parse_vllm_pod_metrics(series_list: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Map unique pod name -> {'node': node, 'value': float} from Prometheus series."""
+    if series_list is None:
+        return {}
+    pod_map: dict[str, dict[str, Any]] = {}
+    for item in series_list:
+        metric = item.get("metric", {})
+        pod = metric.get("pod")
+        if not pod:
+            continue
+        node = metric.get("node") or metric.get("instance") or "unknown"
+        try:
+            val = float(item["value"][1])
+            pod_map[pod] = {"node": node, "value": val}
+        except (ValueError, TypeError, IndexError):
+            continue
+    return pod_map
+
+
 def query_prometheus_vector(prom_url: str, query: str) -> dict[str, float]:
     """Execute an instant vector query against Prometheus and map node -> float value."""
     try:
@@ -564,40 +608,113 @@ class TelemetrySampler:
         async with aiohttp.ClientSession() as session:
             while not self.stop_event.is_set():
                 sample_t = time.time()
-                # 1. Direct vLLM queues and KV caches
-                g2_task = scrape_vllm_node_metrics(session, self.gnb2_metrics_url)
-                g3_task = scrape_vllm_node_metrics(session, self.gnb3_metrics_url)
-                g2_m, g3_m = await asyncio.gather(g2_task, g3_task)
-
-                # 2. Prometheus live GPU utilization
                 loop = asyncio.get_running_loop()
-                gpu_mapping = await loop.run_in_executor(
-                    None,
-                    query_prometheus_vector,
-                    self.prom_url,
-                    'avg by (node) (DCGM_FI_DEV_GPU_UTIL{node=~"gnb-2|gnb-3"})',
-                )
 
-                g2_wait = g2_m.get("vllm:num_requests_waiting", 0.0)
-                g3_wait = g3_m.get("vllm:num_requests_waiting", 0.0)
-                g2_run = g2_m.get("vllm:num_requests_running", 0.0)
-                g3_run = g3_m.get("vllm:num_requests_running", 0.0)
-                g2_kv = g2_m.get("vllm:kv_cache_usage_perc") or g2_m.get("vllm:gpu_cache_usage_factor", 0.0)
-                g3_kv = g3_m.get("vllm:kv_cache_usage_perc") or g3_m.get("vllm:gpu_cache_usage_factor", 0.0)
+                # 1. Primary path: Query Prometheus for per-pod series across all nodes
+                prom_waiting_raw = None
+                prom_running_raw = None
+                prom_kv_raw = None
+                gpu_mapping: dict[str, float] = {}
+
+                if self.prom_url:
+                    prom_waiting_raw = await loop.run_in_executor(
+                        None,
+                        query_prometheus_raw,
+                        self.prom_url,
+                        'vllm:num_requests_waiting{pod=~"vllm-edge-inference-.*"}',
+                    )
+                    prom_running_raw = await loop.run_in_executor(
+                        None,
+                        query_prometheus_raw,
+                        self.prom_url,
+                        'vllm:num_requests_running{pod=~"vllm-edge-inference-.*"}',
+                    )
+                    prom_kv_raw = await loop.run_in_executor(
+                        None,
+                        query_prometheus_raw,
+                        self.prom_url,
+                        'vllm:kv_cache_usage_perc{pod=~"vllm-edge-inference-.*"}',
+                    )
+                    gpu_mapping = await loop.run_in_executor(
+                        None,
+                        query_prometheus_vector,
+                        self.prom_url,
+                        'avg by (node) (DCGM_FI_DEV_GPU_UTIL{node=~"gnb-2|gnb-3|core-5g"})',
+                    )
+
+                waiting_pods = parse_vllm_pod_metrics(prom_waiting_raw)
+                running_pods = parse_vllm_pod_metrics(prom_running_raw)
+                kv_pods = parse_vllm_pod_metrics(prom_kv_raw)
+
+                if waiting_pods or running_pods or kv_pods:
+                    # De-duplicated unique per-pod Prometheus series
+                    cluster_waiting = sum(p["value"] for p in waiting_pods.values()) if waiting_pods else 0.0
+                    cluster_running = sum(p["value"] for p in running_pods.values()) if running_pods else 0.0
+                    cluster_kv = float(np.mean([p["value"] for p in kv_pods.values()])) if kv_pods else 0.0
+
+                    def _node_sum(pod_dict: dict[str, dict[str, Any]], node_name: str) -> float | None:
+                        vals = [p["value"] for p in pod_dict.values() if p["node"] == node_name]
+                        return sum(vals) if vals else None
+
+                    def _node_avg(pod_dict: dict[str, dict[str, Any]], node_name: str) -> float | None:
+                        vals = [p["value"] for p in pod_dict.values() if p["node"] == node_name]
+                        return float(np.mean(vals)) if vals else None
+
+                    g2_wait = _node_sum(waiting_pods, "gnb-2")
+                    g3_wait = _node_sum(waiting_pods, "gnb-3")
+                    core_wait = _node_sum(waiting_pods, "core-5g")
+
+                    g2_run = _node_sum(running_pods, "gnb-2")
+                    g3_run = _node_sum(running_pods, "gnb-3")
+                    core_run = _node_sum(running_pods, "core-5g")
+
+                    g2_kv = _node_avg(kv_pods, "gnb-2")
+                    g3_kv = _node_avg(kv_pods, "gnb-3")
+                    core_kv = _node_avg(kv_pods, "core-5g")
+                else:
+                    # 2. Fallback: Direct node scraping when Prometheus has no series or is not reachable
+                    g2_task = scrape_vllm_node_metrics(session, self.gnb2_metrics_url)
+                    g3_task = scrape_vllm_node_metrics(session, self.gnb3_metrics_url)
+                    g2_m, g3_m = await asyncio.gather(g2_task, g3_task)
+
+                    g2_wait = g2_m.get("vllm:num_requests_waiting") if g2_m else None
+                    g3_wait = g3_m.get("vllm:num_requests_waiting") if g3_m else None
+                    core_wait = None
+
+                    g2_run = g2_m.get("vllm:num_requests_running") if g2_m else None
+                    g3_run = g3_m.get("vllm:num_requests_running") if g3_m else None
+                    core_run = None
+
+                    g2_kv = (g2_m.get("vllm:kv_cache_usage_perc") or g2_m.get("vllm:gpu_cache_usage_factor")) if g2_m else None
+                    g3_kv = (g3_m.get("vllm:kv_cache_usage_perc") or g3_m.get("vllm:gpu_cache_usage_factor")) if g3_m else None
+                    core_kv = None
+
+                    valid_waits = [w for w in (g2_wait, g3_wait) if w is not None]
+                    cluster_waiting = sum(valid_waits) if valid_waits else None
+                    valid_runs = [r for r in (g2_run, g3_run) if r is not None]
+                    cluster_running = sum(valid_runs) if valid_runs else None
+                    valid_kvs = [k for k in (g2_kv, g3_kv) if k is not None]
+                    cluster_kv = float(np.mean(valid_kvs)) if valid_kvs else None
 
                 sample = {
                     "timestamp": sample_t,
                     **self.phase_context,
                     "gnb2_waiting": g2_wait,
                     "gnb3_waiting": g3_wait,
-                    "cluster_waiting": g2_wait + g3_wait,
+                    "core5g_waiting": core_wait,
+                    "cluster_waiting": cluster_waiting,
                     "gnb2_running": g2_run,
                     "gnb3_running": g3_run,
-                    "cluster_running": g2_run + g3_run,
-                    "gnb2_kv_cache_pct": g2_kv * 100.0,
-                    "gnb3_kv_cache_pct": g3_kv * 100.0,
-                    "gnb2_gpu_util": gpu_mapping.get("gnb-2", 0.0),
-                    "gnb3_gpu_util": gpu_mapping.get("gnb-3", 0.0),
+                    "core5g_running": core_run,
+                    "cluster_running": cluster_running,
+                    "gnb2_kv_cache_pct": (g2_kv * 100.0) if g2_kv is not None else None,
+                    "gnb3_kv_cache_pct": (g3_kv * 100.0) if g3_kv is not None else None,
+                    "core5g_kv_cache_pct": (core_kv * 100.0) if core_kv is not None else None,
+                    "cluster_kv_cache_pct": (cluster_kv * 100.0) if cluster_kv is not None else None,
+                    "gnb2_gpu_util": gpu_mapping.get("gnb-2"),
+                    "gnb3_gpu_util": gpu_mapping.get("gnb-3"),
+                    "core5g_gpu_util": gpu_mapping.get("core-5g"),
+                    "reporting_pods": list(waiting_pods.keys()) if waiting_pods else [],
                 }
                 self.samples.append(sample)
                 if self.sample_path is not None:
@@ -618,28 +735,40 @@ class TelemetrySampler:
                 "gnb2_queue_waiting_max": 0.0,
                 "gnb3_queue_waiting_avg": 0.0,
                 "gnb3_queue_waiting_max": 0.0,
+                "core5g_queue_waiting_avg": 0.0,
+                "core5g_queue_waiting_max": 0.0,
                 "cluster_queue_waiting_avg": 0.0,
                 "cluster_queue_waiting_max": 0.0,
                 "gnb2_running_avg": 0.0,
                 "gnb2_running_max": 0.0,
                 "gnb3_running_avg": 0.0,
                 "gnb3_running_max": 0.0,
+                "core5g_running_avg": 0.0,
+                "core5g_running_max": 0.0,
+                "cluster_running_avg": 0.0,
+                "cluster_running_max": 0.0,
                 "gnb2_kv_cache_avg_pct": 0.0,
                 "gnb2_kv_cache_peak_pct": 0.0,
                 "gnb3_kv_cache_avg_pct": 0.0,
                 "gnb3_kv_cache_peak_pct": 0.0,
+                "core5g_kv_cache_avg_pct": 0.0,
+                "core5g_kv_cache_peak_pct": 0.0,
+                "cluster_kv_cache_avg_pct": 0.0,
+                "cluster_kv_cache_peak_pct": 0.0,
                 "gnb2_gpu_util_avg": 0.0,
                 "gnb2_gpu_util_peak": 0.0,
                 "gnb3_gpu_util_avg": 0.0,
                 "gnb3_gpu_util_peak": 0.0,
+                "core5g_gpu_util_avg": 0.0,
+                "core5g_gpu_util_peak": 0.0,
             }
 
         def _avg(k: str) -> float:
-            vals = [s[k] for s in self.samples if k in s]
+            vals = [s[k] for s in self.samples if k in s and s[k] is not None]
             return round(float(np.mean(vals)), 2) if vals else 0.0
 
         def _max(k: str) -> float:
-            vals = [s[k] for s in self.samples if k in s]
+            vals = [s[k] for s in self.samples if k in s and s[k] is not None]
             return round(float(np.max(vals)), 2) if vals else 0.0
 
         return {
@@ -647,22 +776,33 @@ class TelemetrySampler:
             "gnb2_queue_waiting_max": _max("gnb2_waiting"),
             "gnb3_queue_waiting_avg": _avg("gnb3_waiting"),
             "gnb3_queue_waiting_max": _max("gnb3_waiting"),
+            "core5g_queue_waiting_avg": _avg("core5g_waiting"),
+            "core5g_queue_waiting_max": _max("core5g_waiting"),
             "cluster_queue_waiting_avg": _avg("cluster_waiting"),
             "cluster_queue_waiting_max": _max("cluster_waiting"),
             "gnb2_running_avg": _avg("gnb2_running"),
             "gnb2_running_max": _max("gnb2_running"),
             "gnb3_running_avg": _avg("gnb3_running"),
             "gnb3_running_max": _max("gnb3_running"),
+            "core5g_running_avg": _avg("core5g_running"),
+            "core5g_running_max": _max("core5g_running"),
+            "cluster_running_avg": _avg("cluster_running"),
+            "cluster_running_max": _max("cluster_running"),
             "gnb2_kv_cache_avg_pct": _avg("gnb2_kv_cache_pct"),
             "gnb2_kv_cache_peak_pct": _max("gnb2_kv_cache_pct"),
             "gnb3_kv_cache_avg_pct": _avg("gnb3_kv_cache_pct"),
             "gnb3_kv_cache_peak_pct": _max("gnb3_kv_cache_pct"),
+            "core5g_kv_cache_avg_pct": _avg("core5g_kv_cache_pct"),
+            "core5g_kv_cache_peak_pct": _max("core5g_kv_cache_pct"),
+            "cluster_kv_cache_avg_pct": _avg("cluster_kv_cache_pct"),
+            "cluster_kv_cache_peak_pct": _max("cluster_kv_cache_pct"),
             "gnb2_gpu_util_avg": _avg("gnb2_gpu_util"),
             "gnb2_gpu_util_peak": _max("gnb2_gpu_util"),
             "gnb3_gpu_util_avg": _avg("gnb3_gpu_util"),
             "gnb3_gpu_util_peak": _max("gnb3_gpu_util"),
+            "core5g_gpu_util_avg": _avg("core5g_gpu_util"),
+            "core5g_gpu_util_peak": _max("core5g_gpu_util"),
         }
-
 
 # ---------------------------------------------------------------------------
 # Streaming Chat Request & Multi-Turn Engine
@@ -1542,9 +1682,9 @@ async def execute_dry_run(args: argparse.Namespace, record_path: Path | None = N
     # 1. Prometheus Check
     print(f"[*] Checking Prometheus at {args.prom_url}...")
     try:
-        gpu_map = query_prometheus_vector(args.prom_url, 'DCGM_FI_DEV_GPU_UTIL{node=~"gnb-2|gnb-3"}')
-        softirq_map = query_prometheus_vector(args.prom_url, 'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3"})')
-        net_tx = query_prometheus_vector(args.prom_url, 'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})')
+        gpu_map = query_prometheus_vector(args.prom_url, 'DCGM_FI_DEV_GPU_UTIL{node=~"gnb-2|gnb-3|core-5g"}')
+        softirq_map = query_prometheus_vector(args.prom_url, 'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3|core-5g"})')
+        net_tx = query_prometheus_vector(args.prom_url, 'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3|core-5g", device!="lo"})')
         if not gpu_map or not softirq_map or not net_tx:
             raise RuntimeError("Required Prometheus queries returned missing data")
         print(f"    [✓] Prometheus reachable! Nodes found: {list(set(list(gpu_map.keys()) + list(softirq_map.keys())))}")
@@ -1557,22 +1697,28 @@ async def execute_dry_run(args: argparse.Namespace, record_path: Path | None = N
 
     # 2. Direct vLLM Metrics Check
     async with aiohttp.ClientSession() as session:
+        prom_pods_raw = query_prometheus_raw(args.prom_url, 'vllm:num_requests_waiting{pod=~"vllm-edge-inference-.*"}') if args.prom_url else None
+        prom_pods = parse_vllm_pod_metrics(prom_pods_raw)
+        if prom_pods:
+            print(f"    [✓] Prometheus vLLM metrics active for {len(prom_pods)} pod(s): {list(prom_pods.keys())}")
+
         print(f"[*] Checking vLLM direct metrics gnb-2 ({args.gnb2_metrics_url})...")
         m2 = await scrape_vllm_node_metrics(session, args.gnb2_metrics_url)
         if m2:
             print(f"    [✓] gnb-2 vLLM metrics OK: waiting={m2.get('vllm:num_requests_waiting')}, running={m2.get('vllm:num_requests_running')}, kv_cache={m2.get('vllm:kv_cache_usage_perc')}")
         else:
-            checks_ok = False
-            print(f"    [!] gnb-2 vLLM metrics unreachable or empty.")
+            if not prom_pods:
+                checks_ok = False
+            print(f"    [!] gnb-2 vLLM direct metrics unreachable or empty.")
 
         print(f"[*] Checking vLLM direct metrics gnb-3 ({args.gnb3_metrics_url})...")
         m3 = await scrape_vllm_node_metrics(session, args.gnb3_metrics_url)
         if m3:
             print(f"    [✓] gnb-3 vLLM metrics OK: waiting={m3.get('vllm:num_requests_waiting')}, running={m3.get('vllm:num_requests_running')}, kv_cache={m3.get('vllm:kv_cache_usage_perc')}")
         else:
-            checks_ok = False
-            print(f"    [!] gnb-3 vLLM metrics unreachable or empty.")
-
+            if not prom_pods and not m2:
+                checks_ok = False
+            print(f"    [!] gnb-3 vLLM direct metrics unreachable or empty.")
         # 3. Model Inference Endpoint Check
         target_urls = []
         if args.mode == "baseline" and not args.use_cell_endpoints:
@@ -1900,6 +2046,8 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
             if args.auto_switch_ues:
                 if lifecycle is None:
                     raise RuntimeError("Owned UE lifecycle is required for auto-switch")
+                if w_idx > 0:
+                    await asyncio.sleep(2.0)
                 if p_info.get("exact_counts"):
                     gnb2_tuns, gnb3_tuns = lifecycle.switch_counts(
                         wl, p_info["gnb2_ues"], p_info["gnb3_ues"])
@@ -1968,19 +2116,19 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                 None,
                 query_prometheus_vector,
                 args.prom_url,
-                'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3"})',
+                'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3|core-5g"})',
             )
             net_tx_before = await loop.run_in_executor(
                 None,
                 query_prometheus_vector,
                 args.prom_url,
-                'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})',
+                'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3|core-5g", device!="lo"})',
             )
             net_rx_before = await loop.run_in_executor(
                 None,
                 query_prometheus_vector,
                 args.prom_url,
-                'sum by (node) (node_network_receive_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})',
+                'sum by (node) (node_network_receive_bytes_total{node=~"gnb-2|gnb-3|core-5g", device!="lo"})',
             )
 
             resource_collector = None
@@ -2250,38 +2398,44 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                 None,
                 query_prometheus_vector,
                 args.prom_url,
-                'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3"})',
+                'sum by (node) (node_cpu_seconds_total{mode="softirq", node=~"gnb-2|gnb-3|core-5g"})',
             )
             net_tx_after = await loop.run_in_executor(
                 None,
                 query_prometheus_vector,
                 args.prom_url,
-                'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})',
+                'sum by (node) (node_network_transmit_bytes_total{node=~"gnb-2|gnb-3|core-5g", device!="lo"})',
             )
             net_rx_after = await loop.run_in_executor(
                 None,
                 query_prometheus_vector,
                 args.prom_url,
-                'sum by (node) (node_network_receive_bytes_total{node=~"gnb-2|gnb-3", device!="lo"})',
+                'sum by (node) (node_network_receive_bytes_total{node=~"gnb-2|gnb-3|core-5g", device!="lo"})',
             )
 
             # Hardware & Backhaul Delta Calculations
             g2_sirq = max(0.0, softirq_after.get("gnb-2", 0.0) - softirq_before.get("gnb-2", 0.0))
             g3_sirq = max(0.0, softirq_after.get("gnb-3", 0.0) - softirq_before.get("gnb-3", 0.0))
+            core_sirq = max(0.0, softirq_after.get("core-5g", 0.0) - softirq_before.get("core-5g", 0.0))
 
             g2_tx_mb = max(0.0, (net_tx_after.get("gnb-2", 0.0) - net_tx_before.get("gnb-2", 0.0)) / (1024 * 1024))
             g2_rx_mb = max(0.0, (net_rx_after.get("gnb-2", 0.0) - net_rx_before.get("gnb-2", 0.0)) / (1024 * 1024))
             g3_tx_mb = max(0.0, (net_tx_after.get("gnb-3", 0.0) - net_tx_before.get("gnb-3", 0.0)) / (1024 * 1024))
             g3_rx_mb = max(0.0, (net_rx_after.get("gnb-3", 0.0) - net_rx_before.get("gnb-3", 0.0)) / (1024 * 1024))
+            core_tx_mb = max(0.0, (net_tx_after.get("core-5g", 0.0) - net_tx_before.get("core-5g", 0.0)) / (1024 * 1024))
+            core_rx_mb = max(0.0, (net_rx_after.get("core-5g", 0.0) - net_rx_before.get("core-5g", 0.0)) / (1024 * 1024))
             total_backhaul_mb = round(g2_tx_mb + g3_tx_mb, 2)
 
             hardware_deltas = {
                 "gnb2_softirq_delta_s": round(g2_sirq, 2),
                 "gnb3_softirq_delta_s": round(g3_sirq, 2),
+                "core5g_softirq_delta_s": round(core_sirq, 2),
                 "gnb2_net_tx_mb": round(g2_tx_mb, 2),
                 "gnb2_net_rx_mb": round(g2_rx_mb, 2),
                 "gnb3_net_tx_mb": round(g3_tx_mb, 2),
                 "gnb3_net_rx_mb": round(g3_rx_mb, 2),
+                "core5g_net_tx_mb": round(core_tx_mb, 2),
+                "core5g_net_rx_mb": round(core_rx_mb, 2),
                 "total_backhaul_transfer_mb": total_backhaul_mb,
             }
 

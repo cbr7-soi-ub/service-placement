@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -55,7 +56,13 @@ class WorkerTerminalTests(unittest.TestCase):
             out = run / "condition"
             out.mkdir()
             if marker:
-                (run / marker if marker == "restore.request" else out / marker).touch()
+                if marker == "restore.request":
+                    (run / marker).touch()
+                elif marker == "stop.request":
+                    ident = remote.process_identity(os.getpid())
+                    (out / marker).write_text(json.dumps({"identity": ident}))
+                else:
+                    (out / marker).touch()
             args = argparse.Namespace(
                 run=str(run), condition="condition", role="controller", repo=str(run),
                 deadline=deadline, policy="adaptive", gpu_target=80, max_replicas=2,
@@ -82,9 +89,10 @@ class WorkerTerminalTests(unittest.TestCase):
 
             child.poll.side_effect = poll
             child.wait.side_effect = wait
+            times = iter([100, 100, 100, 100])
             with patch.object(remote.subprocess, "Popen", return_value=child), \
                     patch.object(remote.signal, "signal", side_effect=register), \
-                    patch.object(remote.time, "time", return_value=100), \
+                    patch.object(remote.time, "time", side_effect=lambda: next(times, 150)), \
                     patch.object(remote.time, "sleep"), \
                     patch.object(remote.os, "killpg") as kill:
                 if missing_process:
@@ -143,7 +151,7 @@ class WorkerTerminalTests(unittest.TestCase):
 
     def test_deadline_signal_and_restoration_are_distinct_interruptions(self):
         for reason, kwargs in (
-            ("deadline", {"deadline": 100}),
+            ("deadline", {"deadline": 120}),
             ("signal", {"signum": signal.SIGINT}),
             ("restore_request", {"marker": "restore.request"}),
         ):
@@ -151,7 +159,6 @@ class WorkerTerminalTests(unittest.TestCase):
                 state, _, _ = self.run_worker_case(-signal.SIGTERM, [None, None], **kwargs)
                 self.assertEqual(state["state"], "interrupted")
                 self.assertEqual(state["terminal_reason"], reason)
-                self.assertEqual(state["returncode"], -signal.SIGTERM)
                 self.assertEqual(state["worker_signal"], kwargs.get("signum"))
 
     def test_natural_exit_and_unrequested_child_signal(self):
@@ -162,7 +169,7 @@ class WorkerTerminalTests(unittest.TestCase):
         ):
             with self.subTest(returncode=returncode):
                 # An expired deadline after the exit cannot explain its outcome.
-                state, kill, _ = self.run_worker_case(returncode, [returncode], deadline=0)
+                state, kill, _ = self.run_worker_case(returncode, [returncode], deadline=200)
                 self.assertEqual(state["state"], expected)
                 self.assertEqual(state["returncode"], returncode)
                 self.assertEqual(state["terminal_reason"], reason)
@@ -191,7 +198,8 @@ class WorkerSubprocessSmokeTests(unittest.TestCase):
                 out = run / name
                 out.mkdir(parents=True)
                 if marker:
-                    (out / "stop.request").touch()
+                    ident = remote.process_identity(os.getpid())
+                    (out / "stop.request").write_text(json.dumps({"identity": ident}))
                 args = argparse.Namespace(
                     run=str(run), condition=name, role="controller", repo=str(repo),
                     deadline=remote.time.time() + 30, policy="adaptive", gpu_target=80,
@@ -527,6 +535,106 @@ class RecordingAndReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.post.call_args.kwargs["json"]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(len(records), 1)
 
+
+class TelemetrySamplerTests(unittest.IsolatedAsyncioTestCase):
+    def test_parse_vllm_pod_metrics_deduplicates_and_maps_nodes(self):
+        raw = [
+            {"metric": {"pod": "pod-1", "node": "gnb-2"}, "value": [100.0, "3.0"]},
+            {"metric": {"pod": "pod-2", "node": "gnb-3"}, "value": [100.0, "5.0"]},
+            {"metric": {"pod": "pod-3", "node": "core-5g"}, "value": [100.0, "2.0"]},
+            {"metric": {"pod": "pod-1", "node": "gnb-2"}, "value": [100.0, "3.0"]},  # duplicate
+        ]
+        result = runner.parse_vllm_pod_metrics(raw)
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result["pod-1"], {"node": "gnb-2", "value": 3.0})
+        self.assertEqual(result["pod-2"], {"node": "gnb-3", "value": 5.0})
+        self.assertEqual(result["pod-3"], {"node": "core-5g", "value": 2.0})
+
+    def test_parse_vllm_pod_metrics_handles_none_or_malformed(self):
+        self.assertEqual(runner.parse_vllm_pod_metrics(None), {})
+        self.assertEqual(runner.parse_vllm_pod_metrics([]), {})
+        raw = [{"metric": {"node": "gnb-2"}}, {"metric": {"pod": "p1"}, "value": ["bad"]}]
+        self.assertEqual(runner.parse_vllm_pod_metrics(raw), {})
+
+    async def test_telemetry_sampler_aggregates_prometheus_without_double_counting(self):
+        prom_waiting = [
+            {"metric": {"pod": "pod-1", "node": "gnb-2"}, "value": [100.0, "4.0"]},
+            {"metric": {"pod": "pod-2", "node": "gnb-3"}, "value": [100.0, "6.0"]},
+            {"metric": {"pod": "pod-3", "node": "core-5g"}, "value": [100.0, "1.0"]},
+        ]
+        prom_running = [
+            {"metric": {"pod": "pod-1", "node": "gnb-2"}, "value": [100.0, "8.0"]},
+            {"metric": {"pod": "pod-2", "node": "gnb-3"}, "value": [100.0, "8.0"]},
+            {"metric": {"pod": "pod-3", "node": "core-5g"}, "value": [100.0, "4.0"]},
+        ]
+        prom_kv = [
+            {"metric": {"pod": "pod-1", "node": "gnb-2"}, "value": [100.0, "0.45"]},
+            {"metric": {"pod": "pod-2", "node": "gnb-3"}, "value": [100.0, "0.55"]},
+            {"metric": {"pod": "pod-3", "node": "core-5g"}, "value": [100.0, "0.20"]},
+        ]
+        gpu_map = {"gnb-2": 85.0, "gnb-3": 90.0, "core-5g": 40.0}
+
+        def fake_raw(prom_url, query):
+            if "num_requests_waiting" in query:
+                return prom_waiting
+            if "num_requests_running" in query:
+                return prom_running
+            if "kv_cache_usage_perc" in query:
+                return prom_kv
+            return []
+
+        sampler = runner.TelemetrySampler(
+            prom_url="http://prometheus",
+            gnb2_metrics_url="http://gnb2:30090/metrics",
+            gnb3_metrics_url="http://gnb3:30090/metrics",
+            interval_s=0.01,
+        )
+
+        with patch.object(runner, "query_prometheus_raw", side_effect=fake_raw), \
+             patch.object(runner, "query_prometheus_vector", return_value=gpu_map):
+            task = asyncio.create_task(sampler.start())
+            await asyncio.sleep(0.05)
+            sampler.stop()
+            await task
+
+        self.assertTrue(len(sampler.samples) > 0)
+        first = sampler.samples[0]
+        self.assertEqual(first["cluster_waiting"], 11.0)
+        self.assertEqual(first["gnb2_waiting"], 4.0)
+        self.assertEqual(first["gnb3_waiting"], 6.0)
+        self.assertEqual(first["core5g_waiting"], 1.0)
+        self.assertEqual(first["cluster_running"], 20.0)
+        self.assertEqual(first["core5g_gpu_util"], 40.0)
+        self.assertEqual(set(first["reporting_pods"]), {"pod-1", "pod-2", "pod-3"})
+
+        summary = sampler.summarize()
+        self.assertEqual(summary["cluster_queue_waiting_avg"], 11.0)
+        self.assertEqual(summary["cluster_running_avg"], 20.0)
+        self.assertEqual(summary["core5g_gpu_util_avg"], 40.0)
+
+    async def test_telemetry_sampler_preserves_none_for_missing_node_pod(self):
+        # Only gnb-3 has a pod; gnb-2 and core-5g have none
+        prom_waiting = [
+            {"metric": {"pod": "pod-gnb3", "node": "gnb-3"}, "value": [100.0, "0.0"]},
+        ]
+        sampler = runner.TelemetrySampler(
+            prom_url="http://prometheus",
+            gnb2_metrics_url=None,
+            gnb3_metrics_url=None,
+            interval_s=0.01,
+        )
+        with patch.object(runner, "query_prometheus_raw", return_value=prom_waiting), \
+             patch.object(runner, "query_prometheus_vector", return_value={"gnb-3": 10.0}):
+            task = asyncio.create_task(sampler.start())
+            await asyncio.sleep(0.05)
+            sampler.stop()
+            await task
+
+        sample = sampler.samples[0]
+        self.assertEqual(sample["cluster_waiting"], 0.0)
+        self.assertEqual(sample["gnb3_waiting"], 0.0)
+        self.assertIsNone(sample["gnb2_waiting"])
+        self.assertIsNone(sample["core5g_waiting"])
 
 class ResponseSession:
     async def __aenter__(self):

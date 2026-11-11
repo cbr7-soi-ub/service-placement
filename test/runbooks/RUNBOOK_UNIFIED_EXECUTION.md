@@ -44,6 +44,156 @@ mobility schedule below.
 Do not run KEDA and the Python controller concurrently: their Deployment writes
 are not coordinated.
 
+## Longer-hold exploratory A/B pilot
+
+The 2026-11-10 A–B pilot was explicitly authorized; other campaigns require
+separate clearance. The operator must supervise each arm and
+handoff; autonomous end-to-end handoff and recovery are not verified.
+
+The read-only automated preflight does not assess the manually supervised
+campaign; its unconditional blocked result is not a finding that the manual
+handoff failed. Before each arm, inspect the actual state and prepare recovery
+using the existing tools. Supervise the arm and handoff, preserve evidence, and
+stop on an actual safety failure or an uncertain ownership, drain or mutation
+outcome. An earlier guarded arm drained but its KEDA restoration failed; a
+later standalone restoration succeeded. Neither result proves the outcome of
+this campaign.
+
+Compare KEDA (A) with adaptive `--scaling-only` (B), using the same balanced
+UE allocation and **240 seconds per phase** for both:
+
+```text
+2:1:1,8:4:4,16:8:8,24:12:12,32:16:16,40:20:20,50:25:25,32:16:16,2:1:1
+```
+
+The 40-UE phase is the sustained plateau following the gradual ascent; the
+50-UE phase tests higher load. The 240-second hold exceeds KEDA's 180-second
+downscale stabilization window, but does not guarantee that scaling or pod
+readiness completes within a phase. Nine phases give 36 minutes per arm.
+The authorized 2026-11-10 pilot is one matched pair, **A then B**: 72 minutes
+of nominal phase time, plus startup, restarts, draining, handoff, recovery and
+result transfer. Use distinct fresh directories for the arms and preserve
+earlier experiments. One pair is exploratory and cannot separate policy
+effects from run-order effects. A later counterbalanced B–A repeat would need
+separate authorization.
+
+Use the shared workload, routing, cache treatment, replica bounds, GPU
+constraints, policy settings, safety stops and pre-arm procedure documented
+in the slower-ramp section below, substituting the schedule and duration
+above. Confirm the runner accepts this schedule and captures actual phase
+boundaries before launch. Do not change KEDA tuning to favor either method;
+any separately tuned baseline is a distinct documented condition.
+
+For each actual phase, report request-start cohorts in the first and last
+120 seconds as transition and late-window measurements, respectively. The
+late window is not necessarily steady: report replica readiness and scaling
+timing and identify phases still changing. Exclude marked warmups from TTFT
+percentiles; retain all attempts in failure, timeout and SLO outcomes. Preserve
+missing queue telemetry as missing, not zero. Retain every run and failure.
+Use fresh result directories, verify transfers, and restore captured state.
+
+Compare matched phases within each pair, preserving phase order and repeated
+tiers. Show full-range TTFT with spikes, a clearly labeled zoom if useful, and
+baseline-minus-proposed differences; include request counts and failures.
+Analyze independent pairs as replicates rather than treating requests as
+independent runs. Do not claim a queueing cause without supporting telemetry.
+
+## Earlier proposed slower two-arm ramp
+
+The 150-second schedule below is retained for reproducibility; the follow-up
+proposal above supersedes it for the longer-hold campaign.
+
+This earlier A/B scaling-only proposal is separate from the historical
+four-arm/mobility campaign below. It is not evidence of readiness or
+authorization to start a workload or restart serving. In particular, do not
+leave the pair unattended: the existing components do not implement a
+verified autonomous two-arm campaign with end-to-end handoff and recovery.
+An operator must supervise, check phase milestones, and be available to stop
+and recover the run.
+
+Use the same ordered, balanced allocation for KEDA (A) and adaptive
+`--scaling-only` (B), with **150 seconds per phase**:
+
+```text
+2:1:1,8:4:4,16:8:8,24:12:12,32:16:16,40:20:20,50:25:25,40:20:20,32:16:16,16:8:8,2:1:1
+```
+
+This is 11 phases, 27 minutes 30 seconds of nominal phase time per arm, or
+55 minutes for the pair. UE attachment, phase transitions, warmup, draining,
+readiness, service restarts, handoff, evidence transfer and restoration add
+time; one hour elapsed is not guaranteed. The ascent uses smaller steps; the
+descent intentionally skips 24 and 8 UEs to limit duration. Preserve repeated
+tiers by phase index. The 150-second hold is shorter than the 180-second
+downscale window, and KEDA's added pods in the previous pilot were first
+observed Ready in the next phase, approximately 176 seconds after the
+ascending 32-UE phase began; readiness at 150 seconds is not guaranteed.
+
+For an armed `overnight_remote.py` client worker, the schedule-specific
+arguments are:
+
+```text
+--phase-schedule 2:1:1,8:4:4,16:8:8,24:12:12,32:16:16,40:20:20,50:25:25,40:20:20,32:16:16,16:8:8,2:1:1
+--duration 150 --tokens 256
+```
+
+These are **not** a launch command: the worker also requires the independently
+armed monitors, cross-host guard, inventory publisher, fresh condition and
+result paths, and a finite deadline with adequate startup, drain and rollback
+reserve. The direct benchmark runner instead uses `--phase-duration 150
+--max-tokens 256`. For an exact schedule, its `--ramp-up-wait` does not add
+an inter-phase pause; the current worker passes `--cooldown 0`. Record actual
+phase boundaries and transition gaps rather than assuming a five-second wait.
+The baseline and proposed worker modes label results; they do not establish
+autoscaler ownership.
+
+Keep the pilot's verified round-robin routing, 50:50 UE attachment,
+thinking-disabled closed-loop workload, 256-token cap, temperature 0, one
+warmup per UE, 1–3 replicas, and identical GPU selector and required
+hostname anti-affinity for both arms. Do not pin the initial pod to a host.
+Use KEDA's six-waiting-requests-per-replica target for A. For B use
+`--policy adaptive --scaling-only --use-ttft --slo-ms 1000 --n-knee 16
+--n-safe 14 --startup-lag 60 --cooldown-down 180 --max-replicas 3
+--poll-interval 5`; 16/14 are operator-selected setpoints, not calibrated
+evidence of SLO-safe capacity. Preserve the 3000 ms completion SLO and
+1000 ms TTFT SLO. One pair is exploratory; randomize or counterbalance order
+across independent repeats rather than treating requests as independent runs.
+
+### Standard pre-arm execution procedure
+
+Before launching each arm, execute this standardized pre-arm sequence:
+
+1. **Confirm idle state:** Confirm no active clients, UEs, or foreign replica writers are running.
+2. **Capture baseline state:** Record current Deployment UID, spec, replica count, ScaledObject/HPA ownership, and candidate GPU allocations.
+3. **Restart LMCache coordinator:**
+   ```bash
+   kubectl -n services rollout restart deployment lmcache-coordinator
+   kubectl -n services rollout status deployment lmcache-coordinator --timeout=60s
+   ```
+4. **Restart serving Deployment:**
+   ```bash
+   kubectl -n services rollout restart deployment vllm-edge-inference
+   kubectl -n services rollout status deployment vllm-edge-inference --timeout=180s
+   ```
+   Both restarts interrupt serving, clear transient KV caches, and reset any engine state. Do not hard-pin initial placement: allow the Kubernetes GPU selector and scheduler to place the initial replica.
+5. **Verify serving readiness:** Verify at least one pod is `2/2 Running` and `Ready`, GPU VRAM is allocated, `/health` responds HTTP 200 on both cell nodes (ports 30090), and Prometheus waiting metrics are active (`sum(vllm:num_requests_waiting{...}) == 0`).
+6. **Configure autoscaler and observer:**
+   - **Arm A (KEDA baseline):** Ensure ScaledObject `vllm-edge-queue-baseline` is applied and HPA is targeting `vllm-edge-inference`. Launch an armed controller worker with `--policy keda_observer --kube-context default` to record health events.
+   - **Arm B (Adaptive guarded TTFT):** Perform preconditioned KEDA handoff deletion (`keda_ownership.handoff`), verify HPA absence (`python_safe=True`), and launch the adaptive controller with `--policy adaptive --scaling-only --use-ttft --slo-ms 1000 --n-knee 16 --n-safe 14 --startup-lag 60 --cooldown-down 180 --max-replicas 3 --health-owner python`.
+7. **Launch client workload:** Launch the client worker with `--mode baseline` (Arm A) or `--mode proposed` (Arm B), passing `--phase-schedule 2:1:1,8:4:4,16:8:8,24:12:12,32:16:16,40:20:20,50:25:25,40:20:20,32:16:16,16:8:8,2:1:1 --duration 150 --tokens 256` and `--resource-kubectl-host member@10.34.211.140`.
+
+The live KEDA handoff and raw-API restore mechanism was exercised and verified (`exercise_keda_live_restore.py`) on 2026-11-09, restoring the ScaledObject with intact annotations and active HPA in 3.32s. A recurring KV-transfer assertion, missing telemetry, failed health observer, uncertain ownership or unverified drain/restore stops the affected arm; do not silently retry or start the next. Keep the two conditions' raw request, phase, resource, health and rollback records, and verify result transfer before removing source copies.
+
+Report all-attempt failures, timeouts and joint SLO attainment alongside TTFT
+P50/P90. Compare the first and second 75-second request-start cohorts within
+each actual phase using recorded boundaries, excluding marked warmups but
+retaining failures in all-attempt outcomes. Also report Ready/pending replicas
+and scale/readiness timing. A percentile over successful measured requests
+alone can hide timeouts. Both `plot_keda_adaptive_pilot.py` and
+`plot_autoscaler_ttft_placement.py` accept an optional `--sequence <U1,U2,...>`
+flag and auto-detect matching sequences from the summary records when omitted.
+For this 11-phase run, pass `--sequence 2,8,16,24,32,40,50,40,32,16,2` or allow
+auto-detection to validate and render the 11-phase comparison panels.
+
 ## Overnight four-arm campaign
 
 **Overnight authorization:** An explicit user request approving this complete
@@ -66,8 +216,8 @@ The two scenarios contain **eight arm executions**, not four total: run
 directory and recorded start/end times. Do not rerun a failed attempt under
 the same name or discard its evidence.
 
-Run UERANSIM and the benchmark client on the NUC; manage Kubernetes and the
-adaptive controller from core. Read `.agents/operator-memory.md` locally for
+Run UERANSIM and the benchmark client on the dedicated client host (`member@10.34.211.6`, replacing the legacy NUC); manage Kubernetes and the
+adaptive controller from core (`member@10.34.211.140`). Read `.agents/operator-memory.md` locally for
 host access and operator preferences; never copy its credentials into logs or
 result artifacts. The controller and KEDA are alternative replica writers:
 stopping the client alone does not stop either writer.
@@ -116,13 +266,14 @@ fixture results separately from actual cluster behavior.
 
 Run the same closed-loop, single-turn workload through verified Envoy
 cluster round-robin routing for each arm: temperature 0, thinking disabled,
-256-token cap and one warmup per UE. For the ramp, use a 50:50 gNB allocation
-and the ordered UE counts `2,8,16,32,50,32,16,8,2`, 120 seconds per phase, with 5 seconds
-between phases. There are nine phases per arm; retain repeated tiers as
-distinct phases. Four arms require 72 minutes of measured traffic plus
-approximately 160 seconds of inter-phase waits, excluding setup, restarts,
-drain, collection, and restoration. One four-arm sequence is a pilot, not
-independent replication or proof of equivalence.
+256-token cap and one warmup per UE. For this older four-arm ramp, use a 50:50
+gNB allocation and ordered UE counts `2,8,16,32,50,32,16,8,2`, 120 seconds
+per phase. There are nine phases per arm; retain repeated tiers as distinct
+phases. Four arms require 72 minutes of nominal phase time, excluding
+transitions, setup, restarts, drain, collection and restoration. Exact
+scheduled phases do not apply `--ramp-up-wait`; the worker uses `--cooldown 0`.
+One four-arm sequence is a pilot, not independent replication or proof of
+equivalence.
 
 Use `--max-num-seqs 16` on every serving replica, one to three replicas,
 TTFT SLO 1000 ms, RTT SLO 3000 ms, and a 180-second scale-down window.
@@ -164,7 +315,7 @@ Without that integration, the requested mobility treatment is not ready.
 1. Confirm there are no active clients or other replica writers. Capture
    Deployment UID, resourceVersion, complete spec, KEDA/HPA ownership,
    routing, serving image digest and configuration. Reserve fresh unique
-   result directories on core and NUC; never overwrite results. Synchronize
+   result directories on core and the client host (`10.34.211.6`); never overwrite results. Synchronize
    relevant code while preserving remote changes and verify hashes.
 2. Verify all candidate GPU nodes, actual free VRAM with `nvidia-smi`, CPU and
    memory headroom, and scheduling constraints. Kubernetes GPU labels alone
@@ -259,8 +410,7 @@ kubectl -n services describe scaledobject vllm-edge-queue-baseline
 
 Before applying, resolve any existing ScaledObject/HPA or replica writer; do not blindly overwrite another owner. Verify the generated HPA targets only `vllm-edge-inference` and KEDA reports the Prometheus trigger healthy. Keep the initial Deployment replica count identical to the other arms. The ScaledObject uses `AverageValue`: threshold 6 is a queue-per-replica target, not a universal safe-capacity calibration. It counts waiting requests, not requests already running in the model.
 
-Launch the NUC workload only after the KEDA trigger and route checks pass and the experiment has explicit approval. Use `test/unified_benchmark_runner.py` with `--mode baseline` and the exact approved workload schedule; that mode labels/records the baseline but does not itself configure KEDA. For owned UE runs, use `--auto-switch-ues` from the authorized root worker, with `--use-envoy` when the approved route uses cell Envoy. Set a fresh `--run-name` and `--output-dir`. Do not copy credentials into commands, scripts, or runbooks.
-
+Launch the client workload on `10.34.211.6` only after the KEDA trigger and route checks pass and the experiment has explicit approval. Use `test/unified_benchmark_runner.py` with `--mode baseline` and the exact approved workload schedule; that mode labels/records the baseline but does not itself configure KEDA. For owned UE runs, use `--auto-switch-ues` from the authorized root worker, with `--use-envoy` when the approved route uses cell Envoy. Set a fresh `--run-name` and `--output-dir`. Do not copy credentials into commands, scripts, or runbooks.
 At the end, stop the load worker cleanly and verify UE cleanup, final HPA/ScaledObject state, Deployment identity, replica count, and result completeness before marking the arm valid.
 
 ## Guarded TTFT/capacity arm

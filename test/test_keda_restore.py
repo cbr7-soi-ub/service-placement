@@ -88,6 +88,33 @@ def test_success_create_only_and_preserves_spec_and_metadata(setup):
         restore.restore(*args)
     assert len([item for item in calls if 'create' in item[0]]) == 1
 
+def test_restore_preserves_last_applied_annotation(setup):
+    args, calls, monkeypatch = setup
+    annotation = 'kubectl.kubernetes.io/last-applied-configuration'
+    original = '{"apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject"}'
+    capture = json.loads(args[0].read_text())
+    capture['manifest']['metadata']['annotations'][annotation] = original
+    args[1] = pinned(args[0], capture)
+    restored = scaler('new', '2')
+    restored['metadata']['annotations'][annotation] = original
+    previous = restore.ownership._kubectl
+
+    def kubectl(context, end, argv, body=None):
+        if 'create' not in argv:
+            return previous(context, end, argv, body=body)
+        calls.append((argv, body))
+        result = json.loads(json.dumps(restored))
+        # Ordinary kubectl create rewrites this annotation before the API sees it.
+        if '--raw' not in argv:
+            result['metadata']['annotations'][annotation] = '{"rewritten":true}'
+        return result
+
+    monkeypatch.setattr(restore.ownership, '_kubectl', kubectl)
+    monkeypatch.setattr(restore.ownership, '_objects',
+                        lambda c, n, resource, end: [restored] if resource.startswith('scaledobjects') else [hpa()])
+    assert restore.restore(*args)['state'] == 'verified'
+
+
 
 @pytest.mark.parametrize('message', ['conflict', 'timeout with unknown outcome'])
 def test_create_failure_is_one_shot(setup, message):

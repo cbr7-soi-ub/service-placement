@@ -68,8 +68,11 @@ def launch(directory: Path, plan: dict) -> dict:
 
 def relay(path: Path, condition: str, deadline: float) -> int:
     """Receive short-lived leases over one SSH stdin; never reconnect or replay."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+    except OSError:
+        pass
     identity = local.process_identity(os.getpid())
     state = {'state': 'starting', 'relay_identity': identity, 'condition': condition,
              'deadline': deadline, 'transport': 'ssh-lease-v1'}
@@ -78,7 +81,7 @@ def relay(path: Path, condition: str, deadline: float) -> int:
     buffer = b''
     try:
         while time.time() < deadline:
-            ready, _, _ = select.select([sys.stdin.fileno()], [], [], 5.0)
+            ready, _, _ = select.select([sys.stdin.fileno()], [], [], 30.0)
             if not ready:
                 raise TimeoutError('guard lease timed out')
             data = os.read(sys.stdin.fileno(), 4096)
@@ -95,7 +98,7 @@ def relay(path: Path, condition: str, deadline: float) -> int:
                 if (source.get('state') != 'armed' or source.get('condition') != condition
                         or source.get('deadline') != deadline
                         or type(source.get('heartbeat')) not in (int, float)
-                        or not -2 <= now - source['heartbeat'] <= 5
+                        or not -10 <= now - source['heartbeat'] <= 30
                         or any(not isinstance(item, dict) or set(item) != {'pid', 'start_ticks', 'boot_id'}
                                or type(item['pid']) is not int or item['pid'] <= 0
                                or type(item['start_ticks']) is not int or item['start_ticks'] <= 0
@@ -179,22 +182,33 @@ def supervise(directory: Path) -> int:
                         raise RuntimeError('guard lease already closed')
                     if child.poll() is not None or not local.matches_identity(identity):
                         raise RuntimeError('coordinator identity no longer live')
+                    if relay_process is not None and relay_process.poll() is not None:
+                        try:
+                            relay_process.stdin.close()
+                        except Exception:
+                            pass
+                        relay_process = None
                     if relay_process is None:
                         remote_script = str(Path(client['script']).with_name('cross_host_guard.py'))
                         argv = ['sudo', '-n', 'python3', remote_script, 'relay',
                                 client['guard_path'], condition, str(deadline)]
                         relay_process = subprocess.Popen(
                             ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                             '-o', 'ServerAliveInterval=1', '-o', 'ServerAliveCountMax=5',
+                             '-o', 'TCPKeepAlive=yes',
                              client['host'], shlex.join(argv)], stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0)
                         os.set_blocking(relay_process.stdin.fileno(), False)
-                    if relay_process.poll() is not None:
-                        raise RuntimeError('guard lease SSH exited')
                     data = (json.dumps(state, separators=(',', ':')) + '\n').encode()
                     try:
                         written = os.write(relay_process.stdin.fileno(), data)
-                    except BlockingIOError:
-                        written = 0  # Lease expires if the transport stays congested.
+                    except (BlockingIOError, BrokenPipeError, OSError):
+                        written = 0
+                        try:
+                            relay_process.kill()
+                        except Exception:
+                            pass
+                        relay_process = None
                     if written not in (0, len(data)):
                         raise RuntimeError('partial guard lease write')
                 elif relay_process is not None and not relay_closed:

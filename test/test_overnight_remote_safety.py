@@ -199,7 +199,7 @@ class RemoteSafetyTests(unittest.TestCase):
             path.write_text(json.dumps(status))
             self.assertTrue(remote._cross_host_guard(path, 'attempt', deadline))
             self.assertFalse(remote._cross_host_guard(path, 'other', deadline))
-            status['monotonic_heartbeat'] -= 6
+            status['monotonic_heartbeat'] -= 35
             path.write_text(json.dumps(status))
             self.assertFalse(remote._cross_host_guard(path, 'attempt', deadline))
             status['monotonic_heartbeat'] = remote.time.monotonic()

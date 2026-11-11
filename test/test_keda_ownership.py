@@ -46,7 +46,7 @@ class DeletePreconditionsTest(unittest.TestCase):
             )
             load = config.load_kube_config
             with patch.object(config, 'load_kube_config',
-                              side_effect=lambda context: load(config_file=str(kubeconfig), context=context)):
+                              side_effect=lambda context=None, **kw: load(config_file=str(kubeconfig), context=context or kw.get('context'))):
                 with self.assertRaises(keda_ownership.OwnershipError):
                     keda_ownership._delete_scaled_object(
                         'test', 'smoke', 'example', 'uid-123', 'rv-456', time.monotonic() + 10)

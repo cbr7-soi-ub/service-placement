@@ -73,10 +73,64 @@ def object_signature(obj: dict) -> dict:
     metadata = obj['metadata']
     if not metadata.get('uid') or not metadata.get('name'):
         raise RuntimeError('autoscaler lacks identity')
+    annotations = {k: v for k, v in metadata.get('annotations', {}).items()
+                   if k != 'kubectl.kubernetes.io/last-applied-configuration'}
     return {'uid': metadata['uid'], 'name': metadata['name'],
             'ownerReferences': metadata.get('ownerReferences', []),
-            'annotations': metadata.get('annotations', {}),
+            'annotations': annotations,
             'labels': metadata.get('labels', {}), 'spec': obj['spec']}
+
+
+def describe_ownership_diff(old: dict, new: dict) -> list[str]:
+    diffs = []
+    old_sos = {o['uid']: o for o in old.get('scaledobjects', [])}
+    new_sos = {o['uid']: o for o in new.get('scaledobjects', [])}
+    for uid in new_sos.keys() - old_sos.keys():
+        diffs.append(f"unexpected ScaledObject added: {new_sos[uid]['name']} (uid={uid})")
+    for uid in old_sos.keys() - new_sos.keys():
+        diffs.append(f"expected ScaledObject removed: {old_sos[uid]['name']} (uid={uid})")
+    for uid in old_sos.keys() & new_sos.keys():
+        so_old, so_new = old_sos[uid], new_sos[uid]
+        if so_old['name'] != so_new['name']:
+            diffs.append(f"ScaledObject {uid} name changed: {so_old['name']} -> {so_new['name']}")
+        if so_old['spec'] != so_new['spec']:
+            diffs.append(f"ScaledObject '{so_new['name']}' spec changed: expected {json.dumps(so_old['spec'], sort_keys=True)}, got {json.dumps(so_new['spec'], sort_keys=True)}")
+        if so_old['labels'] != so_new['labels']:
+            diffs.append(f"ScaledObject '{so_new['name']}' labels changed: expected {so_old['labels']}, got {so_new['labels']}")
+        if so_old['annotations'] != so_new['annotations']:
+            diffs.append(f"ScaledObject '{so_new['name']}' annotations changed: expected {so_old['annotations']}, got {so_new['annotations']}")
+        if so_old['ownerReferences'] != so_new['ownerReferences']:
+            diffs.append(f"ScaledObject '{so_new['name']}' ownerReferences changed: expected {so_old['ownerReferences']}, got {so_new['ownerReferences']}")
+
+    old_hpas = {o['uid']: o for o in old.get('hpas', [])}
+    new_hpas = {o['uid']: o for o in new.get('hpas', [])}
+    for uid in new_hpas.keys() - old_hpas.keys():
+        diffs.append(f"unexpected HPA added: {new_hpas[uid]['name']} (uid={uid})")
+    for uid in old_hpas.keys() - new_hpas.keys():
+        diffs.append(f"expected HPA removed: {old_hpas[uid]['name']} (uid={uid})")
+    for uid in old_hpas.keys() & new_hpas.keys():
+        hpa_old, hpa_new = old_hpas[uid], new_hpas[uid]
+        if hpa_old['name'] != hpa_new['name']:
+            diffs.append(f"HPA {uid} name changed: {hpa_old['name']} -> {hpa_new['name']}")
+        if hpa_old['spec'] != hpa_new['spec']:
+            diffs.append(f"HPA '{hpa_new['name']}' spec changed: expected {json.dumps(hpa_old['spec'], sort_keys=True)}, got {json.dumps(hpa_new['spec'], sort_keys=True)}")
+        if hpa_old['labels'] != hpa_new['labels']:
+            diffs.append(f"HPA '{hpa_new['name']}' labels changed: expected {hpa_old['labels']}, got {hpa_new['labels']}")
+        if hpa_old['annotations'] != hpa_new['annotations']:
+            diffs.append(f"HPA '{hpa_new['name']}' annotations changed: expected {hpa_old['annotations']}, got {hpa_new['annotations']}")
+        if hpa_old['ownerReferences'] != hpa_new['ownerReferences']:
+            diffs.append(f"HPA '{hpa_new['name']}' ownerReferences changed: expected {hpa_old['ownerReferences']}, got {hpa_new['ownerReferences']}")
+
+    if old.get('deployment_owners') != new.get('deployment_owners'):
+        diffs.append(f"Deployment ownerReferences changed: expected {old.get('deployment_owners')}, got {new.get('deployment_owners')}")
+    if old.get('deployment_keda_labels') != new.get('deployment_keda_labels'):
+        diffs.append(f"Deployment KEDA labels changed: expected {old.get('deployment_keda_labels')}, got {new.get('deployment_keda_labels')}")
+    if old.get('deployment_keda_annotations') != new.get('deployment_keda_annotations'):
+        diffs.append(f"Deployment KEDA annotations changed: expected {old.get('deployment_keda_annotations')}, got {new.get('deployment_keda_annotations')}")
+
+    if not diffs and old != new:
+        diffs.append(f"unclassified ownership difference: expected {json.dumps(old, sort_keys=True)}, got {json.dumps(new, sort_keys=True)}")
+    return diffs
 
 
 class Monitor:
@@ -180,10 +234,16 @@ class Monitor:
                 if target_deployment(o, self.args.deployment, False)]
         if self.args.owner == 'python':
             if scaled or hpas:
-                raise RuntimeError('Python ownership violated by ScaledObject or HPA')
+                so_desc = [f"{o.get('metadata', {}).get('name')}(uid={o.get('metadata', {}).get('uid')})" for o in scaled]
+                hpa_desc = [f"{o.get('metadata', {}).get('name')}(uid={o.get('metadata', {}).get('uid')})" for o in hpas]
+                raise RuntimeError(f'Python ownership violated: active ScaledObjects={so_desc}, HPAs={hpa_desc}; foreign autoscaler active or cleanup incomplete')
         elif (len(scaled) != 1 or len(hpas) != 1 or
               controller_uid(hpas[0]) != scaled[0].get('metadata', {}).get('uid')):
-            raise RuntimeError('KEDA ownership requires one ScaledObject and its owned HPA')
+            so_desc = [f"{o.get('metadata', {}).get('name')}(uid={o.get('metadata', {}).get('uid')})" for o in scaled]
+            hpa_desc = [f"{o.get('metadata', {}).get('name')}(uid={o.get('metadata', {}).get('uid')})" for o in hpas]
+            if len(scaled) != 1 or len(hpas) != 1:
+                raise RuntimeError(f'KEDA ownership requires exactly one ScaledObject and one HPA, found ScaledObjects={so_desc}, HPAs={hpa_desc}; foreign autoscaler active or cleanup incomplete')
+            raise RuntimeError(f"KEDA ownership requires HPA to be controller-owned by ScaledObject: HPA owner={controller_uid(hpas[0])}, ScaledObject uid={scaled[0].get('metadata', {}).get('uid')}")
         ownership = {'scaledobjects': sorted((object_signature(o) for o in scaled), key=lambda o: o['uid']),
                      'hpas': sorted((object_signature(o) for o in hpas), key=lambda o: o['uid']),
                      'deployment_owners': meta.get('ownerReferences', []),
@@ -192,7 +252,10 @@ class Monitor:
         if self.ownership is None:
             self.ownership = ownership
         elif ownership != self.ownership:
-            raise RuntimeError('autoscaler ownership or configuration changed')
+            diffs = describe_ownership_diff(self.ownership, ownership)
+            diff_msg = '; '.join(diffs) if diffs else 'unspecified change'
+            emit('ownership_drift', diffs=diffs, expected=self.ownership, actual=ownership)
+            raise RuntimeError(f'autoscaler ownership or configuration changed: {diff_msg}')
 
         replicasets = self.items('replicasets.apps')
         rs_uids = {rs.get('metadata', {}).get('uid') for rs in replicasets if controller_uid(rs) == uid}

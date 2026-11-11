@@ -39,5 +39,36 @@ class WorkerTransitionTest(unittest.TestCase):
             self.assertTrue(monitor.check_worker())
 
 
+class OwnershipDiffTest(unittest.TestCase):
+    def test_object_signature_ignores_last_applied_configuration(self):
+        obj1 = {'metadata': {'name': 'so1', 'uid': 'u1', 'annotations': {'a': 'b', 'kubectl.kubernetes.io/last-applied-configuration': '{"foo":1}'}}, 'spec': {'x': 1}}
+        obj2 = {'metadata': {'name': 'so1', 'uid': 'u1', 'annotations': {'a': 'b', 'kubectl.kubernetes.io/last-applied-configuration': '{"foo":2}'}}, 'spec': {'x': 1}}
+        self.assertEqual(campaign_health.object_signature(obj1), campaign_health.object_signature(obj2))
+
+    def test_describe_ownership_diff_detects_all_changes(self):
+        old = {
+            'scaledobjects': [{'uid': 'so1', 'name': 'so-name', 'spec': {'triggers': []}, 'labels': {}, 'annotations': {}, 'ownerReferences': []}],
+            'hpas': [{'uid': 'hpa1', 'name': 'hpa-name', 'spec': {'minReplicas': 1}, 'labels': {}, 'annotations': {}, 'ownerReferences': []}],
+            'deployment_owners': [],
+            'deployment_keda_labels': {},
+            'deployment_keda_annotations': {}
+        }
+        new = {
+            'scaledobjects': [{'uid': 'so1', 'name': 'so-name', 'spec': {'triggers': [{'type': 'cpu'}]}, 'labels': {}, 'annotations': {}, 'ownerReferences': []}],
+            'hpas': [
+                {'uid': 'hpa1', 'name': 'hpa-name', 'spec': {'minReplicas': 2}, 'labels': {}, 'annotations': {}, 'ownerReferences': []},
+                {'uid': 'hpa2', 'name': 'foreign-hpa', 'spec': {}, 'labels': {}, 'annotations': {}, 'ownerReferences': []}
+            ],
+            'deployment_owners': [{'name': 'foreign-controller'}],
+            'deployment_keda_labels': {'keda.sh/extra': 'true'},
+            'deployment_keda_annotations': {}
+        }
+        diffs = campaign_health.describe_ownership_diff(old, new)
+        self.assertTrue(any('so-name' in d and 'spec changed' in d for d in diffs))
+        self.assertTrue(any('hpa-name' in d and 'spec changed' in d for d in diffs))
+        self.assertTrue(any('foreign-hpa' in d and 'unexpected HPA added' in d for d in diffs))
+        self.assertTrue(any('foreign-controller' in d and 'Deployment ownerReferences changed' in d for d in diffs))
+        self.assertTrue(any('Deployment KEDA labels changed' in d for d in diffs))
+
 if __name__ == '__main__':
     unittest.main()

@@ -196,7 +196,10 @@ def restore(capture_path, capture_sha256, deployment_capture_path, deployment_ca
         _exclusive(capture_path.with_name(capture_path.name + '.restore-once'),
                    {'capture_sha256': capture_sha256, 'state': 'create_may_have_been_attempted', 'started': time.time()})
         try:
-            created = ownership._kubectl(context, end, ['-n', namespace, 'create', '-f', '-', '-o', 'json'],
+            # Normal kubectl create rewrites the saved apply annotation; send the
+            # captured manifest unchanged to the namespaced API collection.
+            resource = f'/apis/keda.sh/v1alpha1/namespaces/{namespace}/scaledobjects'
+            created = ownership._kubectl(context, end, ['create', '--raw', resource, '-f', '-'],
                                          body=json.dumps(manifest))
         except Exception as exc:
             raise RestoreError(f'CREATE outcome unknown or conflict; never retry automatically: {exc}') from exc
