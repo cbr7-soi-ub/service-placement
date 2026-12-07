@@ -194,7 +194,7 @@ def _finish_png_and_svg(
         columns = ncol or min(len(labels), 6)
         rows = (len(labels) + columns - 1) // columns
         if fig.get_layout_engine() is not None and rows > 1:
-            fig.get_layout_engine().set(rect=(0, 0.09, 1, 0.73))
+            fig.get_layout_engine().set(rect=(0, 0.09, 1, 0.68))
         y = (0.875 if rows > 1 else 0.865) if getattr(fig, "_advisor_has_subtitle", False) else 0.91
         fig.legend(
             handles,
