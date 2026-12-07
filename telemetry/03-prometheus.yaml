@@ -508,6 +508,21 @@ data:
             target_label: node
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
+
+      # Scrape UE Telemetry Collector for E2E client-side TTFT p90 (15s cycle)
+      - job_name: 'ue-telemetry'
+        scrape_interval: 15s
+        scrape_timeout: 3s
+        static_configs:
+          - targets: ['ue-telemetry.placement.svc.cluster.local:8080']
+
+      # Scrape UE Telemetry Collector for SMF-mapped per-UPF placement counts (1s)
+      - job_name: 'ue-telemetry-placement'
+        scrape_interval: 1s
+        scrape_timeout: 1s
+        metrics_path: /metrics/placement
+        static_configs:
+          - targets: ['ue-telemetry.placement.svc.cluster.local:8080']
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -70,7 +70,46 @@ class MobilityCollector(MetricCollector[MobilityMetricsSnapshot]):
         if self._mock_snapshot is not None:
             return self._mock_snapshot
 
-        # 1. Query gNB-specific arrival rate recording rules first
+        # 0. Prefer UE Collector SMF-mapped per-UPF placement window attempt counts (15s window)
+        ue_upf_results = self._query_prometheus(
+            'ue_request_upf_placement_window_attempts{job="ue-telemetry-placement"}'
+        )
+        ue_upf_counts: dict[str, float] = {}
+        for item in ue_upf_results:
+            node = item.get("metric", {}).get("node")
+            if not node:
+                continue
+            try:
+                cnt = max(0.0, float(item.get("value", [0, 0])[1]))
+                ue_upf_counts[node] = ue_upf_counts.get(node, 0.0) + cnt
+            except (IndexError, ValueError, TypeError):
+                pass
+
+        total_ue_counts = sum(ue_upf_counts.values())
+        if total_ue_counts > 0.0:
+            shares = {node: cnt / total_ue_counts for node, cnt in ue_upf_counts.items()}
+            node_lambda = {node: cnt / 15.0 for node, cnt in ue_upf_counts.items()}
+            total_lambda = sum(node_lambda.values())
+            return MobilityMetricsSnapshot(
+                node_arrival_rates_lambda=node_lambda,
+                total_lambda=total_lambda,
+                traffic_shares=shares,
+                gnb_arrival_rates=dict(node_lambda),
+                gnb_total_requests=dict(ue_upf_counts),
+                gnb_active_inflight={},
+                serving_gnb_ue_count={},
+                raw={
+                    "ue_upf_counts": ue_upf_counts,
+                    "node_lambda": node_lambda,
+                    "traffic_shares": shares,
+                    "total_lambda": total_lambda,
+                    "gnb_arrival_rates": dict(node_lambda),
+                    "gnb_totals": dict(ue_upf_counts),
+                    "gnb_active": {},
+                },
+            )
+
+        # 1. Fallback: query gNB-specific arrival rate recording rules from Envoy
         gnb_lambda_results = self._query_prometheus("gnb:request_rate:lambda")
         gnb_lambda: dict[str, float] = {}
         for item in gnb_lambda_results:

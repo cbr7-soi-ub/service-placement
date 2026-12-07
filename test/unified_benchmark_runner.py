@@ -808,6 +808,41 @@ class TelemetrySampler:
 # Streaming Chat Request & Multi-Turn Engine
 # ---------------------------------------------------------------------------
 
+async def _post_ue_observation(
+    session: aiohttp.ClientSession,
+    telemetry_url: str,
+    telemetry_token: str,
+    *,
+    ue_ip: str,
+    duration_ms: float,
+    http_status: int | None,
+    success: bool,
+    timed_out: bool = False,
+) -> None:
+    """Best-effort async report of client-side E2E TTFT/failure to UE Collector."""
+    payload = {
+        "ue_ip": ue_ip,
+        "duration_ms": round(max(0.0, float(duration_ms)), 3),
+        "http_status": http_status,
+        "success": bool(success),
+        "timed_out": bool(timed_out),
+        "traffic_class": "user",
+    }
+    headers = {"Content-Type": "application/json"}
+    if telemetry_token:
+        headers["Authorization"] = f"Bearer {telemetry_token}"
+    try:
+        async with session.post(
+            telemetry_url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=2.0),
+        ) as resp:
+            await resp.release()
+    except Exception:
+        pass
+
+
 async def send_streaming_request(
     session: aiohttp.ClientSession,
     url: str,
@@ -828,6 +863,8 @@ async def send_streaming_request(
     timeout_sec: float = 35.0,
     think_time_ms: float = 0.0,
     record_sink: Callable[[RequestRecord], None] | None = None,
+    telemetry_url: str = "",
+    telemetry_token: str = "",
 ) -> tuple[RequestRecord, str]:
     """Capture content-chunk timing, actual usage, and validated SSE completion."""
     t_start = time.perf_counter()
@@ -852,6 +889,7 @@ async def send_streaming_request(
     server_ttft_ms = 0.0
     server_queue_ms = 0.0
     server_gen_ms = 0.0
+    obs_sent = False
 
     request_id = str(uuid.uuid4())
     client_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=5.0, sock_read=15.0)
@@ -928,6 +966,20 @@ async def send_streaming_request(
                                 accumulated_content.append(content)
                                 if t_first_chunk is None:
                                     t_first_chunk = now_perf
+                                    if telemetry_url and not is_warmup and ue_ip:
+                                        obs_sent = True
+                                        asyncio.create_task(
+                                            _post_ue_observation(
+                                                session,
+                                                telemetry_url,
+                                                telemetry_token,
+                                                ue_ip=ue_ip,
+                                                duration_ms=(t_first_chunk - t_start) * 1000.0,
+                                                http_status=http_status,
+                                                success=(200 <= http_status < 300),
+                                                timed_out=False,
+                                            )
+                                        )
                                 elif t_prev_chunk is not None:
                                     token_latencies.append((now_perf - t_prev_chunk) * 1000.0)
                                 t_prev_chunk = now_perf
@@ -963,6 +1015,20 @@ async def send_streaming_request(
     wall_end = time.time()
     rtt_ms = max(0.0, (t_end - t_start) * 1000.0)
     ttft_ms = max(0.0, (t_first_chunk - t_start) * 1000.0) if t_first_chunk is not None else rtt_ms
+    if not obs_sent and telemetry_url and not is_warmup and ue_ip and not cancelled:
+        obs_sent = True
+        asyncio.create_task(
+            _post_ue_observation(
+                session,
+                telemetry_url,
+                telemetry_token,
+                ue_ip=ue_ip,
+                duration_ms=ttft_ms,
+                http_status=http_status if http_status > 0 else None,
+                success=False,
+                timed_out=(stream_failure == "timeout"),
+            )
+        )
     tokens_produced = completion_tokens if completion_tokens is not None else 0
     tokens_per_sec = (tokens_produced / (rtt_ms / 1000.0)) if rtt_ms > 0 else 0.0
     stream_valid = (
@@ -1083,6 +1149,8 @@ async def run_ue_worker(
     think_time_mean_ms: float = 0.0,
     start_jitter_ms: float = 0.0,
     temperature: float = 0.7,
+    telemetry_url: str = "",
+    telemetry_token: str = "",
 ) -> None:
     """Worker loop generating sustained single-turn or multi-turn workload."""
     if start_jitter_ms > 0:
@@ -1195,6 +1263,8 @@ async def run_ue_worker(
                 is_warmup=False,
                 think_time_ms=think_ms,
                 record_sink=results_list.append,
+                telemetry_url=telemetry_url,
+                telemetry_token=telemetry_token,
             )
         else:
             # Multi-Turn Mode (2-turn dialogue measuring KV-cache reuse & TTFT delta)
@@ -1231,6 +1301,8 @@ async def run_ue_worker(
                 is_warmup=False,
                 think_time_ms=think_ms,
                 record_sink=results_list.append,
+                telemetry_url=telemetry_url,
+                telemetry_token=telemetry_token,
             )
 
             if stop_event.is_set():
@@ -1274,6 +1346,8 @@ async def run_ue_worker(
                 is_warmup=False,
                 think_time_ms=0.0,
                 record_sink=results_list.append,
+                telemetry_url=telemetry_url,
+                telemetry_token=telemetry_token,
             )
 
         # Error backoff: 1.5s on HTTP 503 shedding to prevent retry storms; 0.5s on other errors
@@ -2253,6 +2327,8 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                             think_time_mean_ms=args.think_time_mean_ms,
                             start_jitter_ms=args.start_jitter_ms,
                             temperature=args.temperature,
+                            telemetry_url=args.ue_telemetry_url,
+                            telemetry_token=args.ue_telemetry_token,
                         )
                     )
                     tasks.append(t)
@@ -2290,6 +2366,8 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                             think_time_mean_ms=args.think_time_mean_ms,
                             start_jitter_ms=args.start_jitter_ms,
                             temperature=args.temperature,
+                            telemetry_url=args.ue_telemetry_url,
+                            telemetry_token=args.ue_telemetry_token,
                         )
                     )
                     tasks.append(t)
@@ -2735,6 +2813,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Rejected: incomplete TUN mapping always aborts; use --no-auto-detect-tuns only for labeled LAN diagnostics",
+    )
+    parser.add_argument(
+        "--ue-telemetry-url",
+        default=os.getenv("UE_TELEMETRY_URL", ""),
+        help="UE Collector /observations URL for async E2E TTFT reporting (default: disabled)",
+    )
+    parser.add_argument(
+        "--ue-telemetry-token",
+        default=os.getenv("UE_TELEMETRY_TOKEN", ""),
+        help="Bearer token for UE Collector /observations (default: UE_TELEMETRY_TOKEN env)",
     )
 
     # Output & Diagnostics

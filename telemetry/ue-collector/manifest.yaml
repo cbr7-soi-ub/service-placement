@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ue-telemetry-config
+  namespace: placement
+data:
+  config.yaml: |
+    window_seconds: 15
+    placement_window_seconds: 15
+    offload_window_seconds: 15
+    offload_stale_seconds: 5
+    max_observations: 100000
+    mapping_refresh_seconds: 1
+    mapping_max_age_seconds: 5
+    slo_seconds: 1.0
+    smf_url: http://10.34.211.140:9090/pdu-info
+    amf_url: http://10.34.211.140:9005/ue-info
+    core_node: core-5g
+    site_nodes: {gnb-1: gnb1, gnb-2: gnb-2, gnb-3: gnb-3}
+    gnb_nodes: {0: gnb1, 2: gnb-2, 3: gnb-3}
+    upf_nodes:
+      "10.34.211.140": core-5g
+      "172.16.30.11": gnb1
+      "172.16.20.70": gnb-2
+      "172.16.20.200": gnb-3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue-telemetry
+  namespace: placement
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: ue-telemetry}
+  template:
+    metadata:
+      labels: {app: ue-telemetry}
+    spec:
+      nodeSelector:
+        site: core
+      containers:
+        - name: collector
+          # The final runs used the tag prune-20261121T152448Z (sha256:a39107ee...).
+          image: 10.34.211.140:30500/ue-telemetry-collector:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: UE_TELEMETRY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ue-telemetry-token
+                  key: token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ue-telemetry
+              readOnly: true
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: config
+          configMap:
+            name: ue-telemetry-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ue-telemetry
+  namespace: placement
+spec:
+  # Keep the testbed's existing UE telemetry endpoint.
+  type: NodePort
+  selector: {app: ue-telemetry}
+  ports:
+    - name: http
+      port: 8080
+      nodePort: 31669
+      targetPort: http
+      protocol: TCP

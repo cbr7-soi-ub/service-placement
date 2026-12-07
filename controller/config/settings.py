@@ -171,8 +171,8 @@ class ControllerSettings:
     thresholds: SaturationThresholds = field(default_factory=SaturationThresholds)
     kubernetes: KubernetesSettings = field(default_factory=KubernetesSettings)
     lmcache: LMCacheSettings = field(default_factory=LMCacheSettings)
-    poll_interval_seconds: float = 10.0
-    metric_mode: str = "rtt"  # "rtt" or "ttft"
+    poll_interval_seconds: float = 15.0
+    metric_mode: str = "ttft"  # "ttft" (E2E TTFT from UE Collector) or "rtt"
     # Hysteresis multiplier for rescheduling an already-placed workload
     reschedule_improvement_factor: float = 1.5
     # Scorer pipeline weights: 0.70 resource headroom, 0.30 UE mobility locality

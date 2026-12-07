@@ -413,12 +413,16 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
         mean_results = self._query_prometheus("upf:response_time_ms:mean")
         active_results = self._query_prometheus("upf:requests:active")
 
-        # Optional recording rules for TTFT if configured in Prometheus
+        # Prefer client-side E2E TTFT p90 from UE Collector (15s sliding window, in seconds -> ms)
+        ue_ttft_p90_results = self._query_prometheus(
+            'ue_request_attempt_duration_p90_seconds{job="ue-telemetry"}'
+        )
+
+        # Optional recording rules for TTFT if configured in Prometheus (fallback when UE Collector has no samples)
         ttft_p90_results = self._query_prometheus("upf:ttft_ms:p90") or self._query_prometheus("vllm:ttft_ms:p90")
         ttft_p50_results = self._query_prometheus("upf:ttft_ms:p50") or self._query_prometheus("vllm:ttft_ms:p50")
         ttft_mean_results = self._query_prometheus("upf:ttft_ms:mean") or self._query_prometheus("vllm:ttft_ms:mean")
 
-        active_results = self._query_prometheus("upf:requests:active")
         envoy_pending_results = self._query_prometheus("sum(envoy_cluster_upstream_rq_pending_active)")
         envoy_5xx_results = self._query_prometheus('sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[15s]))')
 
@@ -437,6 +441,15 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
             except (IndexError, ValueError):
                 pass
 
+        ue_ttft_p90_ms = 0.0
+        for item in ue_ttft_p90_results:
+            try:
+                val = float(item.get("value", [0, 0])[1]) * 1000.0
+                if math.isfinite(val) and val > ue_ttft_p90_ms:
+                    ue_ttft_p90_ms = val
+            except (IndexError, ValueError, TypeError):
+                pass
+
         node_active: dict[str, int] = {}
         for item in active_results:
             node = item.get("metric", {}).get("node") or item.get("metric", {}).get("upf") or "default"
@@ -447,7 +460,9 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
 
         # Aggregate max/overall P90 and total in-flight across nodes
         overall_p90 = max(node_p90.values()) if node_p90 else 0.0
-        overall_ttft_p90 = max(node_ttft_p90.values()) if node_ttft_p90 else 0.0
+        overall_ttft_p90 = ue_ttft_p90_ms if ue_ttft_p90_ms > 0.0 else (
+            max(node_ttft_p90.values()) if node_ttft_p90 else 0.0
+        )
         total_inflight = sum(node_active.values())
 
         # Add Envoy pending queue requests to total in-flight
@@ -496,11 +511,11 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                 pass
 
         # Direct vLLM scraping:
-        # - Always in TTFT mode when Prometheus TTFT is missing/zero or requests exist
+        # - Always in TTFT mode when Prometheus TTFT is missing/zero or in-flight requests are missing
         # - Fallback in RTT mode when requests are actively in-flight in vLLM but Envoy reporting is absent or zero
         should_scrape_vllm = (
             self._collect_vllm_demand
-            or (self._metric_mode == "ttft" and overall_ttft_p90 == 0.0)
+            or (self._metric_mode == "ttft" and (overall_ttft_p90 == 0.0 or total_inflight == 0))
             or (overall_p90 == 0.0 and total_inflight == 0)
         )
         vllm_fb: dict[str, Any] = {}
@@ -563,6 +578,7 @@ class SLOCollector(MetricCollector[SLOMetricsSnapshot]):
                 "p50": p50_results,
                 "mean": mean_results,
                 "active": active_results,
+                "ue_ttft_p90": ue_ttft_p90_results,
                 "ttft_p90": ttft_p90_results,
                 "ttft_p50": ttft_p50_results,
                 "ttft_mean": ttft_mean_results,
