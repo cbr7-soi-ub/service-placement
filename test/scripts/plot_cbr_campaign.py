@@ -192,16 +192,19 @@ def _finish_png_and_svg(
                     labels.append(name)
     if handles:
         columns = ncol or min(len(labels), 6)
-        y = .865 if getattr(fig, "_advisor_has_subtitle", False) else .91
+        rows = (len(labels) + columns - 1) // columns
+        if fig.get_layout_engine() is not None and rows > 1:
+            fig.get_layout_engine().set(rect=(0, 0.09, 1, 0.73))
+        y = (0.875 if rows > 1 else 0.865) if getattr(fig, "_advisor_has_subtitle", False) else 0.91
         fig.legend(
             handles,
             labels,
             loc="upper center",
-            bbox_to_anchor=(.5, y),
+            bbox_to_anchor=(0.5, y),
             ncol=columns,
             frameon=False,
-            handlelength=2.6,
-            columnspacing=1.6,
+            handlelength=2.4,
+            columnspacing=1.5,
         )
     fig.text(.012, .015, caption, ha="left", va="bottom", fontsize=10.5, color=style.MUTED)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -257,8 +260,8 @@ def plot_slo_violations(
     )
     style.shade_bands(ax, bands)
     style.bar_pair(ax, x, base_viol, prop_viol)
-    ymax = max([10.0, *base_viol, *prop_viol]) * 1.18
-    ax.set_ylim(0, min(105.0, ymax))
+    ymax = max([10.0, *base_viol, *prop_viol]) * 1.28
+    ax.set_ylim(0, min(108.0, ymax))
     for i, (bv, pv) in enumerate(zip(base_viol, prop_viol)):
         ax.text(i - 0.19, bv + ymax * 0.015, f"{bv:.1f}%", ha="center", va="bottom", fontsize=9.5, color=style.POLICY[style.BASELINE]["color"])
         ax.text(i + 0.19, pv + ymax * 0.015, f"{pv:.1f}%", ha="center", va="bottom", fontsize=9.5, color=style.POLICY[style.PROPOSED]["color"])
@@ -310,7 +313,7 @@ def plot_pods_distribution(
         "Shows replica scaling count and edge affinity shift from gNB-2 hotspot (P1-P4) toward gNB-3 hotspot (P5-P7).",
         legend_handles=legend_handles,
         legend_labels=[h.get_label() for h in legend_handles],
-        ncol=5,
+        ncol=3,
     )
 
 
@@ -329,8 +332,8 @@ def plot_dashboard(
     base_overall: float,
     prop_overall: float,
 ) -> None:
-    fig, axes = plt.subplots(3, 1, figsize=(13.2, 11.8), sharex=True, constrained_layout=True)
-    fig.get_layout_engine().set(rect=(0, 0.04, 1, 0.90))
+    fig, axes = plt.subplots(3, 1, figsize=(13.2, 12.2), sharex=True, constrained_layout=True)
+    fig.get_layout_engine().set(rect=(0, 0.04, 1, 0.875), hspace=0.10)
     fig.suptitle(
         "CBR 5G LLM Placement & Autoscaling: Baseline vs Proposed",
         x=0.012,
@@ -353,17 +356,17 @@ def plot_dashboard(
     ax1 = axes[0]
     style.shade_bands(ax1, bands)
     style.line_pair(ax1, x, base_p90, prop_p90)
-    ax1.set_ylim(0, max([slo_ms * 1.15, *base_p90, *prop_p90]) * 1.08)
+    ax1.set_ylim(0, max([slo_ms * 1.15, *base_p90, *prop_p90]) * 1.12)
     style.reference_line(ax1, slo_ms, f"TTFT SLO ({slo_ms:.0f} ms)")
     ax1.set_ylabel("P90 TTFT (ms)")
     ax1.set_title("(a) End-to-End TTFT P90 Latency", loc="left", fontsize=12.5, fontweight="bold")
-    ax1.legend(loc="upper left", frameon=False, ncol=2)
+    ax1.legend(loc="lower right", bbox_to_anchor=(1.0, 1.01), frameon=False, ncol=2)
 
     # Panel 2: SLO Violation %
     ax2 = axes[1]
     style.shade_bands(ax2, bands)
     style.bar_pair(ax2, x, base_viol, prop_viol)
-    ymax2 = max([10.0, *base_viol, *prop_viol]) * 1.18
+    ymax2 = max([10.0, *base_viol, *prop_viol]) * 1.22
     ax2.set_ylim(0, min(105.0, ymax2))
     ax2.set_ylabel("SLO Violation (%)")
     ax2.set_title("(b) TTFT SLO Violation Rate", loc="left", fontsize=12.5, fontweight="bold")
@@ -375,7 +378,7 @@ def plot_dashboard(
     prop_stack = {n: [p[n] for p in prop_pods] for n in NODES}
     style.stacked_pair(ax3, x, base_stack, prop_stack, style.NODE_COLORS)
     max_pods = max([3.2, *(p["total"] for p in base_pods), *(p["total"] for p in prop_pods)])
-    ax3.set_ylim(0, max_pods * 1.18)
+    ax3.set_ylim(0, max_pods * 1.22)
     ax3.set_ylabel("Mean Ready Pods")
     ax3.set_title("(c) Active Pod Distribution by Node (Left=Baseline Solid, Right=Proposed Hatched)", loc="left", fontsize=12.5, fontweight="bold")
     pod_legend = [
@@ -383,7 +386,7 @@ def plot_dashboard(
         Patch(facecolor=style.NODE_COLORS["gnb-3"], edgecolor="white", label="gnb-3"),
         Patch(facecolor=style.NODE_COLORS["core-5g"], edgecolor="white", label="core-5g"),
     ]
-    ax3.legend(handles=pod_legend, loc="upper left", frameon=False, ncol=3)
+    ax3.legend(handles=pod_legend, loc="lower right", bbox_to_anchor=(1.0, 1.01), frameon=False, ncol=3)
     ax3.set_xticks(x, labels)
     ax3.set_xlabel("Experiment Phase — Active UEs & (gNB-2 : gNB-3 Split)")
 
