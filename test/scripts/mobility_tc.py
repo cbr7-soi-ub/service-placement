@@ -8,6 +8,7 @@ Same-node traffic bypasses delay (0ms) in both directions.
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -26,7 +27,7 @@ NODE_SUBNETS = {
 }
 
 def kub(args):
-    return subprocess.check_output(['kubectl', *args], text=True, timeout=30)
+    return subprocess.check_output(['kubectl', *args], text=True, stderr=subprocess.PIPE, timeout=30)
 
 def tc(target, *args):
     uid = target.get('uid')
@@ -67,14 +68,17 @@ def write_journal(path: Path, data: dict):
     finally:
         os.close(directory)
 
-def apply_shaping(target, filters):
-    """Apply prio qdisc + netem 20ms delay on parent 7a10:3 and attach flower filters."""
+def apply_shaping(target, filters, delay_ms: float = 20.0):
+    """Apply prio qdisc + netem delay on parent 7a10:3 and attach flower filters."""
+    if not math.isfinite(delay_ms) or delay_ms <= 0:
+        raise ValueError(f"delay_ms must be positive finite number, got {delay_ms!r}")
+    delay_arg = f'{delay_ms:g}ms'
     current = json.loads(tc(target, '-j', 'qdisc', 'show', 'dev', 'eth0'))
     if len(current) != 1 or current[0].get('kind') != 'noqueue':
         raise RuntimeError(f"Refusing to replace existing qdisc on {target['pod']}: {current}")
     
     tc(target, 'qdisc', 'add', 'dev', 'eth0', 'root', 'handle', HANDLE, 'prio', 'bands', '3', 'priomap', *(['0']*16))
-    tc(target, 'qdisc', 'add', 'dev', 'eth0', 'parent', '7a10:3', 'handle', '7a20:', 'netem', 'delay', '20ms', 'limit', '10000')
+    tc(target, 'qdisc', 'add', 'dev', 'eth0', 'parent', '7a10:3', 'handle', '7a20:', 'netem', 'delay', delay_arg, 'limit', '10000')
 
     pref = 1
     for f in filters:
@@ -91,9 +95,15 @@ def remove_shaping(target):
     if len(after) != 1 or after[0]['kind'] != 'noqueue':
         raise RuntimeError(f"Failed restoring noqueue on {target['pod']}: {after}")
 
-def apply_pod_shaping(pod_name: str, node_name: str, namespace: str = 'services', journal_path: Path | None = None):
-    """Apply 20ms symmetric shaping to a specific serving pod on node_name."""
-    target = {'namespace': namespace, 'pod': pod_name, 'container': 'vllm-serve', 'node': node_name, 'owned': False}
+def apply_pod_shaping(
+    pod_name: str,
+    node_name: str,
+    namespace: str = 'services',
+    journal_path: Path | None = None,
+    delay_ms: float = 20.0,
+):
+    """Apply symmetric cross-node egress shaping to a specific serving pod on node_name."""
+    target = {'namespace': namespace, 'pod': pod_name, 'container': 'vllm-serve', 'node': node_name, 'owned': False, 'delay_ms': float(delay_ms)}
     bind_target(target)
     if journal_path:
         journal = read_journal(journal_path)
@@ -108,7 +118,7 @@ def apply_pod_shaping(pod_name: str, node_name: str, namespace: str = 'services'
     for upf_node, upf_ip in UPF_IPS.items():
         if upf_node != node_name:
             filters.append(['dst_ip', upf_ip, 'ip_proto', 'tcp', 'src_port', '8000'])
-    apply_shaping(target, filters)
+    apply_shaping(target, filters, delay_ms=delay_ms)
     target['owned'] = True
 
     if journal_path:
@@ -127,18 +137,22 @@ def main():
     p.add_argument('--pod', help="Pod name for apply-pod")
     p.add_argument('--node', help="Node name for apply-pod")
     p.add_argument('--namespace', default='services', help="Namespace for apply-pod")
+    p.add_argument('--delay-ms', type=float, default=20.0, help="One-way cross-node tc netem delay in ms (default: 20.0)")
     a = p.parse_args()
+
+    if a.action in ('apply', 'apply-pod') and (not math.isfinite(a.delay_ms) or a.delay_ms <= 0):
+        raise ValueError(f"--delay-ms must be positive, got {a.delay_ms!r}")
 
     if a.action == 'apply-pod':
         if not a.pod or not a.node:
             raise ValueError("apply-pod requires --pod and --node")
-        filters = apply_pod_shaping(a.pod, a.node, a.namespace, journal_path=a.journal)
-        print(f"Applied 20ms egress shaping to pod '{a.pod}' on node '{a.node}' with filters: {filters}")
+        filters = apply_pod_shaping(a.pod, a.node, a.namespace, journal_path=a.journal, delay_ms=a.delay_ms)
+        print(f"Applied {a.delay_ms:g}ms egress shaping to pod '{a.pod}' on node '{a.node}' with filters: {filters}")
         return
 
     upf_targets = [
-        {'namespace': 'open5gs', 'pod': 'upf-gnb-2-0', 'container': 'upf', 'node': 'gnb-2', 'owned': False},
-        {'namespace': 'open5gs', 'pod': 'upf-gnb-3-0', 'container': 'upf', 'node': 'gnb-3', 'owned': False},
+        {'namespace': 'open5gs', 'pod': 'upf-gnb-2-0', 'container': 'upf', 'node': 'gnb-2', 'owned': False, 'delay_ms': float(a.delay_ms)},
+        {'namespace': 'open5gs', 'pod': 'upf-gnb-3-0', 'container': 'upf', 'node': 'gnb-3', 'owned': False, 'delay_ms': float(a.delay_ms)},
     ]
 
     if a.action == 'apply':
@@ -162,7 +176,7 @@ def main():
             filters = []
             for subnet in remote_subnets:
                 filters.append(['dst_ip', subnet, 'ip_proto', 'tcp', 'dst_port', '8000'])
-            apply_shaping(t, filters)
+            apply_shaping(t, filters, delay_ms=a.delay_ms)
             t['owned'] = True
             write_journal(a.journal, journal_data)
 
@@ -179,10 +193,10 @@ def main():
             is_ready = any(c.get('type') == 'Ready' and c.get('status') == 'True' for c in conditions)
             is_terminating = (meta.get('deletionTimestamp') is not None) or (meta.get('deletion_timestamp') is not None)
             if p_node and status.get('phase') == 'Running' and is_ready and not is_terminating:
-                apply_pod_shaping(p_name, p_node, journal_path=a.journal)
+                apply_pod_shaping(p_name, p_node, journal_path=a.journal, delay_ms=a.delay_ms)
 
         journal_data = read_journal(a.journal)
-        print("Applied symmetric 20ms mobility delay rules to UPFs and active serving pod:")
+        print(f"Applied symmetric {a.delay_ms:g}ms mobility delay rules to UPFs and active serving pod:")
         print(json.dumps(journal_data, indent=2))
 
     elif a.action == 'inspect':
@@ -198,16 +212,23 @@ def main():
         if not a.journal.exists():
             raise RuntimeError(f"Traffic shaping journal not found: {a.journal}")
         journal_data = read_journal(a.journal)
-        targets = journal_data['upfs'] + journal_data['serving']
+        upf_list = [(t, False) for t in journal_data['upfs']]
+        serving_list = [(t, True) for t in journal_data['serving']]
+        targets = upf_list + serving_list
         if not targets:
             raise RuntimeError("Traffic shaping journal has no owned targets")
         errors = []
-        for target in targets:
+        for target, allow_not_found in targets:
             if not isinstance(target, dict) or not target.get('uid'):
                 errors.append('journal target has no recorded pod UID')
                 continue
             try:
                 remove_shaping(target)
+            except subprocess.CalledProcessError as exc:
+                err_txt = (exc.stderr or '') + (exc.stdout or '')
+                if allow_not_found and ('notfound' in err_txt.lower() or 'not found' in err_txt.lower()):
+                    continue
+                errors.append(f"{target.get('pod', '<unknown>')}: {err_txt.strip() or exc}")
             except Exception as exc:
                 errors.append(f"{target.get('pod', '<unknown>')}: {exc}")
         if errors:

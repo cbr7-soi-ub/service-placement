@@ -865,6 +865,7 @@ async def send_streaming_request(
     record_sink: Callable[[RequestRecord], None] | None = None,
     telemetry_url: str = "",
     telemetry_token: str = "",
+    telemetry_session: aiohttp.ClientSession | None = None,
 ) -> tuple[RequestRecord, str]:
     """Capture content-chunk timing, actual usage, and validated SSE completion."""
     t_start = time.perf_counter()
@@ -970,7 +971,7 @@ async def send_streaming_request(
                                         obs_sent = True
                                         asyncio.create_task(
                                             _post_ue_observation(
-                                                session,
+                                                telemetry_session or session,
                                                 telemetry_url,
                                                 telemetry_token,
                                                 ue_ip=ue_ip,
@@ -1019,7 +1020,7 @@ async def send_streaming_request(
         obs_sent = True
         asyncio.create_task(
             _post_ue_observation(
-                session,
+                telemetry_session or session,
                 telemetry_url,
                 telemetry_token,
                 ue_ip=ue_ip,
@@ -1151,6 +1152,7 @@ async def run_ue_worker(
     temperature: float = 0.7,
     telemetry_url: str = "",
     telemetry_token: str = "",
+    telemetry_session: aiohttp.ClientSession | None = None,
 ) -> None:
     """Worker loop generating sustained single-turn or multi-turn workload."""
     if start_jitter_ms > 0:
@@ -1265,6 +1267,7 @@ async def run_ue_worker(
                 record_sink=results_list.append,
                 telemetry_url=telemetry_url,
                 telemetry_token=telemetry_token,
+                telemetry_session=telemetry_session,
             )
         else:
             # Multi-Turn Mode (2-turn dialogue measuring KV-cache reuse & TTFT delta)
@@ -1303,6 +1306,7 @@ async def run_ue_worker(
                 record_sink=results_list.append,
                 telemetry_url=telemetry_url,
                 telemetry_token=telemetry_token,
+                telemetry_session=telemetry_session,
             )
 
             if stop_event.is_set():
@@ -1348,6 +1352,7 @@ async def run_ue_worker(
                 record_sink=results_list.append,
                 telemetry_url=telemetry_url,
                 telemetry_token=telemetry_token,
+                telemetry_session=telemetry_session,
             )
 
         # Error backoff: 1.5s on HTTP 503 shedding to prevent retry storms; 0.5s on other errors
@@ -2271,6 +2276,9 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
 
             # Set up client sessions and launch UE workers
             async with AsyncExitStack() as phase_stack:
+                telemetry_session: aiohttp.ClientSession | None = None
+                if args.ue_telemetry_url:
+                    telemetry_session = await phase_stack.enter_async_context(aiohttp.ClientSession())
                 session_gnb2_pool: list[tuple[aiohttp.ClientSession, dict[str, str] | None]] = []
                 if gnb2_tuns:
                     for t in gnb2_tuns:
@@ -2329,6 +2337,7 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                             temperature=args.temperature,
                             telemetry_url=args.ue_telemetry_url,
                             telemetry_token=args.ue_telemetry_token,
+                            telemetry_session=telemetry_session,
                         )
                     )
                     tasks.append(t)
@@ -2368,6 +2377,7 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                             temperature=args.temperature,
                             telemetry_url=args.ue_telemetry_url,
                             telemetry_token=args.ue_telemetry_token,
+                            telemetry_session=telemetry_session,
                         )
                     )
                     tasks.append(t)
@@ -2423,6 +2433,8 @@ async def run_benchmark_suite(args: argparse.Namespace, lifecycle: OwnedUELifecy
                     watchdog_task.cancel()
                 print("")
                 worker_outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                if telemetry_session is not None:
+                    await asyncio.sleep(0.25)
                 p_end = time.time()
                 network_probe_stop.set()
                 if network_probe_task:
