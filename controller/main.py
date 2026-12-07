@@ -974,7 +974,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--prom-url",
-        default=os.getenv("PROM_URL", "http://10.34.211.140:30990"),
+        default=os.getenv("PROM_URL", "http://10.34.211.140:30991"),
         help="Prometheus HTTP endpoint URL",
     )
     parser.add_argument(

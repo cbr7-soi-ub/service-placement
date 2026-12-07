@@ -2,12 +2,12 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: placement-prometheus
-  namespace: placement
+  namespace: cbr-placement
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: placement-prometheus
+  name: cbr-placement-prometheus
 rules:
   - apiGroups: [""]
     resources:
@@ -24,21 +24,21 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: placement-prometheus
+  name: cbr-placement-prometheus
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: placement-prometheus
+  name: cbr-placement-prometheus
 subjects:
   - kind: ServiceAccount
     name: placement-prometheus
-    namespace: placement
+    namespace: cbr-placement
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: placement-prometheus-config
-  namespace: placement
+  namespace: cbr-placement
 data:
   rules.yml: |
     groups:
@@ -514,7 +514,7 @@ data:
         scrape_interval: 15s
         scrape_timeout: 3s
         static_configs:
-          - targets: ['ue-telemetry.placement.svc.cluster.local:8080']
+          - targets: ['ue-telemetry.cbr-placement.svc.cluster.local:8080']
 
       # Scrape UE Telemetry Collector for SMF-mapped per-UPF placement counts (1s)
       - job_name: 'ue-telemetry-placement'
@@ -522,13 +522,13 @@ data:
         scrape_timeout: 1s
         metrics_path: /metrics/placement
         static_configs:
-          - targets: ['ue-telemetry.placement.svc.cluster.local:8080']
+          - targets: ['ue-telemetry.cbr-placement.svc.cluster.local:8080']
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: placement-prometheus
-  namespace: placement
+  namespace: cbr-placement
   labels:
     app.kubernetes.io/name: placement-prometheus
     app.kubernetes.io/part-of: 5g-ai-edge-placement
@@ -573,7 +573,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: placement-prometheus
-  namespace: placement
+  namespace: cbr-placement
   labels:
     app.kubernetes.io/name: placement-prometheus
 spec:
@@ -584,4 +584,4 @@ spec:
     - name: http
       port: 9090
       targetPort: 9090
-      nodePort: 30990
+      nodePort: 30991

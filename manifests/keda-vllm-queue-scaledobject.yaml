@@ -25,7 +25,7 @@ spec:
     - type: prometheus
       metricType: AverageValue
       metadata:
-        serverAddress: http://placement-prometheus.placement.svc:9090
+        serverAddress: http://placement-prometheus.cbr-placement.svc:9090
         query: sum(vllm:num_requests_waiting{pod=~"vllm-edge-inference-.*"})
         threshold: "6"
         ignoreNullValues: "false"
